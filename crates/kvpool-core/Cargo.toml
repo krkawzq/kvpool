@@ -1,0 +1,17 @@
+[package]
+name = "kvpool-core"
+description = "Storage core of the node-level KV block pool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+io-uring.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tempfile.workspace = true

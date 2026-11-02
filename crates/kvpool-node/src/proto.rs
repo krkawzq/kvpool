@@ -1,0 +1,195 @@
+//! Control protocol between the daemon and its clients.
+//!
+//! Frames are a little-endian u32 length followed by a MessagePack map.
+//! Requests are tagged by `op`, replies by `kind`. Block keys travel as one
+//! byte string of 16-byte little-endian keys, which keeps large requests
+//! cheap to encode on both sides. The reply to `hello` carries the host pool
+//! memfd as SCM_RIGHTS ancillary data.
+
+use std::io::{Read, Write};
+use std::os::fd::RawFd;
+use std::os::unix::net::UnixStream;
+
+use anyhow::{bail, Context, Result};
+use kvpool_core::BlockKey;
+use serde::{Deserialize, Serialize};
+
+pub const MAX_FRAME: usize = 64 << 20;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    Hello { client: String },
+    Lookup { #[serde(with = "serde_bytes")] keys: Vec<u8> },
+    /// Pin blocks for reading and start bringing disk-only blocks into the
+    /// host pool. With `wait_ms` > 0 the reply waits up to that long for them.
+    Acquire {
+        #[serde(with = "serde_bytes")]
+        keys: Vec<u8>,
+        #[serde(default)]
+        wait_ms: u32,
+    },
+    /// Report which of the blocks are in the host pool now, without pinning.
+    Poll { #[serde(with = "serde_bytes")] keys: Vec<u8> },
+    Release { #[serde(with = "serde_bytes")] keys: Vec<u8> },
+    /// Reserve host slots for new blocks; `parents` is parallel to `keys`.
+    Store {
+        #[serde(with = "serde_bytes")]
+        keys: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        parents: Vec<u8>,
+    },
+    /// Publish (or abandon) stored blocks once their data is in the slots.
+    Commit {
+        #[serde(with = "serde_bytes")]
+        keys: Vec<u8>,
+        ok: bool,
+    },
+    Touch { #[serde(with = "serde_bytes")] keys: Vec<u8> },
+    Stats,
+    TakeEvents,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Reply {
+    Hello {
+        session: u64,
+        slot_bytes: u64,
+        nslots: u32,
+        data_len: u32,
+        header_bytes: u32,
+        fingerprint: u64,
+    },
+    Lookup { hits: u32, host_hits: u32 },
+    /// Host slot of each block (-1 when not available) and the count of
+    /// leading blocks that are available.
+    Slots { slots: Vec<i64>, ready_prefix: u32 },
+    Ok,
+    Stats(Stats),
+    Events { events: Vec<EventMsg> },
+    Error { message: String },
+}
+
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+pub struct Stats {
+    pub blocks: u64,
+    pub host_used: u32,
+    pub host_capacity: u32,
+    pub disk_used: u32,
+    pub disk_capacity: u32,
+    pub writeback_queue: u64,
+    pub promoted_blocks: u64,
+    pub promote_failures: u64,
+    pub written_back_blocks: u64,
+    pub writeback_failures: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EventMsg {
+    pub stored: bool,
+    /// "host" or "disk".
+    pub tier: String,
+    pub dev: u8,
+    #[serde(with = "serde_bytes")]
+    pub key: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub parent: Vec<u8>,
+}
+
+pub fn decode_keys(bytes: &[u8]) -> Result<Vec<BlockKey>> {
+    if bytes.len() % 16 != 0 {
+        bail!("key bytes length {} is not a multiple of 16", bytes.len());
+    }
+    Ok(bytes.chunks_exact(16).map(|c| BlockKey(u128::from_le_bytes(c.try_into().unwrap()))).collect())
+}
+
+pub fn encode_keys(keys: &[BlockKey]) -> Vec<u8> {
+    keys.iter().flat_map(|k| k.0.to_le_bytes()).collect()
+}
+
+pub fn read_frame<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<Option<T>> {
+    let mut len = [0u8; 4];
+    match s.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let n = u32::from_le_bytes(len) as usize;
+    if n > MAX_FRAME {
+        bail!("frame of {n} bytes exceeds the limit");
+    }
+    let mut buf = vec![0u8; n];
+    s.read_exact(&mut buf)?;
+    Ok(Some(rmp_serde::from_slice(&buf).context("decode frame")?))
+}
+
+pub fn write_frame<T: Serialize>(s: &mut UnixStream, msg: &T, fd: Option<RawFd>) -> Result<()> {
+    let body = rmp_serde::to_vec_named(msg)?;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    match fd {
+        None => s.write_all(&frame)?,
+        Some(fd) => send_with_fd(s, &frame, fd)?,
+    }
+    Ok(())
+}
+
+/// Sends `data` with `fd` attached to its first byte.
+fn send_with_fd(s: &mut UnixStream, data: &[u8], fd: RawFd) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+    }
+    let n = unsafe { libc::sendmsg(s.as_raw_fd(), &msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (n as usize) < data.len() {
+        s.write_all(&data[n as usize..])?;
+    }
+    Ok(())
+}
+
+/// Receives one frame whose first byte may carry a file descriptor.
+pub fn read_frame_with_fd<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<(T, Option<RawFd>)> {
+    use std::os::unix::io::AsRawFd;
+    let mut first = [0u8; 4];
+    let mut iov = libc::iovec { iov_base: first.as_mut_ptr() as *mut libc::c_void, iov_len: 4 };
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let mut cbuf = vec![0u8; space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = space as _;
+    let n = unsafe { libc::recvmsg(s.as_raw_fd(), &mut msg, 0) };
+    if n <= 0 {
+        bail!("connection closed while waiting for reply: {}", std::io::Error::last_os_error());
+    }
+    let mut fd = None;
+    unsafe {
+        let c = libc::CMSG_FIRSTHDR(&msg);
+        if !c.is_null() && (*c).cmsg_type == libc::SCM_RIGHTS {
+            fd = Some(std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd));
+        }
+    }
+    s.read_exact(&mut first[n as usize..])?;
+    let len = u32::from_le_bytes(first) as usize;
+    let mut buf = vec![0u8; len];
+    s.read_exact(&mut buf)?;
+    Ok((rmp_serde::from_slice(&buf)?, fd))
+}

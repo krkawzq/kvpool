@@ -1,0 +1,378 @@
+//! The daemon's node state: index, host pool, slot-file devices, background
+//! write-back and disk promotions.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use kvpool_core::header::SlotHeader;
+use kvpool_core::hostpool::HostPool;
+use kvpool_core::index::{Event, Index, IndexConfig, LoadStep, SessionId, Tier, DAEMON};
+use kvpool_core::slotfile::{SlotFile, SlotIo};
+use kvpool_core::{AlignedBuf, BlockKey, PAGE};
+use parking_lot::{Condvar, Mutex};
+use tracing::{info, warn};
+
+use crate::io::Device;
+use crate::proto::{EventMsg, Stats};
+
+pub struct DiskSpec {
+    pub path: PathBuf,
+    pub slots: u32,
+    /// Relative read bandwidth, used to spread write-back across devices.
+    pub weight: u32,
+}
+
+pub struct NodeConfig {
+    pub fingerprint: u64,
+    pub data_len: usize,
+    pub slot_bytes: usize,
+    pub host_slots: u32,
+    pub disks: Vec<DiskSpec>,
+    pub rings: usize,
+    pub queue_depth: usize,
+    pub evict_batch: u32,
+    pub writeback_batch: usize,
+    /// Check data checksums when promoting from disk.
+    pub verify_crc: bool,
+    /// Events kept for `take_events` before the oldest are dropped.
+    pub event_backlog: usize,
+}
+
+#[derive(Default)]
+struct Counters {
+    promoted: AtomicU64,
+    promote_failures: AtomicU64,
+    written_back: AtomicU64,
+    writeback_failures: AtomicU64,
+}
+
+pub struct Node {
+    pub cfg: NodeConfig,
+    index: Mutex<Index>,
+    /// Signalled when promotions finish or write-back work appears.
+    changed: Condvar,
+    pub host: HostPool,
+    devices: Vec<Device>,
+    events: Mutex<std::collections::VecDeque<Event>>,
+    counters: Counters,
+    next_session: AtomicU64,
+}
+
+impl Node {
+    pub fn open(cfg: NodeConfig) -> Result<Arc<Node>> {
+        let host = HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots).context("create host pool")?;
+        info!(gib = host.len() as f64 / (1u64 << 30) as f64, slots = cfg.host_slots, "host pool ready");
+        let mut files = Vec::new();
+        for d in &cfg.disks {
+            let f = SlotFile::open(&d.path, cfg.slot_bytes, d.slots, cfg.rings, cfg.queue_depth)
+                .with_context(|| format!("open slot file {}", d.path.display()))?;
+            files.push(f);
+        }
+        let started = Instant::now();
+        let (found, gens) = scan(&files, cfg.fingerprint)?;
+        let recovered: usize = found.iter().map(Vec::len).sum();
+        let icfg = IndexConfig {
+            host_slots: cfg.host_slots,
+            disk_slots: cfg.disks.iter().map(|d| d.slots).collect(),
+            disk_weights: cfg.disks.iter().map(|d| d.weight).collect(),
+            evict_batch: cfg.evict_batch,
+        };
+        let index = Index::recovered(icfg, found, gens);
+        info!(blocks = recovered, secs = started.elapsed().as_secs_f64(), "recovered slot files");
+        let devices = files.into_iter().enumerate().map(|(i, f)| Device::start(f, i)).collect();
+        let node = Arc::new(Node {
+            cfg,
+            index: Mutex::new(index),
+            changed: Condvar::new(),
+            host,
+            devices,
+            events: Mutex::new(Default::default()),
+            counters: Counters::default(),
+            next_session: AtomicU64::new(DAEMON + 1),
+        });
+        let n = node.clone();
+        std::thread::Builder::new().name("writeback".into()).spawn(move || n.writeback_loop())?;
+        Ok(node)
+    }
+
+    pub fn new_session(&self) -> SessionId {
+        self.next_session.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn close_session(&self, s: SessionId) {
+        let mut idx = self.index.lock();
+        idx.close_session(s);
+        self.collect_events(&mut idx);
+    }
+
+    pub fn lookup(&self, keys: &[BlockKey]) -> (u32, u32) {
+        let l = self.index.lock().lookup(keys);
+        (l.hits as u32, l.host_hits as u32)
+    }
+
+    pub fn touch(&self, keys: &[BlockKey]) {
+        self.index.lock().touch(keys);
+    }
+
+    /// Pins the blocks and starts promotions for disk-only ones; returns the
+    /// host slots that are ready now.
+    pub fn acquire(self: &Arc<Self>, s: SessionId, keys: &[BlockKey]) -> (Vec<i64>, u32) {
+        let mut promotions: HashMap<u8, Vec<(BlockKey, u32, u32)>> = HashMap::new();
+        let mut slots = Vec::with_capacity(keys.len());
+        {
+            let mut idx = self.index.lock();
+            idx.touch(keys);
+            for (k, step) in keys.iter().zip(idx.begin_load(s, keys)) {
+                match step {
+                    LoadStep::Host { slot, .. } => slots.push(slot as i64),
+                    LoadStep::Promote { dev, disk_slot, host_slot, .. } => {
+                        promotions.entry(dev).or_default().push((*k, disk_slot, host_slot));
+                        slots.push(-1);
+                    }
+                    LoadStep::Wait | LoadStep::Missing => slots.push(-1),
+                }
+            }
+            self.collect_events(&mut idx);
+        }
+        for (dev, items) in promotions {
+            self.promote(dev, items);
+        }
+        let ready = slots.iter().take_while(|&&s| s >= 0).count() as u32;
+        (slots, ready)
+    }
+
+    pub fn poll(&self, keys: &[BlockKey]) -> (Vec<i64>, u32) {
+        let idx = self.index.lock();
+        let slots: Vec<i64> = keys.iter().map(|k| idx.host_ready(*k).map_or(-1, |(s, _)| s as i64)).collect();
+        let ready = slots.iter().take_while(|&&s| s >= 0).count() as u32;
+        (slots, ready)
+    }
+
+    /// Waits until the leading `keys` are in the host pool or `timeout` passes.
+    pub fn wait_ready(&self, keys: &[BlockKey], timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        let mut idx = self.index.lock();
+        loop {
+            let ready = keys.iter().take_while(|k| idx.host_ready(**k).is_some()).count() as u32;
+            if ready as usize == keys.len() || self.changed.wait_until(&mut idx, deadline).timed_out() {
+                return ready;
+            }
+        }
+    }
+
+    pub fn release(&self, s: SessionId, keys: &[BlockKey]) {
+        self.index.lock().end_load(s, keys);
+    }
+
+    pub fn store(&self, s: SessionId, blocks: &[(BlockKey, BlockKey)]) -> (Vec<i64>, u32) {
+        let mut idx = self.index.lock();
+        let slots: Vec<i64> = idx.begin_store(s, blocks).into_iter().map(|o| o.map_or(-1, |(slot, _)| slot as i64)).collect();
+        self.collect_events(&mut idx);
+        let ready = slots.iter().take_while(|&&s| s >= 0).count() as u32;
+        (slots, ready)
+    }
+
+    /// Publishes stored blocks. Their headers are written without a checksum;
+    /// write-back adds it.
+    pub fn commit(&self, s: SessionId, keys: &[BlockKey], ok: bool) {
+        let mut idx = self.index.lock();
+        if ok {
+            for &k in keys {
+                let (Some(slot), Some(parent)) = (idx.filling_host_slot(s, k), idx.parent(k)) else { continue };
+                let hdr = SlotHeader {
+                    fingerprint: self.cfg.fingerprint,
+                    key: k,
+                    parent,
+                    generation: slot.1,
+                    data_len: self.cfg.data_len as u32,
+                    crc: None,
+                };
+                // The session filled this slot and is done with it; nobody else touches it yet.
+                hdr.encode(unsafe { self.host.slot_mut(slot.0) });
+            }
+        }
+        idx.finish_store(s, keys, ok);
+        self.collect_events(&mut idx);
+        drop(idx);
+        self.changed.notify_all();
+    }
+
+    pub fn stats(&self) -> Stats {
+        let s = self.index.lock().stats();
+        Stats {
+            blocks: s.blocks as u64,
+            host_used: s.host_used,
+            host_capacity: s.host_capacity,
+            disk_used: s.disk_used,
+            disk_capacity: s.disk_capacity,
+            writeback_queue: s.writeback_queue as u64,
+            promoted_blocks: self.counters.promoted.load(Ordering::Relaxed),
+            promote_failures: self.counters.promote_failures.load(Ordering::Relaxed),
+            written_back_blocks: self.counters.written_back.load(Ordering::Relaxed),
+            writeback_failures: self.counters.writeback_failures.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn take_events(&self) -> Vec<EventMsg> {
+        let evs: Vec<Event> = self.events.lock().drain(..).collect();
+        evs.into_iter()
+            .map(|e| {
+                let (stored, key, parent, tier) = match e {
+                    Event::Stored { key, parent, tier } => (true, key, parent, tier),
+                    Event::Removed { key, tier } => (false, key, BlockKey::NONE, tier),
+                };
+                let (tier, dev) = match tier {
+                    Tier::Host => ("host", 0),
+                    Tier::Disk(d) => ("disk", d),
+                };
+                EventMsg { stored, tier: tier.into(), dev, key: key.0.to_le_bytes().to_vec(), parent: parent.0.to_le_bytes().to_vec() }
+            })
+            .collect()
+    }
+
+    fn collect_events(&self, idx: &mut Index) {
+        let new = idx.take_events();
+        if new.is_empty() {
+            return;
+        }
+        let mut q = self.events.lock();
+        q.extend(new);
+        while q.len() > self.cfg.event_backlog {
+            q.pop_front();
+        }
+    }
+
+    /// Reads blocks from one device into their host slots in parts of at most
+    /// `PROMOTE_PART` blocks. Each part checks and publishes its own blocks as
+    /// soon as it completes, so checksumming one part overlaps reading the
+    /// next on the device's other rings.
+    fn promote(self: &Arc<Self>, dev: u8, items: Vec<(BlockKey, u32, u32)>) {
+        const PROMOTE_PART: usize = 128;
+        let device = &self.devices[dev as usize];
+        let per = items.len().div_ceil(device.file.rings()).clamp(1, PROMOTE_PART);
+        for part in items.chunks(per) {
+            let part = part.to_vec();
+            let ios = part.iter().map(|&(_, disk_slot, host_slot)| SlotIo::whole(disk_slot, self.host.slot_ptr(host_slot), self.cfg.slot_bytes)).collect();
+            let node = self.clone();
+            device.submit_part(
+                ios,
+                false,
+                Box::new(move |res| {
+                    if let Err(e) = &res {
+                        warn!(dev, error = %e, "promotion read failed");
+                    }
+                    let ok: Vec<bool> = part.iter().map(|&(k, _, host_slot)| res.is_ok() && node.slot_holds(host_slot, k)).collect();
+                    let mut idx = node.index.lock();
+                    for (&(k, _, _), &good) in part.iter().zip(&ok) {
+                        idx.finish_promotion(k, good);
+                    }
+                    node.collect_events(&mut idx);
+                    drop(idx);
+                    let good = ok.iter().filter(|&&g| g).count() as u64;
+                    node.counters.promoted.fetch_add(good, Ordering::Relaxed);
+                    node.counters.promote_failures.fetch_add(ok.len() as u64 - good, Ordering::Relaxed);
+                    node.changed.notify_all();
+                }),
+            );
+        }
+    }
+
+    /// Whether a host slot that was just filled from disk holds block `key`.
+    fn slot_holds(&self, host_slot: u32, key: BlockKey) -> bool {
+        // The slot is being filled for this promotion only; no one else reads or writes it.
+        let slot = unsafe { self.host.slot(host_slot) };
+        match SlotHeader::decode(slot, self.cfg.fingerprint) {
+            Some(h) if h.key == key && h.data_len as usize == self.cfg.data_len => !self.cfg.verify_crc || h.data_matches(slot),
+            _ => false,
+        }
+    }
+
+    fn writeback_loop(self: Arc<Self>) {
+        loop {
+            let batch = {
+                let mut idx = self.index.lock();
+                let b = idx.take_writebacks(self.cfg.writeback_batch);
+                if b.is_empty() {
+                    self.changed.wait_for(&mut idx, Duration::from_millis(20));
+                    continue;
+                }
+                b
+            };
+            let mut by_dev: HashMap<u8, Vec<_>> = HashMap::new();
+            for wb in batch {
+                // Ready host slots are immutable, and write-back pins them.
+                let slot = unsafe { self.host.slot_mut(wb.host_slot) };
+                let hdr = SlotHeader {
+                    fingerprint: self.cfg.fingerprint,
+                    key: wb.key,
+                    parent: wb.parent,
+                    generation: wb.disk_generation,
+                    data_len: self.cfg.data_len as u32,
+                    crc: Some(crc32fast::hash(&slot[..self.cfg.data_len])),
+                };
+                hdr.encode(slot);
+                by_dev.entry(wb.dev).or_default().push(wb);
+            }
+            let (tx, rx) = crossbeam_channel::bounded(by_dev.len());
+            let parts = by_dev.len();
+            for (dev, wbs) in by_dev {
+                let ios = wbs.iter().map(|w| SlotIo::whole(w.disk_slot, self.host.slot_ptr(w.host_slot), self.cfg.slot_bytes)).collect();
+                let tx = tx.clone();
+                self.devices[dev as usize].submit(ios, true, Box::new(move |res| tx.send((wbs, res)).expect("writeback receiver")));
+            }
+            for _ in 0..parts {
+                let (wbs, res) = rx.recv().expect("writeback result");
+                if let Err(e) = &res {
+                    warn!(error = %e, "write-back failed");
+                }
+                let mut idx = self.index.lock();
+                for w in &wbs {
+                    idx.finish_writeback(w.key, res.is_ok());
+                }
+                self.collect_events(&mut idx);
+                let c = if res.is_ok() { &self.counters.written_back } else { &self.counters.writeback_failures };
+                c.fetch_add(wbs.len() as u64, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+type Found = Vec<Vec<(u32, u32, BlockKey, BlockKey)>>;
+
+/// Reads the last page of every slot and returns the valid blocks and the
+/// generation found in each slot header.
+fn scan(files: &[SlotFile], fingerprint: u64) -> Result<(Found, Vec<Vec<u32>>)> {
+    const BATCH: usize = 4096;
+    let mut found = Vec::new();
+    let mut gens = Vec::new();
+    for f in files {
+        let n = f.nslots() as usize;
+        let mut g = vec![0u32; n];
+        let mut blocks = Vec::new();
+        let buf = AlignedBuf::new(BATCH * PAGE);
+        let tail = f.slot_bytes() - PAGE;
+        for start in (0..n).step_by(BATCH) {
+            let end = (start + BATCH).min(n);
+            let ios: Vec<SlotIo> = (start..end)
+                .map(|s| SlotIo { slot: s as u32, offset: tail, buf: unsafe { buf.as_ptr().add((s - start) * PAGE) }, len: PAGE })
+                .collect();
+            f.read(0, &ios).with_context(|| format!("scan {}", f.path().display()))?;
+            for io in &ios {
+                let page = unsafe { std::slice::from_raw_parts(io.buf, PAGE) };
+                // Generations are kept for every decodable header, so slot reuse
+                // never repeats a generation that may still be named elsewhere.
+                if let Some(h) = SlotHeader::decode(page, fingerprint) {
+                    g[io.slot as usize] = h.generation;
+                    blocks.push((io.slot, h.generation, h.key, h.parent));
+                }
+            }
+        }
+        found.push(blocks);
+        gens.push(g);
+    }
+    Ok((found, gens))
+}

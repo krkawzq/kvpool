@@ -1,0 +1,85 @@
+//! kvpool-node: per-node KV block pool daemon.
+//!
+//! Owns the node's shared host pool and its preallocated slot files, serves
+//! local replicas over a Unix socket, writes every published block back to
+//! disk in the background and promotes disk blocks on demand.
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Result};
+use clap::Parser;
+use kvpool_core::header::slot_bytes_for;
+
+use kvpool_node::node::{DiskSpec, Node, NodeConfig};
+use kvpool_node::server;
+
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Args {
+    /// Control socket path.
+    #[arg(long)]
+    socket: PathBuf,
+    /// Model/layout fingerprint (hex). Blocks with another fingerprint are ignored.
+    #[arg(long, value_parser = parse_hex)]
+    fingerprint: u64,
+    /// Bytes of KV data per block (DeepSeek V4.1 fp8, TP4, single copy: 116928).
+    #[arg(long)]
+    data_bytes: usize,
+    /// Host pool size in GiB.
+    #[arg(long)]
+    host_gib: f64,
+    /// Slot file as PATH:GIB[:WEIGHT]; repeat for each device. WEIGHT is the
+    /// device's relative read bandwidth (default 1).
+    #[arg(long = "disk")]
+    disks: Vec<String>,
+    /// io_uring rings (threads) per device.
+    #[arg(long, default_value_t = 4)]
+    rings: usize,
+    #[arg(long, default_value_t = 32)]
+    queue_depth: usize,
+    #[arg(long, default_value_t = 256)]
+    evict_batch: u32,
+    #[arg(long, default_value_t = 256)]
+    writeback_batch: usize,
+    /// Skip data checksums on disk promotion (headers are always checked).
+    #[arg(long)]
+    no_verify_crc: bool,
+}
+
+fn parse_hex(s: &str) -> Result<u64> {
+    Ok(u64::from_str_radix(s.trim_start_matches("0x"), 16)?)
+}
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("KVPOOL_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+    let a = Args::parse();
+    let slot_bytes = slot_bytes_for(a.data_bytes);
+    let slots_in = |gib: f64| ((gib * (1u64 << 30) as f64) as u64 / slot_bytes as u64) as u32;
+    let mut disks = Vec::new();
+    for d in &a.disks {
+        let mut parts = d.split(':');
+        let (Some(path), Some(gib)) = (parts.next(), parts.next()) else { bail!("--disk expects PATH:GIB[:WEIGHT]") };
+        let weight = parts.next().map(str::parse).transpose()?.unwrap_or(1);
+        disks.push(DiskSpec { path: path.into(), slots: slots_in(gib.parse()?), weight });
+    }
+    if disks.len() > u8::MAX as usize {
+        bail!("too many disks");
+    }
+    let cfg = NodeConfig {
+        fingerprint: a.fingerprint,
+        data_len: a.data_bytes,
+        slot_bytes,
+        host_slots: slots_in(a.host_gib),
+        disks,
+        rings: a.rings,
+        queue_depth: a.queue_depth,
+        evict_batch: a.evict_batch,
+        writeback_batch: a.writeback_batch,
+        verify_crc: !a.no_verify_crc,
+        event_backlog: 1 << 20,
+    };
+    let node = Node::open(cfg)?;
+    server::serve(node, &a.socket)
+}
