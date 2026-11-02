@@ -211,6 +211,12 @@ impl Index {
         Lookup { hits, host_hits }
     }
 
+    /// Leading blocks that have a finished copy (host or disk), ignoring
+    /// fills still in flight.
+    pub fn settled_prefix(&self, keys: &[BlockKey]) -> usize {
+        keys.iter().take_while(|k| self.entries.get(k).is_some_and(Entry::ready)).count()
+    }
+
     /// Marks a sequence of blocks as just used, tail first.
     pub fn touch(&mut self, keys: &[BlockKey]) {
         let base = self.next_tick(keys.len() as u64);

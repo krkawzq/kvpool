@@ -7,7 +7,7 @@
 //! memfd as SCM_RIGHTS ancillary data.
 
 use std::io::{Read, Write};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use anyhow::{bail, Context, Result};
@@ -48,6 +48,21 @@ pub enum Request {
     Touch { #[serde(with = "serde_bytes")] keys: Vec<u8> },
     Stats,
     TakeEvents,
+    /// Peer daemons: exchange RDMA metadata (one blob per rail) and pool geometry.
+    NetHello { node: String },
+    /// Copy blocks from the host pool of the daemon at `peer` (`host:port`)
+    /// into this node's host pool, where they are published as ordinary
+    /// blocks. Returns at once unless `wait_ms` > 0; blocks in flight count
+    /// as hits for `lookup`.
+    Fetch {
+        peer: String,
+        #[serde(with = "serde_bytes")]
+        keys: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        parents: Vec<u8>,
+        #[serde(default)]
+        wait_ms: u32,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -68,6 +83,16 @@ pub enum Reply {
     Ok,
     Stats(Stats),
     Events { events: Vec<EventMsg> },
+    NetHello {
+        node: String,
+        rails: Vec<serde_bytes::ByteBuf>,
+        base: u64,
+        slot_bytes: u64,
+        nslots: u32,
+    },
+    /// Blocks copied (or being copied) by a `fetch`, and how many of the
+    /// leading ones have a finished copy on this node when the reply is sent.
+    Fetched { started: u32, ready_prefix: u32 },
     Error { message: String },
 }
 
@@ -83,6 +108,8 @@ pub struct Stats {
     pub promote_failures: u64,
     pub written_back_blocks: u64,
     pub writeback_failures: u64,
+    pub fetched_blocks: u64,
+    pub fetch_failures: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -108,7 +135,7 @@ pub fn encode_keys(keys: &[BlockKey]) -> Vec<u8> {
     keys.iter().flat_map(|k| k.0.to_le_bytes()).collect()
 }
 
-pub fn read_frame<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<Option<T>> {
+pub fn read_frame<T: for<'de> Deserialize<'de>, S: Read>(s: &mut S) -> Result<Option<T>> {
     let mut len = [0u8; 4];
     match s.read_exact(&mut len) {
         Ok(()) => {}
@@ -124,7 +151,8 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<Op
     Ok(Some(rmp_serde::from_slice(&buf).context("decode frame")?))
 }
 
-pub fn write_frame<T: Serialize>(s: &mut UnixStream, msg: &T, fd: Option<RawFd>) -> Result<()> {
+/// Writes one frame; `fd` (Unix sockets only) is attached as SCM_RIGHTS.
+pub fn write_frame<T: Serialize, S: Write + AsRawFd>(s: &mut S, msg: &T, fd: Option<RawFd>) -> Result<()> {
     let body = rmp_serde::to_vec_named(msg)?;
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -137,8 +165,7 @@ pub fn write_frame<T: Serialize>(s: &mut UnixStream, msg: &T, fd: Option<RawFd>)
 }
 
 /// Sends `data` with `fd` attached to its first byte.
-fn send_with_fd(s: &mut UnixStream, data: &[u8], fd: RawFd) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
+fn send_with_fd<S: Write + AsRawFd>(s: &mut S, data: &[u8], fd: RawFd) -> Result<()> {
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let mut cbuf = vec![0u8; space];
@@ -166,7 +193,6 @@ fn send_with_fd(s: &mut UnixStream, data: &[u8], fd: RawFd) -> Result<()> {
 
 /// Receives one frame whose first byte may carry a file descriptor.
 pub fn read_frame_with_fd<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<(T, Option<RawFd>)> {
-    use std::os::unix::io::AsRawFd;
     let mut first = [0u8; 4];
     let mut iov = libc::iovec { iov_base: first.as_mut_ptr() as *mut libc::c_void, iov_len: 4 };
     let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;

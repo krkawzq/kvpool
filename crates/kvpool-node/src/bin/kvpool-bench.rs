@@ -4,6 +4,8 @@
 //! recognisable pattern, wait for write-back, then promote the oldest
 //! sequences from disk and verify every byte. `probe`: after a daemon
 //! restart, check that the sequences written by `fill` are found again.
+//! `fetch`: pull the sequences written by `fill` on another node (`--peer`)
+//! into this node over RDMA, timing each pull, then verify them.
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -33,6 +35,9 @@ struct Args {
     check: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    /// Peer daemon address for `fetch`.
+    #[arg(long, default_value = "")]
+    peer: String,
 }
 
 struct Client {
@@ -42,7 +47,7 @@ struct Client {
 impl Client {
     fn call(&mut self, req: Request) -> Result<Reply> {
         write_frame(&mut self.s, &req, None)?;
-        match read_frame::<Reply>(&mut self.s)?.context("daemon closed the connection")? {
+        match read_frame::<Reply, _>(&mut self.s)?.context("daemon closed the connection")? {
             Reply::Error { message } => bail!("daemon error: {message}"),
             r => Ok(r),
         }
@@ -96,6 +101,17 @@ fn main() -> Result<()> {
     let data_len = data_len as usize;
     let seqs: Vec<Vec<BlockKey>> = (0..a.prefixes).map(|i| sequence(a.seed, i, a.blocks, ns)).collect();
     let gb = |blocks: usize| (blocks * data_len) as f64 / 1e9;
+
+    if a.mode == "fetch" {
+        for (i, keys) in seqs.iter().take(a.check).enumerate() {
+            let parents: Vec<BlockKey> = std::iter::once(BlockKey::NONE).chain(keys[..keys.len() - 1].iter().copied()).collect();
+            let t = Instant::now();
+            let r = c.call(Request::Fetch { peer: a.peer.clone(), keys: encode_keys(keys), parents: encode_keys(&parents), wait_ms: 10_000 })?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("{{\"op\":\"fetch\",\"seq\":{i},\"reply\":\"{r:?}\",\"ms\":{ms:.1},\"gb_s\":{:.2}}}", gb(keys.len()) / (ms / 1e3));
+        }
+        return verify(&mut c, &pool, &seqs[..a.check.min(seqs.len())], data_len, gb);
+    }
 
     if a.mode == "probe" {
         for (i, keys) in seqs.iter().enumerate() {

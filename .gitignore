@@ -2,3 +2,4 @@
 **/*.rs.bk
 /python/*.so
 __pycache__/
+/target-bin

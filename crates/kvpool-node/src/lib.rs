@@ -2,6 +2,8 @@
 //! and server. The binary in `main.rs` wires them together.
 
 pub mod io;
+pub mod net;
+pub mod nixl;
 pub mod node;
 pub mod proto;
 pub mod server;

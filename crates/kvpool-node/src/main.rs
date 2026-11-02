@@ -41,6 +41,15 @@ struct Args {
     evict_batch: u32,
     #[arg(long, default_value_t = 256)]
     writeback_batch: usize,
+    /// Address for peer daemons (cross-node pulls), e.g. 0.0.0.0:7701.
+    #[arg(long)]
+    listen: Option<String>,
+    /// Comma-separated UCX devices, one RDMA rail each (e.g. mlx5_0:1,...,mlx5_7:1).
+    #[arg(long, value_delimiter = ',')]
+    rails: Vec<String>,
+    /// Node name used for NIXL agents; defaults to the host name.
+    #[arg(long)]
+    node_name: Option<String>,
     /// Skip data checksums of recovered blocks (headers are always checked).
     #[arg(long)]
     no_verify_crc: bool,
@@ -79,7 +88,22 @@ fn main() -> Result<()> {
         writeback_batch: a.writeback_batch,
         verify_crc: !a.no_verify_crc,
         event_backlog: 1 << 20,
+        node_name: a.node_name.clone().unwrap_or_else(hostname),
+        rails: a.rails.clone(),
     };
     let node = Node::open(cfg)?;
+    if let Some(addr) = &a.listen {
+        server::serve_peers(node.clone(), addr)?;
+    }
     server::serve(node, &a.socket)
+}
+
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        return "kvpool".into();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).split('.').next().unwrap_or("kvpool").to_string()
 }

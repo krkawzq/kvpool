@@ -17,6 +17,7 @@ use parking_lot::{Condvar, Mutex};
 use tracing::{info, warn};
 
 use crate::io::Device;
+use crate::net::Net;
 use crate::proto::{EventMsg, Stats};
 
 pub struct DiskSpec {
@@ -40,6 +41,10 @@ pub struct NodeConfig {
     pub verify_crc: bool,
     /// Events kept for `take_events` before the oldest are dropped.
     pub event_backlog: usize,
+    pub node_name: String,
+    /// UCX devices used for cross-node transfers, one rail each; empty
+    /// disables RDMA.
+    pub rails: Vec<String>,
 }
 
 #[derive(Default)]
@@ -48,6 +53,8 @@ struct Counters {
     promote_failures: AtomicU64,
     written_back: AtomicU64,
     writeback_failures: AtomicU64,
+    fetched: AtomicU64,
+    fetch_failures: AtomicU64,
 }
 
 pub struct Node {
@@ -56,6 +63,7 @@ pub struct Node {
     /// Signalled when promotions finish or write-back work appears.
     changed: Condvar,
     pub host: HostPool,
+    pub net: Option<Net>,
     devices: Vec<Device>,
     events: Mutex<std::collections::VecDeque<Event>>,
     counters: Counters,
@@ -66,6 +74,7 @@ impl Node {
     pub fn open(cfg: NodeConfig) -> Result<Arc<Node>> {
         let host = HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots).context("create host pool")?;
         info!(gib = host.len() as f64 / (1u64 << 30) as f64, slots = cfg.host_slots, "host pool ready");
+        let net = if cfg.rails.is_empty() { None } else { Some(Net::new(&cfg.node_name, &cfg.rails, &host)?) };
         let mut files = Vec::new();
         for d in &cfg.disks {
             let f = SlotFile::open(&d.path, cfg.slot_bytes, d.slots, cfg.rings, cfg.queue_depth)
@@ -89,6 +98,7 @@ impl Node {
             index: Mutex::new(index),
             changed: Condvar::new(),
             host,
+            net,
             devices,
             events: Mutex::new(Default::default()),
             counters: Counters::default(),
@@ -164,6 +174,19 @@ impl Node {
         }
     }
 
+    /// Waits until the leading `keys` have a finished copy on this node (in
+    /// host or on disk) or `timeout` passes.
+    pub fn wait_present(&self, keys: &[BlockKey], timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        let mut idx = self.index.lock();
+        loop {
+            let ready = idx.settled_prefix(keys) as u32;
+            if ready as usize == keys.len() || self.changed.wait_until(&mut idx, deadline).timed_out() {
+                return ready;
+            }
+        }
+    }
+
     pub fn release(&self, s: SessionId, keys: &[BlockKey]) {
         self.index.lock().end_load(s, keys);
     }
@@ -201,6 +224,53 @@ impl Node {
         self.changed.notify_all();
     }
 
+    /// Starts copying the blocks this node lacks from the peer daemon at
+    /// `peer`. They are reserved as daemon fills right away, so lookups count
+    /// them as pending hits and loads wait for them. Returns the number of
+    /// blocks started.
+    pub fn fetch(self: &Arc<Self>, peer: &str, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
+        anyhow::ensure!(self.net.is_some(), "this daemon has no RDMA rails");
+        let wanted: Vec<(BlockKey, u32)> = {
+            let mut idx = self.index.lock();
+            let slots = idx.begin_store(DAEMON, blocks);
+            self.collect_events(&mut idx);
+            blocks.iter().zip(slots).filter_map(|(b, s)| s.map(|(slot, _)| (b.0, slot))).collect()
+        };
+        if wanted.is_empty() {
+            return Ok(0);
+        }
+        let started = wanted.len() as u32;
+        let node = self.clone();
+        let peer = peer.to_string();
+        std::thread::Builder::new().name("fetch".into()).spawn(move || node.finish_fetch(&peer, wanted))?;
+        Ok(started)
+    }
+
+    fn finish_fetch(&self, peer: &str, wanted: Vec<(BlockKey, u32)>) {
+        let net = self.net.as_ref().expect("fetch requires rails");
+        let arrived = match net.pull(peer, &self.host, &wanted) {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(peer, error = %e, "fetch failed");
+                vec![false; wanted.len()]
+            }
+        };
+        let (mut good, mut bad) = (Vec::new(), Vec::new());
+        for (&(key, slot), &came) in wanted.iter().zip(&arrived) {
+            // The slot was filled for this fetch only; check that it holds the block we asked for.
+            let holds = came && SlotHeader::decode(unsafe { self.host.slot(slot) }, self.cfg.fingerprint).is_some_and(|h| h.key == key);
+            if holds { good.push(key) } else { bad.push(key) }
+        }
+        let mut idx = self.index.lock();
+        idx.finish_store(DAEMON, &good, true);
+        idx.finish_store(DAEMON, &bad, false);
+        self.collect_events(&mut idx);
+        drop(idx);
+        self.counters.fetched.fetch_add(good.len() as u64, Ordering::Relaxed);
+        self.counters.fetch_failures.fetch_add(bad.len() as u64, Ordering::Relaxed);
+        self.changed.notify_all();
+    }
+
     pub fn stats(&self) -> Stats {
         let s = self.index.lock().stats();
         Stats {
@@ -214,6 +284,8 @@ impl Node {
             promote_failures: self.counters.promote_failures.load(Ordering::Relaxed),
             written_back_blocks: self.counters.written_back.load(Ordering::Relaxed),
             writeback_failures: self.counters.writeback_failures.load(Ordering::Relaxed),
+            fetched_blocks: self.counters.fetched.load(Ordering::Relaxed),
+            fetch_failures: self.counters.fetch_failures.load(Ordering::Relaxed),
         }
     }
 
