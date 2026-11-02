@@ -1,2 +1,4 @@
 /target
 **/*.rs.bk
+/python/*.so
+__pycache__/

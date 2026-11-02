@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kvpool-core", "crates/kvpool-node"]
+members = ["crates/kvpool-core", "crates/kvpool-node", "crates/kvpool-py"]
 
 [workspace.package]
 version = "0.1.0"

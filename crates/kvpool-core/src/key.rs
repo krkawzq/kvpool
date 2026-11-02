@@ -27,9 +27,14 @@ pub fn namespace(fingerprint: u64, salt: &[u8]) -> u64 {
 /// Keys of every full `block_tokens`-token block of `tokens`; a trailing
 /// partial block has no key.
 pub fn chain_keys(ns: u64, tokens: &[u32], block_tokens: usize) -> Vec<BlockKey> {
+    extend_keys(ns, BlockKey::NONE, tokens, block_tokens)
+}
+
+/// Keys of the full blocks of `tokens`, continuing a chain whose last key is
+/// `parent` (`BlockKey::NONE` to start a new chain).
+pub fn extend_keys(ns: u64, mut parent: BlockKey, tokens: &[u32], block_tokens: usize) -> Vec<BlockKey> {
     let mut keys = Vec::with_capacity(tokens.len() / block_tokens);
     let mut buf = Vec::with_capacity(24 + 4 * block_tokens);
-    let mut parent = BlockKey::NONE;
     for block in tokens.chunks_exact(block_tokens) {
         buf.clear();
         buf.extend_from_slice(&ns.to_le_bytes());
@@ -55,6 +60,7 @@ mod tests {
         let full = chain_keys(ns, &tokens, 64);
         assert_eq!(full.len(), 3, "partial tail block has no key");
         assert_eq!(chain_keys(ns, &tokens[..128], 64), full[..2], "a prefix has the same leading keys");
+        assert_eq!(extend_keys(ns, full[1], &tokens[128..], 64), full[2..], "a chain can be continued");
 
         let mut edited = tokens.clone();
         edited[70] = 9999;
