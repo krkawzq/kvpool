@@ -54,6 +54,10 @@ struct Entry {
     pins: u32,
     /// Session that is filling the host copy, while it is `Filling`.
     filler: Option<SessionId>,
+    /// The disk copy was written by this process (or has been verified since),
+    /// so promotions need not checksum it. Copies found by a recovery scan
+    /// may be torn by a crash and are checked once.
+    disk_trusted: bool,
     tick: u64,
 }
 
@@ -89,8 +93,9 @@ pub struct Lookup {
 pub enum LoadStep {
     /// Ready in the host pool.
     Host { slot: u32, generation: u32 },
-    /// Read `disk_slot` of device `dev` into `host_slot`, then call `finish_promotion`.
-    Promote { dev: u8, disk_slot: u32, host_slot: u32, host_generation: u32 },
+    /// Read `disk_slot` of device `dev` into `host_slot`, then call
+    /// `finish_promotion`. `verify` asks for a data checksum check.
+    Promote { dev: u8, disk_slot: u32, host_slot: u32, host_generation: u32, verify: bool },
     /// Another load is already bringing the block into the host pool.
     Wait,
     /// Not on this node any more, or no host slot is free.
@@ -180,7 +185,7 @@ impl Index {
                 let tick = idx.next_tick(1);
                 idx.disk_lru[dev].insert((tick, key));
                 let disk = Some((dev as u8, Copy { slot, generation, state: CopyState::Ready }));
-                idx.entries.insert(key, Entry { parent, host: None, disk, pins: 0, filler: None, tick });
+                idx.entries.insert(key, Entry { parent, host: None, disk, pins: 0, filler: None, disk_trusted: false, tick });
             }
         }
         idx
@@ -233,7 +238,7 @@ impl Index {
             let t = tick + (blocks.len() - 1 - i) as u64;
             self.host_lru.insert((t, key));
             let host = Some(Copy { slot, generation, state: CopyState::Filling });
-            self.entries.insert(key, Entry { parent, host, disk: None, pins: 0, filler: Some(session), tick: t });
+            self.entries.insert(key, Entry { parent, host, disk: None, pins: 0, filler: Some(session), disk_trusted: false, tick: t });
             self.pin(session, key);
             out.push(Some((slot, generation)));
         }
@@ -279,10 +284,10 @@ impl Index {
                         let e = self.entries.get_mut(&key).expect("entry");
                         e.host = Some(Copy { slot: host_slot, generation: host_generation, state: CopyState::Filling });
                         e.filler = Some(DAEMON);
-                        let tick = e.tick;
+                        let (tick, verify) = (e.tick, !e.disk_trusted);
                         self.host_lru.insert((tick, key));
                         self.pin(DAEMON, key);
-                        LoadStep::Promote { dev, disk_slot: d.slot, host_slot, host_generation }
+                        LoadStep::Promote { dev, disk_slot: d.slot, host_slot, host_generation, verify }
                     }
                     None => LoadStep::Missing,
                 },
@@ -308,6 +313,7 @@ impl Index {
             if let Some(h) = e.host.as_mut() {
                 h.state = CopyState::Ready;
             }
+            e.disk_trusted = true;
             self.events.push(Event::Stored { key, parent: e.parent, tier: Tier::Host });
             self.unpin(DAEMON, key);
         } else {
@@ -382,6 +388,7 @@ impl Index {
         }
         if ok {
             d.state = CopyState::Ready;
+            e.disk_trusted = true;
             let tier = Tier::Disk(*dev);
             self.events.push(Event::Stored { key, parent: e.parent, tier });
         } else {
@@ -539,6 +546,7 @@ impl Index {
     fn drop_disk(&mut self, key: BlockKey) {
         let Some(e) = self.entries.get_mut(&key) else { return };
         let Some((dev, d)) = e.disk.take() else { return };
+        e.disk_trusted = false;
         self.disk_lru[dev as usize].remove(&(e.tick, key));
         self.disks[dev as usize].release(d.slot);
         if d.state == CopyState::Ready {
@@ -626,7 +634,7 @@ mod tests {
         store(&mut idx, &keys(10..12));
         assert_eq!(idx.lookup(&a), Lookup { hits: 2, host_hits: 0 });
         let first = idx.begin_load(5, &a[..1]);
-        assert!(matches!(first[0], LoadStep::Promote { dev: 0, .. }));
+        assert!(matches!(first[0], LoadStep::Promote { dev: 0, verify: false, .. }), "own write-back is trusted");
         assert_eq!(idx.begin_load(6, &a[..1]), vec![LoadStep::Wait], "second reader waits for the same promotion");
         idx.finish_promotion(a[0], true);
         assert!(idx.host_ready(a[0]).is_some());
@@ -681,6 +689,6 @@ mod tests {
         let mut idx = Index::recovered(cfg, found, gens);
         assert_eq!(idx.lookup(&keys(1..3)).hits, 2);
         assert_eq!(idx.stats().disk_used, 2);
-        assert!(matches!(idx.begin_load(1, &keys(1..2))[0], LoadStep::Promote { dev: 0, disk_slot: 0, .. }));
+        assert!(matches!(idx.begin_load(1, &keys(1..2))[0], LoadStep::Promote { dev: 0, disk_slot: 0, verify: true, .. }));
     }
 }

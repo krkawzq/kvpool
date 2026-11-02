@@ -41,7 +41,7 @@ struct Args {
     evict_batch: u32,
     #[arg(long, default_value_t = 256)]
     writeback_batch: usize,
-    /// Skip data checksums on disk promotion (headers are always checked).
+    /// Skip data checksums of recovered blocks (headers are always checked).
     #[arg(long)]
     no_verify_crc: bool,
 }

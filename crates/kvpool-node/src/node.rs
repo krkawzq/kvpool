@@ -36,7 +36,7 @@ pub struct NodeConfig {
     pub queue_depth: usize,
     pub evict_batch: u32,
     pub writeback_batch: usize,
-    /// Check data checksums when promoting from disk.
+    /// Check data checksums of recovered blocks on their first promotion.
     pub verify_crc: bool,
     /// Events kept for `take_events` before the oldest are dropped.
     pub event_backlog: usize,
@@ -121,7 +121,7 @@ impl Node {
     /// Pins the blocks and starts promotions for disk-only ones; returns the
     /// host slots that are ready now.
     pub fn acquire(self: &Arc<Self>, s: SessionId, keys: &[BlockKey]) -> (Vec<i64>, u32) {
-        let mut promotions: HashMap<u8, Vec<(BlockKey, u32, u32)>> = HashMap::new();
+        let mut promotions: HashMap<u8, Vec<Promotion>> = HashMap::new();
         let mut slots = Vec::with_capacity(keys.len());
         {
             let mut idx = self.index.lock();
@@ -129,8 +129,8 @@ impl Node {
             for (k, step) in keys.iter().zip(idx.begin_load(s, keys)) {
                 match step {
                     LoadStep::Host { slot, .. } => slots.push(slot as i64),
-                    LoadStep::Promote { dev, disk_slot, host_slot, .. } => {
-                        promotions.entry(dev).or_default().push((*k, disk_slot, host_slot));
+                    LoadStep::Promote { dev, disk_slot, host_slot, verify, .. } => {
+                        promotions.entry(dev).or_default().push(Promotion { key: *k, disk_slot, host_slot, verify: verify && self.cfg.verify_crc });
                         slots.push(-1);
                     }
                     LoadStep::Wait | LoadStep::Missing => slots.push(-1),
@@ -250,13 +250,13 @@ impl Node {
     /// `PROMOTE_PART` blocks. Each part checks and publishes its own blocks as
     /// soon as it completes, so checksumming one part overlaps reading the
     /// next on the device's other rings.
-    fn promote(self: &Arc<Self>, dev: u8, items: Vec<(BlockKey, u32, u32)>) {
+    fn promote(self: &Arc<Self>, dev: u8, items: Vec<Promotion>) {
         const PROMOTE_PART: usize = 128;
         let device = &self.devices[dev as usize];
         let per = items.len().div_ceil(device.file.rings()).clamp(1, PROMOTE_PART);
         for part in items.chunks(per) {
             let part = part.to_vec();
-            let ios = part.iter().map(|&(_, disk_slot, host_slot)| SlotIo::whole(disk_slot, self.host.slot_ptr(host_slot), self.cfg.slot_bytes)).collect();
+            let ios = part.iter().map(|p| SlotIo::whole(p.disk_slot, self.host.slot_ptr(p.host_slot), self.cfg.slot_bytes)).collect();
             let node = self.clone();
             device.submit_part(
                 ios,
@@ -265,10 +265,10 @@ impl Node {
                     if let Err(e) = &res {
                         warn!(dev, error = %e, "promotion read failed");
                     }
-                    let ok: Vec<bool> = part.iter().map(|&(k, _, host_slot)| res.is_ok() && node.slot_holds(host_slot, k)).collect();
+                    let ok: Vec<bool> = part.iter().map(|p| res.is_ok() && node.slot_holds(p)).collect();
                     let mut idx = node.index.lock();
-                    for (&(k, _, _), &good) in part.iter().zip(&ok) {
-                        idx.finish_promotion(k, good);
+                    for (p, &good) in part.iter().zip(&ok) {
+                        idx.finish_promotion(p.key, good);
                     }
                     node.collect_events(&mut idx);
                     drop(idx);
@@ -281,12 +281,12 @@ impl Node {
         }
     }
 
-    /// Whether a host slot that was just filled from disk holds block `key`.
-    fn slot_holds(&self, host_slot: u32, key: BlockKey) -> bool {
+    /// Whether a host slot that was just filled from disk holds the block.
+    fn slot_holds(&self, p: &Promotion) -> bool {
         // The slot is being filled for this promotion only; no one else reads or writes it.
-        let slot = unsafe { self.host.slot(host_slot) };
+        let slot = unsafe { self.host.slot(p.host_slot) };
         match SlotHeader::decode(slot, self.cfg.fingerprint) {
-            Some(h) if h.key == key && h.data_len as usize == self.cfg.data_len => !self.cfg.verify_crc || h.data_matches(slot),
+            Some(h) if h.key == p.key && h.data_len as usize == self.cfg.data_len => !p.verify || h.data_matches(slot),
             _ => false,
         }
     }
@@ -339,6 +339,14 @@ impl Node {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct Promotion {
+    key: BlockKey,
+    disk_slot: u32,
+    host_slot: u32,
+    verify: bool,
 }
 
 type Found = Vec<Vec<(u32, u32, BlockKey, BlockKey)>>;
