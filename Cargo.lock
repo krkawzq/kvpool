@@ -232,6 +232,7 @@ dependencies = [
  "rmp-serde",
  "serde",
  "serde_bytes",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

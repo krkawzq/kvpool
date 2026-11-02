@@ -44,13 +44,13 @@ impl Device {
     /// Splits `ios` into one job per ring so a large batch uses every ring,
     /// and calls `done` once with the first error, after all parts finish.
     pub fn submit(&self, ios: Vec<SlotIo>, write: bool, done: Done) {
-        let parts = self.file.rings().min(ios.len()).max(1);
-        let per = ios.len().div_ceil(parts).max(1);
-        let pending = Arc::new(parking_lot::Mutex::new((parts, Ok(()), Some(done))));
+        let per = ios.len().div_ceil(self.file.rings()).max(1);
         let mut chunks: Vec<Vec<SlotIo>> = ios.chunks(per).map(<[SlotIo]>::to_vec).collect();
         if chunks.is_empty() {
             chunks.push(Vec::new());
         }
+        // Count the parts actually queued: fewer blocks than rings give fewer parts.
+        let pending = Arc::new(parking_lot::Mutex::new((chunks.len(), Ok(()), Some(done))));
         for chunk in chunks {
             let p = pending.clone();
             let part_done: Done = Box::new(move |res| {
@@ -90,5 +90,26 @@ fn serve(file: Arc<SlotFile>, ring: usize, reads: Receiver<Job>, writes: Receive
             file.read(ring, &job.ios)
         };
         (job.done)(res);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kvpool_core::AlignedBuf;
+
+    #[test]
+    fn done_runs_once_for_any_batch_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SlotFile::open(&dir.path().join("slots.bin"), 4096, 64, 4, 8).unwrap();
+        let dev = Device::start(file, 0);
+        let buf = AlignedBuf::new(64 * 4096);
+        for n in [0usize, 1, 3, 5, 6, 64] {
+            let ios = (0..n).map(|i| SlotIo::whole(i as u32, unsafe { buf.as_ptr().add(i * 4096) }, 4096)).collect();
+            let (tx, rx) = crossbeam_channel::bounded(2);
+            dev.submit(ios, true, Box::new(move |r| tx.send(r.is_ok()).unwrap()));
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(true), "batch of {n}");
+            assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "done called twice for {n}");
+        }
     }
 }

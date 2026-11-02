@@ -72,7 +72,10 @@ pub struct Node {
 
 impl Node {
     pub fn open(cfg: NodeConfig) -> Result<Arc<Node>> {
-        let host = HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots).context("create host pool")?;
+        let started = Instant::now();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(32));
+        let host = HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots, threads).context("create host pool")?;
+        info!(secs = started.elapsed().as_secs_f64(), threads, "host pool faulted in");
         info!(gib = host.len() as f64 / (1u64 << 30) as f64, slots = cfg.host_slots, "host pool ready");
         let net = if cfg.rails.is_empty() { None } else { Some(Net::new(&cfg.node_name, &cfg.rails, &host)?) };
         let mut files = Vec::new();

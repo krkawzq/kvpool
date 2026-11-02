@@ -20,9 +20,12 @@ unsafe impl Send for HostPool {}
 unsafe impl Sync for HostPool {}
 
 impl HostPool {
-    /// Creates and fully backs `nslots * slot_bytes` bytes, so running out of
-    /// memory fails here rather than as SIGBUS on first touch.
-    pub fn create(name: &str, slot_bytes: usize, nslots: u32) -> Result<Self> {
+    /// Creates `nslots * slot_bytes` bytes and faults every page in up front,
+    /// using `threads` threads (tmpfs `fallocate` holds the inode lock, so it
+    /// cannot be parallelised). The caller checks that the memory is
+    /// available; touching beyond it would SIGBUS here, at startup, rather
+    /// than under load.
+    pub fn create(name: &str, slot_bytes: usize, nslots: u32, threads: usize) -> Result<Self> {
         if slot_bytes % PAGE != 0 {
             return Err(Error::Config(format!("slot size {slot_bytes} is not a multiple of {PAGE}")));
         }
@@ -33,16 +36,29 @@ impl HostPool {
             return Err(Error::Os("memfd_create", std::io::Error::last_os_error()));
         }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        if unsafe { libc::fallocate(raw, 0, 0, size as libc::off_t) } != 0 {
-            return Err(Error::Os("fallocate host pool", std::io::Error::last_os_error()));
+        if unsafe { libc::ftruncate(raw, size as libc::off_t) } != 0 {
+            return Err(Error::Os("size host pool", std::io::Error::last_os_error()));
         }
-        let base = map(raw, size)?;
+        let base = map(raw, size, false)?;
+        let per = size.div_ceil(threads.max(1)).div_ceil(PAGE) * PAGE;
+        let addr = base as usize;
+        std::thread::scope(|s| {
+            for start in (0..size).step_by(per.max(PAGE)) {
+                let end = (start + per).min(size);
+                s.spawn(move || {
+                    for off in (start..end).step_by(PAGE) {
+                        // Writing (not reading) allocates the page.
+                        unsafe { std::ptr::write_volatile((addr + off) as *mut u8, 0) };
+                    }
+                });
+            }
+        });
         Ok(HostPool { fd, base, slot_bytes, nslots })
     }
 
     /// Maps a pool created by another process from its fd.
     pub fn attach(fd: OwnedFd, slot_bytes: usize, nslots: u32) -> Result<Self> {
-        let base = map(fd.as_raw_fd(), slot_bytes * nslots as usize)?;
+        let base = map(fd.as_raw_fd(), slot_bytes * nslots as usize, true)?;
         Ok(HostPool { fd, base, slot_bytes, nslots })
     }
 
@@ -98,13 +114,14 @@ impl Drop for HostPool {
     }
 }
 
-fn map(fd: RawFd, size: usize) -> Result<*mut u8> {
+fn map(fd: RawFd, size: usize, populate: bool) -> Result<*mut u8> {
+    let flags = libc::MAP_SHARED | if populate { libc::MAP_POPULATE } else { 0 };
     let p = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             size,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_POPULATE,
+            flags,
             fd,
             0,
         )

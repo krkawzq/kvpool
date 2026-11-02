@@ -39,12 +39,22 @@ impl Net {
     /// `rails` are UCX device names such as `mlx5_0:1`, one agent each.
     pub fn new(node: &str, rails: &[String], host: &HostPool) -> Result<Net> {
         let started = Instant::now();
-        let mut agents = Vec::new();
-        for (i, dev) in rails.iter().enumerate() {
-            let a = Agent::new(&format!("{node}-r{i}"), dev).with_context(|| format!("NIXL agent on {dev}"))?;
-            a.register_dram(host.base(), host.len()).with_context(|| format!("register host pool on {dev}"))?;
-            agents.push(a);
-        }
+        // Registration pins and maps the whole pool per NIC; the rails do it in parallel.
+        let (base, len) = (host.base() as usize, host.len());
+        let agents = std::thread::scope(|s| {
+            let handles: Vec<_> = rails
+                .iter()
+                .enumerate()
+                .map(|(i, dev)| {
+                    s.spawn(move || -> Result<Agent> {
+                        let a = Agent::new(&format!("{node}-r{i}"), dev).with_context(|| format!("NIXL agent on {dev}"))?;
+                        a.register_dram(base as *mut u8, len).with_context(|| format!("register host pool on {dev}"))?;
+                        Ok(a)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("rail setup panicked")).collect::<Result<Vec<_>>>()
+        })?;
         info!(rails = agents.len(), secs = started.elapsed().as_secs_f64(), "RDMA rails ready");
         Ok(Net { node: node.to_string(), agents, peers: Mutex::new(HashMap::new()) })
     }
