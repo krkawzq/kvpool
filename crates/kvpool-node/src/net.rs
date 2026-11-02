@@ -26,8 +26,13 @@ pub struct Net {
     peers: Mutex<HashMap<String, Arc<Peer>>>,
 }
 
+/// Control connections per peer, so concurrent pulls do not queue behind
+/// each other's pin round trips.
+const CONNS_PER_PEER: usize = 4;
+
 pub struct Peer {
-    conn: Mutex<TcpStream>,
+    conns: Vec<Mutex<TcpStream>>,
+    next: std::sync::atomic::AtomicUsize,
     /// Remote agent name for each local rail.
     remote_agents: Vec<String>,
     base: u64,
@@ -80,8 +85,14 @@ impl Net {
         for (agent, md) in self.agents.iter().zip(&rails) {
             remote_agents.push(agent.load_remote(md)?);
         }
+        let mut conns = vec![Mutex::new(conn)];
+        for _ in 1..CONNS_PER_PEER {
+            let c = TcpStream::connect(addr).with_context(|| format!("connect to peer {addr}"))?;
+            c.set_nodelay(true)?;
+            conns.push(Mutex::new(c));
+        }
         info!(peer = addr, node, rails = n, "connected to peer");
-        let p = Arc::new(Peer { conn: Mutex::new(conn), remote_agents, base, slot_bytes, nslots });
+        let p = Arc::new(Peer { conns, next: Default::default(), remote_agents, base, slot_bytes, nslots });
         self.peers.lock().insert(addr.to_string(), p.clone());
         Ok(p)
     }
@@ -109,7 +120,11 @@ impl Net {
         }
         let keys: Vec<BlockKey> = blocks.iter().map(|b| b.0).collect();
         let t0 = Instant::now();
-        let mut conn = peer.conn.lock();
+        // Take an idle connection if there is one, else wait on the next in turn.
+        let mut conn = match peer.conns.iter().find_map(|c| c.try_lock()) {
+            Some(c) => c,
+            None => peer.conns[peer.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % peer.conns.len()].lock(),
+        };
         write_frame(&mut *conn, &Request::Acquire { keys: encode_keys(&keys), wait_ms: 5_000 }, None)?;
         let remote = match read_frame(&mut *conn)? {
             Some(Reply::Slots { slots, .. }) => slots,
