@@ -50,6 +50,9 @@ pub enum Request {
     TakeEvents,
     /// Peer daemons: exchange RDMA metadata (one blob per rail) and pool geometry.
     NetHello { node: String },
+    /// Peer daemons: stream this node's block presence (a snapshot, then
+    /// changes) as `dir_delta` frames for the rest of the connection.
+    Subscribe { node: String },
     /// Copy blocks from the host pool of the daemon at `peer` (`host:port`)
     /// into this node's host pool, where they are published as ordinary
     /// blocks. Returns at once unless `wait_ms` > 0; blocks in flight count
@@ -90,6 +93,16 @@ pub enum Reply {
         slot_bytes: u64,
         nslots: u32,
     },
+    /// Blocks that gained (`present`) or lost (`absent`) their last usable
+    /// copy on the sending node. `snapshot_done` marks the end of the initial
+    /// snapshot.
+    DirDelta {
+        #[serde(with = "serde_bytes")]
+        present: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        absent: Vec<u8>,
+        snapshot_done: bool,
+    },
     /// Blocks copied (or being copied) by a `fetch`, and how many of the
     /// leading ones have a finished copy on this node when the reply is sent.
     Fetched { started: u32, ready_prefix: u32 },
@@ -110,6 +123,10 @@ pub struct Stats {
     pub writeback_failures: u64,
     pub fetched_blocks: u64,
     pub fetch_failures: u64,
+    /// Blocks other nodes hold, as known from their subscriptions.
+    pub directory_entries: u64,
+    /// Lookups that started a pull from a peer.
+    pub auto_fetches: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

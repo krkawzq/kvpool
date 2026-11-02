@@ -217,6 +217,16 @@ impl Index {
         keys.iter().take_while(|k| self.entries.get(k).is_some_and(Entry::ready)).count()
     }
 
+    /// Whether a block has a finished copy (host or disk) on this node.
+    pub fn present(&self, key: BlockKey) -> bool {
+        self.entries.get(&key).is_some_and(Entry::ready)
+    }
+
+    /// Every block with a finished copy on this node.
+    pub fn present_keys(&self) -> Vec<BlockKey> {
+        self.entries.iter().filter(|(_, e)| e.ready()).map(|(k, _)| *k).collect()
+    }
+
     /// Marks a sequence of blocks as just used, tail first.
     pub fn touch(&mut self, keys: &[BlockKey]) {
         let base = self.next_tick(keys.len() as u64);

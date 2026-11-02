@@ -47,6 +47,10 @@ struct Args {
     /// Comma-separated UCX devices, one RDMA rail each (e.g. mlx5_0:1,...,mlx5_7:1).
     #[arg(long, value_delimiter = ',')]
     rails: Vec<String>,
+    /// Comma-separated peer daemon addresses (their --listen); a local miss
+    /// that a peer holds is pulled from it.
+    #[arg(long, value_delimiter = ',')]
+    peers: Vec<String>,
     /// Node name used for NIXL agents; defaults to the host name.
     #[arg(long)]
     node_name: Option<String>,
@@ -90,6 +94,7 @@ fn main() -> Result<()> {
         event_backlog: 1 << 20,
         node_name: a.node_name.clone().unwrap_or_else(hostname),
         rails: a.rails.clone(),
+        peers: a.peers.clone(),
     };
     let node = Node::open(cfg)?;
     if let Some(addr) = &a.listen {

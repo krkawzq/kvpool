@@ -14,7 +14,7 @@ use kvpool_core::header::HEADER_BYTES;
 use tracing::{debug, info, warn};
 
 use crate::node::Node;
-use crate::proto::{decode_keys, read_frame, write_frame, Reply, Request};
+use crate::proto::{decode_keys, encode_keys, read_frame, write_frame, Reply, Request};
 
 /// Accepts peer daemons on `addr`; they use the same protocol as local clients.
 pub fn serve_peers(node: Arc<Node>, addr: &str) -> Result<()> {
@@ -65,6 +65,10 @@ pub fn serve(node: Arc<Node>, path: &Path) -> Result<()> {
 
 fn handle<S: Read + Write + AsRawFd>(node: &Arc<Node>, session: u64, mut conn: S) -> Result<()> {
     while let Some(req) = read_frame::<Request, _>(&mut conn)? {
+        if let Request::Subscribe { node: peer } = &req {
+            info!(session, peer, "directory subscriber connected");
+            return stream_presence(node, &mut conn);
+        }
         let mut fd = None;
         let reply = match dispatch(node, session, req, &mut fd) {
             Ok(r) => r,
@@ -73,6 +77,32 @@ fn handle<S: Read + Write + AsRawFd>(node: &Arc<Node>, session: u64, mut conn: S
         write_frame(&mut conn, &reply, fd)?;
     }
     Ok(())
+}
+
+/// Sends this node's block presence to a subscribed peer: the snapshot in
+/// bounded frames, then changes as they happen, until the peer goes away.
+fn stream_presence<S: Write + AsRawFd>(node: &Arc<Node>, conn: &mut S) -> Result<()> {
+    const PER_FRAME: usize = 1 << 20;
+    let (snapshot, rx) = node.subscribe();
+    let chunks: Vec<&[kvpool_core::BlockKey]> = if snapshot.is_empty() { vec![&[][..]] } else { snapshot.chunks(PER_FRAME).collect() };
+    let last = chunks.len() - 1;
+    for (i, c) in chunks.into_iter().enumerate() {
+        let frame = Reply::DirDelta { present: encode_keys(c), absent: Vec::new(), snapshot_done: i == last };
+        write_frame(conn, &frame, None)?;
+    }
+    loop {
+        // Batch whatever piled up while the previous frame was being sent.
+        let first = rx.recv()?;
+        let (mut present, mut absent) = (first.present.clone(), first.absent.clone());
+        while let Ok(d) = rx.try_recv() {
+            present.extend_from_slice(&d.present);
+            absent.extend_from_slice(&d.absent);
+            if present.len() + absent.len() > PER_FRAME {
+                break;
+            }
+        }
+        write_frame(conn, &Reply::DirDelta { present: encode_keys(&present), absent: encode_keys(&absent), snapshot_done: false }, None)?;
+    }
 }
 
 fn dispatch(node: &Arc<Node>, session: u64, req: Request, fd: &mut Option<i32>) -> Result<Reply> {
@@ -139,6 +169,7 @@ fn dispatch(node: &Arc<Node>, session: u64, req: Request, fd: &mut Option<i32>) 
             let ready_prefix = node.wait_present(&keys, Duration::from_millis(wait_ms as u64));
             Reply::Fetched { started, ready_prefix }
         }
+        Request::Subscribe { .. } => unreachable!("handled before dispatch"),
         Request::Stats => Reply::Stats(node.stats()),
         Request::TakeEvents => Reply::Events { events: node.take_events() },
     })

@@ -17,6 +17,7 @@ use parking_lot::{Condvar, Mutex};
 use tracing::{info, warn};
 
 use crate::io::Device;
+use crate::dir::{Delta, Directory};
 use crate::net::Net;
 use crate::proto::{EventMsg, Stats};
 
@@ -45,6 +46,8 @@ pub struct NodeConfig {
     /// UCX devices used for cross-node transfers, one rail each; empty
     /// disables RDMA.
     pub rails: Vec<String>,
+    /// Peer daemons (`host:port`) whose blocks this node may pull on a miss.
+    pub peers: Vec<String>,
 }
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ struct Counters {
     writeback_failures: AtomicU64,
     fetched: AtomicU64,
     fetch_failures: AtomicU64,
+    auto_fetches: AtomicU64,
 }
 
 pub struct Node {
@@ -64,6 +68,8 @@ pub struct Node {
     changed: Condvar,
     pub host: HostPool,
     pub net: Option<Net>,
+    dir: Option<Arc<Directory>>,
+    subscribers: Mutex<Vec<crossbeam_channel::Sender<Arc<Delta>>>>,
     devices: Vec<Device>,
     events: Mutex<std::collections::VecDeque<Event>>,
     counters: Counters,
@@ -96,12 +102,15 @@ impl Node {
         let index = Index::recovered(icfg, found, gens);
         info!(blocks = recovered, secs = started.elapsed().as_secs_f64(), "recovered slot files");
         let devices = files.into_iter().enumerate().map(|(i, f)| Device::start(f, i)).collect();
+        let cfg_peers = cfg.peers.clone();
         let node = Arc::new(Node {
             cfg,
             index: Mutex::new(index),
             changed: Condvar::new(),
             host,
             net,
+            dir: (!cfg_peers.is_empty()).then(|| Directory::new(cfg_peers)),
+            subscribers: Mutex::new(Vec::new()),
             devices,
             events: Mutex::new(Default::default()),
             counters: Counters::default(),
@@ -109,6 +118,9 @@ impl Node {
         });
         let n = node.clone();
         std::thread::Builder::new().name("writeback".into()).spawn(move || n.writeback_loop())?;
+        if let Some(d) = &node.dir {
+            d.start(node.cfg.node_name.clone());
+        }
         Ok(node)
     }
 
@@ -122,9 +134,41 @@ impl Node {
         self.collect_events(&mut idx);
     }
 
-    pub fn lookup(&self, keys: &[BlockKey]) -> (u32, u32) {
+    /// Leading blocks available on this node (including pulls in flight)
+    /// and leading blocks already in the host pool. A run that is missing
+    /// here but held by a peer is pulled from that peer and counted as
+    /// available, so the caller treats it like a disk promotion.
+    pub fn lookup(self: &Arc<Self>, keys: &[BlockKey]) -> (u32, u32) {
         let l = self.index.lock().lookup(keys);
+        if l.hits < keys.len() && self.net.is_some() {
+            if let Some(dir) = &self.dir {
+                if let Some((peer, run)) = dir.best_run(&keys[l.hits..]) {
+                    let blocks: Vec<(BlockKey, BlockKey)> = (l.hits..l.hits + run)
+                        .map(|i| (keys[i], if i == 0 { BlockKey::NONE } else { keys[i - 1] }))
+                        .collect();
+                    if self.fetch_from(peer, &blocks).is_ok_and(|n| n > 0) {
+                        self.counters.auto_fetches.fetch_add(1, Ordering::Relaxed);
+                        let l = self.index.lock().lookup(keys);
+                        return (l.hits as u32, l.host_hits as u32);
+                    }
+                }
+            }
+        }
         (l.hits as u32, l.host_hits as u32)
+    }
+
+    fn fetch_from(self: &Arc<Self>, peer: usize, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
+        let addr = self.dir.as_ref().expect("directory").peers[peer].clone();
+        self.start_fetch(&addr, Some(peer), blocks)
+    }
+
+    /// This node's present blocks and a channel of later presence changes,
+    /// taken atomically so no change is missed or reported twice.
+    pub fn subscribe(&self) -> (Vec<BlockKey>, crossbeam_channel::Receiver<Arc<Delta>>) {
+        let idx = self.index.lock();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        self.subscribers.lock().push(tx);
+        (idx.present_keys(), rx)
     }
 
     pub fn touch(&self, keys: &[BlockKey]) {
@@ -232,6 +276,10 @@ impl Node {
     /// them as pending hits and loads wait for them. Returns the number of
     /// blocks started.
     pub fn fetch(self: &Arc<Self>, peer: &str, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
+        self.start_fetch(peer, None, blocks)
+    }
+
+    fn start_fetch(self: &Arc<Self>, peer: &str, peer_idx: Option<usize>, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
         anyhow::ensure!(self.net.is_some(), "this daemon has no RDMA rails");
         let wanted: Vec<(BlockKey, u32)> = {
             let mut idx = self.index.lock();
@@ -245,11 +293,11 @@ impl Node {
         let started = wanted.len() as u32;
         let node = self.clone();
         let peer = peer.to_string();
-        std::thread::Builder::new().name("fetch".into()).spawn(move || node.finish_fetch(&peer, wanted))?;
+        std::thread::Builder::new().name("fetch".into()).spawn(move || node.finish_fetch(&peer, peer_idx, wanted))?;
         Ok(started)
     }
 
-    fn finish_fetch(&self, peer: &str, wanted: Vec<(BlockKey, u32)>) {
+    fn finish_fetch(&self, peer: &str, peer_idx: Option<usize>, wanted: Vec<(BlockKey, u32)>) {
         let net = self.net.as_ref().expect("fetch requires rails");
         let arrived = match net.pull(peer, &self.host, &wanted) {
             Ok(a) => a,
@@ -269,6 +317,11 @@ impl Node {
         idx.finish_store(DAEMON, &bad, false);
         self.collect_events(&mut idx);
         drop(idx);
+        if !bad.is_empty() {
+            if let (Some(dir), Some(i)) = (&self.dir, peer_idx) {
+                dir.note_failure(i);
+            }
+        }
         self.counters.fetched.fetch_add(good.len() as u64, Ordering::Relaxed);
         self.counters.fetch_failures.fetch_add(bad.len() as u64, Ordering::Relaxed);
         self.changed.notify_all();
@@ -289,6 +342,8 @@ impl Node {
             writeback_failures: self.counters.writeback_failures.load(Ordering::Relaxed),
             fetched_blocks: self.counters.fetched.load(Ordering::Relaxed),
             fetch_failures: self.counters.fetch_failures.load(Ordering::Relaxed),
+            directory_entries: self.dir.as_ref().map_or(0, |d| d.entries() as u64),
+            auto_fetches: self.counters.auto_fetches.load(Ordering::Relaxed),
         }
     }
 
@@ -314,6 +369,7 @@ impl Node {
         if new.is_empty() {
             return;
         }
+        self.publish_presence(idx, &new);
         let mut q = self.events.lock();
         q.extend(new);
         while q.len() > self.cfg.event_backlog {
@@ -325,6 +381,29 @@ impl Node {
     /// `PROMOTE_PART` blocks. Each part checks and publishes its own blocks as
     /// soon as it completes, so checksumming one part overlaps reading the
     /// next on the device's other rings.
+    /// Turns tier events into presence changes for subscribers: a block is
+    /// present while any finished copy exists. Runs under the index lock, so
+    /// subscribers see changes in order.
+    fn publish_presence(&self, idx: &Index, events: &[Event]) {
+        let mut subs = self.subscribers.lock();
+        if subs.is_empty() {
+            return;
+        }
+        let mut d = Delta::default();
+        for e in events {
+            match *e {
+                Event::Stored { key, .. } => d.present.push(key),
+                Event::Removed { key, .. } if !idx.present(key) => d.absent.push(key),
+                Event::Removed { .. } => {}
+            }
+        }
+        if d.present.is_empty() && d.absent.is_empty() {
+            return;
+        }
+        let d = Arc::new(d);
+        subs.retain(|tx| tx.send(d.clone()).is_ok());
+    }
+
     fn promote(self: &Arc<Self>, dev: u8, items: Vec<Promotion>) {
         const PROMOTE_PART: usize = 128;
         let device = &self.devices[dev as usize];
