@@ -506,35 +506,70 @@ struct Promotion {
 type Found = Vec<Vec<(u32, u32, BlockKey, BlockKey)>>;
 
 /// Reads the last page of every slot and returns the valid blocks and the
-/// generation found in each slot header.
+/// generation found in each slot header. Devices are scanned at the same
+/// time, and each device's slot range is split across its rings.
 fn scan(files: &[SlotFile], fingerprint: u64) -> Result<(Found, Vec<Vec<u32>>)> {
+    std::thread::scope(|s| {
+        let devices: Vec<_> = files
+            .iter()
+            .map(|f| {
+                s.spawn(move || -> Result<(Vec<(u32, u32, BlockKey, BlockKey)>, Vec<u32>)> {
+                    let n = f.nslots() as usize;
+                    let per = n.div_ceil(f.rings()).max(1);
+                    let parts: Vec<_> = (0..f.rings())
+                        .map(|ring| {
+                            let range = (ring * per).min(n)..((ring + 1) * per).min(n);
+                            s.spawn(move || scan_range(f, ring, range, fingerprint))
+                        })
+                        .collect();
+                    let mut blocks = Vec::new();
+                    let mut gens = vec![0u32; n];
+                    for p in parts {
+                        let (b, g) = p.join().expect("scan thread panicked")?;
+                        for &(slot, generation) in &g {
+                            gens[slot as usize] = generation;
+                        }
+                        blocks.extend(b);
+                    }
+                    Ok((blocks, gens))
+                })
+            })
+            .collect();
+        let mut found = Vec::new();
+        let mut gens = Vec::new();
+        for d in devices {
+            let (b, g) = d.join().expect("scan thread panicked")?;
+            found.push(b);
+            gens.push(g);
+        }
+        Ok((found, gens))
+    })
+}
+
+/// Valid blocks in `range` of one slot file, and (slot, generation) of every
+/// decodable header there.
+#[allow(clippy::type_complexity)]
+fn scan_range(f: &SlotFile, ring: usize, range: std::ops::Range<usize>, fingerprint: u64) -> Result<(Vec<(u32, u32, BlockKey, BlockKey)>, Vec<(u32, u32)>)> {
     const BATCH: usize = 4096;
-    let mut found = Vec::new();
+    let buf = AlignedBuf::new(BATCH * PAGE);
+    let tail = f.slot_bytes() - PAGE;
+    let mut blocks = Vec::new();
     let mut gens = Vec::new();
-    for f in files {
-        let n = f.nslots() as usize;
-        let mut g = vec![0u32; n];
-        let mut blocks = Vec::new();
-        let buf = AlignedBuf::new(BATCH * PAGE);
-        let tail = f.slot_bytes() - PAGE;
-        for start in (0..n).step_by(BATCH) {
-            let end = (start + BATCH).min(n);
-            let ios: Vec<SlotIo> = (start..end)
-                .map(|s| SlotIo { slot: s as u32, offset: tail, buf: unsafe { buf.as_ptr().add((s - start) * PAGE) }, len: PAGE })
-                .collect();
-            f.read(0, &ios).with_context(|| format!("scan {}", f.path().display()))?;
-            for io in &ios {
-                let page = unsafe { std::slice::from_raw_parts(io.buf, PAGE) };
-                // Generations are kept for every decodable header, so slot reuse
-                // never repeats a generation that may still be named elsewhere.
-                if let Some(h) = SlotHeader::decode(page, fingerprint) {
-                    g[io.slot as usize] = h.generation;
-                    blocks.push((io.slot, h.generation, h.key, h.parent));
-                }
+    for start in range.clone().step_by(BATCH) {
+        let end = (start + BATCH).min(range.end);
+        let ios: Vec<SlotIo> = (start..end)
+            .map(|s| SlotIo { slot: s as u32, offset: tail, buf: unsafe { buf.as_ptr().add((s - start) * PAGE) }, len: PAGE })
+            .collect();
+        f.read(ring, &ios).with_context(|| format!("scan {}", f.path().display()))?;
+        for io in &ios {
+            let page = unsafe { std::slice::from_raw_parts(io.buf, PAGE) };
+            // Generations are kept for every decodable header, so slot reuse
+            // never repeats a generation that may still be named elsewhere.
+            if let Some(h) = SlotHeader::decode(page, fingerprint) {
+                gens.push((io.slot, h.generation));
+                blocks.push((io.slot, h.generation, h.key, h.parent));
             }
         }
-        found.push(blocks);
-        gens.push(g);
     }
-    Ok((found, gens))
+    Ok((blocks, gens))
 }
