@@ -105,15 +105,28 @@ impl Directory {
             let node = node.clone();
             std::thread::Builder::new()
                 .name(format!("dir-{i}"))
-                .spawn(move || loop {
-                    if let Err(e) = dir.follow(i, &node) {
-                        warn!(peer = dir.peers[i], error = %e, "directory subscription lost");
+                .spawn(move || {
+                    // Report the first failure of an outage only; retries are quiet.
+                    let mut reported = false;
+                    loop {
+                        match dir.follow(i, &node) {
+                            Err(e) if !reported => {
+                                warn!(peer = dir.peers[i], error = %e, "directory subscription lost; retrying every second");
+                                reported = true;
+                            }
+                            Err(_) => {}
+                            Ok(()) => reported = false,
+                        }
+                        dir.forget_peer(i);
+                        std::thread::sleep(Duration::from_secs(1));
                     }
-                    dir.forget_peer(i);
-                    std::thread::sleep(Duration::from_secs(1));
                 })
                 .expect("spawn directory follower");
         }
+    }
+
+    fn connected(&self, i: usize) {
+        self.backoff.lock()[i] = None;
     }
 
     fn follow(&self, i: usize, node: &str) -> Result<()> {
@@ -127,6 +140,7 @@ impl Directory {
                     self.apply(i, &decode_keys(&present)?, &decode_keys(&absent)?);
                     if snapshot_done && first {
                         first = false;
+                        self.connected(i);
                         info!(peer = self.peers[i], entries = self.entries(), "directory snapshot received");
                     }
                 }
