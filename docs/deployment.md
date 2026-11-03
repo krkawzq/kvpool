@@ -8,11 +8,12 @@
 cd /mnt/shared-storage-user/dnacoding/wangzhongqi/Code/Project/kvpool
 export CARGO_TARGET_DIR=/nvme/<dir>/kvpool-target          # pod 本地盘
 export NIXL_LIB_DIR=<venv>/lib/python3.12/site-packages/.nixl_cu13.mesonpy.libs
+export TMPDIR=/nvme/<dir>/tmp       # 槽位文件用 O_DIRECT，pod 的 /tmp 是 tmpfs，不支持
 cargo build --release --workspace && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 cp $CARGO_TARGET_DIR/release/{kvpool-node,kvpool-router,kvpool-router-sim,kvpool-bench} target-bin/
 ```
 
-Python 测试（`python/tests`）需要 `KVPOOL_NODE` 指向编译出的 daemon，以及能 import vLLM 与 `kvpool_native` 的环境。
+Python 测试（`python/tests`）需要 `KVPOOL_NODE` 指向编译出的 daemon、`KVPOOL_TEST_DISK_ROOT` 指向本地盘，以及能 import vLLM（含 `SchedulerLoad`，即 vllm-wzq 当前提交）与 `kvpool_native` 的环境；`kvpool_native` 取编译出的 `libkvpool_native.so`，复制为 `python/kvpool_native.abi3.so`。不需要 GPU，CPU pod 即可。
 
 ## kvpool-node
 
