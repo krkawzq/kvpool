@@ -1,0 +1,18 @@
+[package]
+name = "kvpool-router"
+description = "Cluster router: places every request over the kvpool KV-cache topology"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kvpool-core = { path = "../kvpool-core" }
+anyhow.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_bytes = "0.11"
+serde_json = "1"
+tracing.workspace = true
+tracing-subscriber.workspace = true
