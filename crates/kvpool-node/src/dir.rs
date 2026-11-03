@@ -8,10 +8,12 @@
 //! not need to know where caches live. When a subscription drops (peer gone
 //! or restarted) all of that peer's entries are forgotten; a wrong entry only
 //! costs a failed pull, never wrong data, because pulls verify block headers.
+//! For the same reason entries are keyed by the low 64 bits of block keys,
+//! which keeps the replica of a large cluster's directory small.
 
 use std::collections::HashMap;
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,11 +33,13 @@ pub struct Delta {
 
 pub struct Directory {
     pub peers: Vec<String>,
-    /// Bit i set: peer i holds the block.
-    holders: Mutex<HashMap<BlockKey, u64>>,
+    /// Low 64 bits of a block key -> bit i set when peer i holds the block.
+    holders: Mutex<HashMap<u64, u64>>,
     /// Peers whose last pull failed are skipped until this instant.
     backoff: Mutex<Vec<Option<Instant>>>,
     stopped: AtomicBool,
+    /// Rotates pulls among peers that hold the same run.
+    next_pick: AtomicU32,
     connections: Mutex<Vec<Option<TcpStream>>>,
     changed: Condvar,
 }
@@ -49,6 +53,7 @@ impl Directory {
             holders: Mutex::new(HashMap::new()),
             backoff: Mutex::new(vec![None; n]),
             stopped: AtomicBool::new(false),
+            next_pick: AtomicU32::new(0),
             connections: Mutex::new((0..n).map(|_| None).collect()),
             changed: Condvar::new(),
         })
@@ -62,13 +67,13 @@ impl Directory {
         let bit = 1u64 << peer;
         let mut h = self.holders.lock();
         for k in present {
-            *h.entry(*k).or_default() |= bit;
+            *h.entry(short(*k)).or_default() |= bit;
         }
         for k in absent {
-            if let Some(m) = h.get_mut(k) {
+            if let Some(m) = h.get_mut(&short(*k)) {
                 *m &= !bit;
                 if *m == 0 {
-                    h.remove(k);
+                    h.remove(&short(*k));
                 }
             }
         }
@@ -87,26 +92,29 @@ impl Directory {
     }
 
     /// The usable peer holding the longest run of `keys` from the start, and
-    /// the run length.
+    /// the run length. Ties rotate, so a prefix every node holds is not pulled
+    /// from the same node's NICs every time.
     pub fn best_run(&self, keys: &[BlockKey]) -> Option<(usize, usize)> {
         let now = Instant::now();
         let usable: u64 = self.backoff.lock().iter().enumerate().filter(|(_, b)| b.is_none_or(|t| t <= now)).fold(0, |m, (i, _)| m | 1 << i);
         let h = self.holders.lock();
-        let mut alive = h.get(keys.first()?).copied().unwrap_or(0) & usable;
+        let mut alive = h.get(&short(*keys.first()?)).copied().unwrap_or(0) & usable;
         if alive == 0 {
             return None;
         }
         let mut run = 1;
         // Narrow the candidate set while at least one peer still holds the run.
         for k in &keys[1..] {
-            let next = alive & h.get(k).copied().unwrap_or(0);
+            let next = alive & h.get(&short(*k)).copied().unwrap_or(0);
             if next == 0 {
                 break;
             }
             alive = next;
             run += 1;
         }
-        Some((alive.trailing_zeros() as usize, run))
+        let start = self.next_pick.fetch_add(1, Ordering::Relaxed) % 64;
+        let peer = (alive.rotate_right(start).trailing_zeros() + start) % 64;
+        Some((peer as usize, run))
     }
 
     /// Keeps a subscription to every peer, reconnecting forever.
@@ -168,7 +176,7 @@ impl Directory {
             anyhow::ensure!(!self.stopped.load(Ordering::Acquire), "directory is stopped");
             connections[i] = Some(conn.try_clone()?);
         }
-        write_frame(&mut conn, &Request::Subscribe { node: node.to_string() }, None)?;
+        write_frame(&mut conn, &Request::Subscribe { node: node.to_string(), telemetry: false }, None)?;
         let mut first = true;
         loop {
             match read_frame::<Reply, _>(&mut conn)? {
@@ -186,5 +194,31 @@ impl Directory {
                 None => bail!("peer closed the subscription"),
             }
         }
+    }
+}
+
+fn short(key: BlockKey) -> u64 {
+    key.0 as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn best_run_prefers_the_longest_holder_and_rotates_ties() {
+        let dir = Directory::new(vec!["a".into(), "b".into(), "c".into()]);
+        let keys: Vec<BlockKey> = (1..=4).map(BlockKey).collect();
+        dir.apply(0, &keys[..2], &[]);
+        dir.apply(1, &keys, &[]);
+        dir.apply(2, &keys, &[]);
+        let picks: Vec<_> = (0..4).map(|_| dir.best_run(&keys).unwrap()).collect();
+        assert!(picks.iter().all(|&(p, run)| run == 4 && p != 0), "peer a holds only half the run");
+        assert!(picks.iter().any(|&(p, _)| p == 1) && picks.iter().any(|&(p, _)| p == 2), "equal holders share the pulls");
+        dir.note_failure(1);
+        assert!((0..4).all(|_| dir.best_run(&keys) == Some((2, 4))), "a failed peer is skipped");
+        dir.forget_peer(2);
+        assert_eq!(dir.best_run(&keys), Some((0, 2)));
+        assert_eq!(dir.best_run(&keys[2..]), None);
     }
 }

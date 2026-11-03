@@ -289,6 +289,18 @@ impl Index {
         }
     }
 
+    /// Publishes a remote fill with its holder's canonical chain metadata.
+    /// A lookup may start in the middle of a prefix, so its first parent is
+    /// unknown until the fetched slot header has been verified.
+    pub fn finish_fetch(&mut self, key: BlockKey, parent: BlockKey) {
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        if e.filler != Some(DAEMON) || e.disk.is_some() {
+            return;
+        }
+        e.parent = parent;
+        self.finish_store(DAEMON, &[key], true);
+    }
+
     /// Pins every block for `session` and says how to get each one into the
     /// host pool. A block that turns out `Missing` is not pinned.
     pub fn begin_load(&mut self, session: SessionId, keys: &[BlockKey]) -> Vec<LoadStep> {
@@ -355,6 +367,14 @@ impl Index {
     pub fn pinned_host(&self, session: SessionId, key: BlockKey) -> Option<(u32, u32)> {
         self.pins.get(&session)?.get(&key)?;
         self.host_ready(key)
+    }
+
+    /// Whether `session` pins `key` while the daemon is still filling its host
+    /// copy (disk promotion or remote pull). A pinned block that is neither
+    /// ready nor filling lost its copies and will never become ready.
+    pub fn fill_pending(&self, session: SessionId, key: BlockKey) -> bool {
+        self.pins.get(&session).is_some_and(|p| p.contains_key(&key))
+            && self.entries.get(&key).is_some_and(|e| e.filler == Some(DAEMON) && e.host.is_some_and(|h| h.state == CopyState::Filling))
     }
 
     pub fn session_has_pins(&self, session: SessionId) -> bool {
@@ -431,6 +451,14 @@ impl Index {
             self.events.push(Event::Stored { key, parent: e.parent, tier });
         } else {
             self.drop_disk(key);
+            // Keep a live host copy eligible for retry after a transient device failure.
+            let ticket = self.next_tick(1);
+            if let Some(e) = self.entries.get_mut(&key) {
+                if e.host.is_some_and(|h| h.state == CopyState::Ready) {
+                    e.writeback_ticket = ticket;
+                    self.writeback.insert((ticket, key));
+                }
+            }
         }
     }
 
@@ -552,8 +580,22 @@ impl Index {
         if self.disks[dev].free() == 0 {
             self.evict_disk(dev, self.cfg.evict_batch.max(1) as usize);
         }
-        let (slot, generation) = self.disks[dev].alloc()?;
-        Some((dev as u8, slot, generation))
+        if let Some((slot, generation)) = self.disks[dev].alloc() {
+            return Some((dev as u8, slot, generation));
+        }
+        // Pins can temporarily make the preferred device unavailable. Keep
+        // its weighted turn accounted for, but use another device if possible.
+        let mut alternatives: Vec<usize> = (0..self.disks.len()).filter(|&d| d != dev).collect();
+        alternatives.sort_by_key(|&d| (std::cmp::Reverse(self.disk_credit[d]), d));
+        for d in alternatives {
+            if self.disks[d].free() == 0 {
+                self.evict_disk(d, self.cfg.evict_batch.max(1) as usize);
+            }
+            if let Some((slot, generation)) = self.disks[d].alloc() {
+                return Some((d as u8, slot, generation));
+            }
+        }
+        None
     }
 
     fn evict_disk(&mut self, dev: usize, n: usize) {
@@ -691,6 +733,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_promotion_is_no_longer_pending_for_its_readers() {
+        let mut idx = index(2, 8);
+        let a = keys(1..2);
+        store(&mut idx, &a);
+        write_back_all(&mut idx);
+        store(&mut idx, &keys(10..12));
+        assert!(matches!(idx.begin_load(5, &a)[0], LoadStep::Promote { .. }));
+        assert!(idx.fill_pending(5, a[0]));
+        assert!(!idx.fill_pending(6, a[0]), "only pinning sessions wait");
+        idx.finish_promotion(a[0], false);
+        assert!(!idx.fill_pending(5, a[0]), "a dropped copy must not look pending forever");
+        assert!(idx.pinned_host(5, a[0]).is_none());
+        idx.end_load(5, &a);
+        assert_eq!(idx.lookup(&a).hits, 0);
+    }
+
+    #[test]
     fn closing_a_session_releases_pins_and_abandons_its_stores() {
         let mut idx = index(4, 4);
         let a = keys(1..3);
@@ -799,5 +858,80 @@ mod tests {
         store(&mut host_only, &keys(12..14));
         assert_eq!(host_only.stats().writeback_queue, 0);
         assert_eq!(host_only.stats().blocks, 2);
+    }
+
+    #[test]
+    fn remote_suffix_publication_preserves_the_holders_parent() {
+        let mut idx = index(2, 2);
+        let key = BlockKey(50);
+        let parent = BlockKey(49);
+        idx.begin_store(DAEMON, &[(key, BlockKey::NONE)]);
+        assert_eq!(idx.begin_load(7, &[key]), vec![LoadStep::Wait]);
+        idx.finish_fetch(key, parent);
+        assert_eq!(idx.parent(key), Some(parent));
+        assert!(idx.pinned_host(7, key).is_some());
+        assert_eq!(idx.take_events(), vec![Event::Stored { key, parent, tier: Tier::Host }]);
+        let written = idx.take_writebacks(1);
+        assert_eq!(written[0].parent, parent);
+        idx.finish_writeback(key, true);
+        assert_eq!(idx.take_events(), vec![Event::Stored { key, parent, tier: Tier::Disk(0) }]);
+        idx.end_load(7, &[key]);
+
+        let other = BlockKey(60);
+        idx.begin_store(8, &[(other, BlockKey::NONE)]);
+        idx.finish_fetch(other, BlockKey(59));
+        assert!(idx.host_ready(other).is_none(), "a fetch completion cannot publish another session's write");
+        assert_eq!(idx.parent(other), Some(BlockKey::NONE));
+        idx.close_session(8);
+    }
+
+    #[test]
+    fn writeback_uses_an_available_device_while_the_preferred_one_is_pinned() {
+        let mut idx = Index::new(IndexConfig { host_slots: 4, disk_slots: vec![1, 1], disk_weights: vec![1000, 1], evict_batch: 1 });
+        store(&mut idx, &[BlockKey(1)]);
+        let first = idx.take_writebacks(1)[0];
+        assert_eq!(first.dev, 0);
+        store(&mut idx, &[BlockKey(2)]);
+        let second = idx.take_writebacks(1);
+        assert_eq!(second.len(), 1, "a pinned preferred device must not block a free device");
+        assert_eq!(second[0].dev, 1);
+        store(&mut idx, &[BlockKey(3)]);
+        assert!(idx.take_writebacks(1).is_empty(), "both in-flight disk slots stay reserved");
+        idx.finish_writeback(first.key, true);
+        let third = idx.take_writebacks(1);
+        assert_eq!(third[0].key, BlockKey(3));
+        assert_eq!(third[0].dev, 0);
+        idx.finish_writeback(second[0].key, true);
+        idx.finish_writeback(third[0].key, true);
+        assert_eq!(idx.lookup(&keys(1..4)).hits, 3);
+    }
+
+    #[test]
+    fn failed_writebacks_keep_readable_host_data_and_retry_without_stale_work() {
+        for retry_succeeds in [true, false] {
+            let mut idx = index(1, 2);
+            let key = BlockKey(1);
+            store(&mut idx, &[key]);
+            idx.begin_load(7, &[key]);
+            let first = idx.take_writebacks(1)[0];
+            idx.finish_writeback(key, false);
+            assert!(idx.pinned_host(7, key).is_some());
+            assert_eq!(idx.stats().disk_used, 0);
+            assert_eq!(idx.stats().writeback_queue, 1);
+            let retry = idx.take_writebacks(1)[0];
+            assert_eq!(retry.key, key);
+            assert_ne!(retry.disk_generation, first.disk_generation);
+            idx.finish_writeback(key, retry_succeeds);
+            idx.end_load(7, &[key]);
+            if retry_succeeds {
+                assert_eq!(idx.stats().disk_used, 1);
+                assert_eq!(idx.stats().writeback_queue, 0);
+            } else {
+                store(&mut idx, &[BlockKey(2)]);
+                let next = idx.take_writebacks(1);
+                assert_eq!(next.len(), 1);
+                assert_eq!(next[0].key, BlockKey(2), "eviction removes the failed block's pending retry");
+            }
+        }
     }
 }

@@ -15,6 +15,14 @@ Readiness and pinning:
   the step, unless the request is still waiting for a promotion.
 - The daemon pins a block once per session; the manager counts its own holders
   so shared prefixes are pinned and released once.
+- A block whose copy is lost before it reaches the host pool (a failed remote
+  pull or disk read, or an eviction between lookup and acquire) is reported
+  gone by the daemon and becomes a MISS at once, so the request recomputes it
+  instead of waiting for the promotion timeout.
+
+Load: with an `engine_id`, every step end reports the scheduler's queues to
+the daemon (`report_load`), which streams them to subscribed routers. A
+failed report is logged once and never fails the step.
 """
 
 from __future__ import annotations
@@ -45,6 +53,10 @@ from kvpool_vllm.keys import ZERO_KEY, group_namespace, request_salt
 import kvpool_native
 
 logger = init_logger(__name__)
+
+# Slot values of the daemon's acquire/poll replies besides real slot ids.
+_PENDING = -1
+_GONE = -2
 
 
 @dataclass(frozen=True)
@@ -104,6 +116,7 @@ class KvPoolManager(OffloadingManager):
         promote_timeout_s: float = 20.0,
         prefix_batch: int = 8192,
         window_batch: int = 64,
+        engine_id: str | None = None,
     ):
         self._client = client
         self._fingerprint = fingerprint
@@ -122,6 +135,9 @@ class KvPoolManager(OffloadingManager):
         # still be copying them until on_reset_flushed().
         self._fenced_loads: list[bytes] = []
         self._fenced_stores: list[bytes] = []
+        self._engine_id = engine_id
+        self._load_seq = 0
+        self._load_report_failed = False
 
     # --- keys ---------------------------------------------------------------
 
@@ -163,16 +179,24 @@ class KvPoolManager(OffloadingManager):
 
     # --- pins ---------------------------------------------------------------
 
-    def _hold(self, dks: list[bytes]) -> None:
+    def _hold(self, dks: list[bytes]) -> list[bool]:
+        """Pins blocks, once per manager. Returns which ones are now held;
+        blocks the daemon no longer has are not."""
         fresh = list(dict.fromkeys(k for k in dks if k not in self._held))
         if fresh:
             slots, _ = self._client.acquire(b"".join(fresh))
             now = time.monotonic()
             for k, s in zip(fresh, slots):
-                self._held[k] = _Held(s, now)
-                self._num_pending += s < 0
+                if s != _GONE:
+                    self._held[k] = _Held(s, now)
+                    self._num_pending += s == _PENDING
+        held = []
         for k in dks:
-            self._held[k].holders += 1
+            h = self._held.get(k)
+            if h is not None:
+                h.holders += 1
+            held.append(h is not None)
+        return held
 
     def _release(self, dks: Iterable[bytes]) -> None:
         done = []
@@ -181,7 +205,7 @@ class KvPoolManager(OffloadingManager):
             h.holders -= 1
             if h.holders == 0:
                 del self._held[k]
-                self._num_pending -= h.slot < 0
+                self._num_pending -= h.slot == _PENDING
                 done.append(k)
         if done:
             self._client.release(b"".join(done))
@@ -194,10 +218,11 @@ class KvPoolManager(OffloadingManager):
         self._polled_step = self._step
         if not self._num_pending:
             return
-        pending = [k for k, h in self._held.items() if h.slot < 0]
+        pending = [k for k, h in self._held.items() if h.slot == _PENDING]
         slots, _ = self._client.poll(b"".join(pending))
         for k, s in zip(pending, slots):
-            if s >= 0:
+            if s != _PENDING:
+                # A ready slot, or _GONE: the fill failed and the pin guards nothing.
                 self._held[k].slot = s
                 self._num_pending -= 1
 
@@ -246,9 +271,9 @@ class KvPoolManager(OffloadingManager):
         if not chunks:
             return
         dks = [self._key(r, g, j) for j in chunks]
-        self._hold(dks)
-        for j, dk in zip(chunks, dks):
-            r.lookup_holds[(g, j)] = dk
+        for j, dk, held in zip(chunks, dks, self._hold(dks)):
+            if held:
+                r.lookup_holds[(g, j)] = dk
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         loc = self._locate(key, req_context)
@@ -267,10 +292,12 @@ class KvPoolManager(OffloadingManager):
             if dk is None:
                 return LookupResult.MISS
         h = self._held[dk]
-        if h.slot < 0:
+        if h.slot == _PENDING:
             self._refresh_pending()
         if h.slot >= 0:
             return LookupResult.HIT
+        if h.slot == _GONE:
+            return LookupResult.MISS
         if time.monotonic() - h.since > self._promote_timeout_s:
             logger.warning(
                 "kvpool: block of request %s still not in the host pool after %.1fs; treating it as a miss",
@@ -311,11 +338,11 @@ class KvPoolManager(OffloadingManager):
                 duplicates.append(dk)
             r.load_holds[key] = dk
             dks.append(dk)
-        if unpinned:
-            self._hold(unpinned)
+        if unpinned and not all(self._hold(unpinned)):
+            raise KvPoolError("blocks to load are no longer on this node")
         if duplicates:
             self._release(duplicates)
-        if any(self._held[k].slot < 0 for k in dks):
+        if any(self._held[k].slot == _PENDING for k in dks):
             self._refresh_pending(force=True)
         slots = [self._held[k].slot for k in dks]
         if any(s < 0 for s in slots):
@@ -417,6 +444,35 @@ class KvPoolManager(OffloadingManager):
                 self._drop_lookup_holds(r)
         self._looked_up.clear()
         self._step += 1
+        load = getattr(context, "load", None)
+        if load is not None and self._engine_id is not None:
+            self._report_load(load)
+
+    def _report_load(self, load) -> None:
+        """Sends the step's `SchedulerLoad`. The daemon's step fields describe
+        the replica's last measured step: the tokens the previous step
+        scheduled and the time from it to this one."""
+        self._load_seq += 1
+        try:
+            self._client.report_load(
+                self._engine_id,
+                self._load_seq,
+                load.waiting,
+                load.prefilling,
+                load.num_decoding,
+                load.decoding_kv_tokens,
+                load.kv_cache_usage,
+                load.prev_step_tokens,
+                load.prev_step_s * 1e3,
+            )
+        except (KvPoolError, OSError) as e:
+            if not self._load_report_failed:
+                logger.warning("kvpool: cannot report load of engine %s (%s); routing sees stale load", self._engine_id, e)
+                self._load_report_failed = True
+            return
+        if self._load_report_failed:
+            logger.info("kvpool: load reports of engine %s resumed", self._engine_id)
+            self._load_report_failed = False
 
     def has_pending_work(self) -> bool:
         return self._num_pending > 0

@@ -67,9 +67,9 @@ class KvPoolSpec(OffloadingSpec):
         self._manager: KvPoolManager | None = None
         self._worker: CPUOffloadingWorker | None = None
 
-    def _connect(self, role: str) -> KvPoolClient:
+    def _connect(self, role: str, populate: bool = False) -> KvPoolClient:
         name = f"vllm/{self.config.engine_id}/{role}/rank{self.config.parallel.rank}"
-        return KvPoolClient(self.socket_path, name=name)
+        return KvPoolClient(self.socket_path, name=name, populate=populate)
 
     def _check(self, info: PoolInfo) -> PoolInfo:
         if info.fingerprint != self.fingerprint:
@@ -96,7 +96,8 @@ class KvPoolSpec(OffloadingSpec):
             try:
                 self._check(client.info)
                 # The scheduler only handles slot ids, never block data.
-                os.close(client.take_pool_fd())
+                for fd in client.take_pool_fds():
+                    os.close(fd)
             except BaseException:
                 client.close()
                 raise
@@ -107,22 +108,26 @@ class KvPoolSpec(OffloadingSpec):
                 )
                 for g in self.config.groups
             }
-            self._manager = KvPoolManager(client, self.fingerprint, groups, promote_timeout_s=self.promote_timeout_s)
+            self._manager = KvPoolManager(
+                client,
+                self.fingerprint,
+                groups,
+                promote_timeout_s=self.promote_timeout_s,
+                engine_id=self.config.engine_id,
+            )
         return self._manager
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         if self._worker is None:
             if not current_platform.is_cuda_alike() or current_platform.is_rocm():
                 raise RuntimeError("KvPoolSpec workers need CUDA host registration of the shared pool")
-            with self._connect("worker") as client:
+            # The worker pins the whole pool next, so the daemon allocates it
+            # first (in parallel, once per node) and only then answers.
+            with self._connect("worker", populate=True) as client:
                 info = self._check(client.info)
-                fd = client.take_pool_fd()
+                fds = client.take_pool_fds()
             rank = 0 if self.replicated_layout else self.config.parallel.rank
-            try:
-                region = KvPoolRegion(fd, info.nslots, info.slot_bytes, self.cpu_page_size, rank)
-            except BaseException:
-                os.close(fd)
-                raise
+            region = KvPoolRegion(fds, info.nslots, info.slot_bytes, info.segment_slots, self.cpu_page_size, rank)
             try:
                 self._worker = CPUOffloadingWorker(
                     kv_caches=kv_caches,

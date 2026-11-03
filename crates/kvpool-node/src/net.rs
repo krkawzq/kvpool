@@ -172,7 +172,8 @@ impl Net {
         let mut present = vec![false; blocks.len()];
         let mut n = 0;
         for (i, (&(_, local), &r)) in blocks.iter().zip(remote).enumerate() {
-            if r == -1 {
+            // Still filling after the acquire wait, or no longer held: not pulled this time.
+            if r == crate::node::SLOT_PENDING || r == crate::node::SLOT_GONE {
                 continue;
             }
             anyhow::ensure!(r >= 0 && r < peer.nslots as i64, "peer returned invalid slot {r}");
@@ -237,7 +238,7 @@ mod tests {
 
     #[test]
     fn late_failure_cannot_forget_a_replacement_peer_or_block_other_peers() {
-        let host = Arc::new(HostPool::create("peer-cache", PAGE, 1, 1).unwrap());
+        let host = Arc::new(HostPool::create("peer-cache", PAGE, 1, Some(1)).unwrap());
         let net = Net { node: "test".into(), agents: vec![], peers: Mutex::new(HashMap::new()), _host: host };
         let make_peer = || Arc::new(Peer { conns: vec![], next: Default::default(), remote_agents: vec![], base: 0, slot_bytes: PAGE as u64, nslots: 1 });
         let failed = make_peer();
@@ -255,22 +256,24 @@ mod tests {
 
     #[test]
     fn malformed_remote_slots_never_reach_rdma() {
-        let host = Arc::new(HostPool::create("bad-slots", PAGE, 1, 1).unwrap());
+        let host = Arc::new(HostPool::create("bad-slots", PAGE, 1, Some(1)).unwrap());
         let net = Net { node: "test".into(), agents: vec![], peers: Mutex::new(HashMap::new()), _host: host.clone() };
         let peer = Peer { conns: vec![], next: Default::default(), remote_agents: vec!["remote".into()], base: 0, slot_bytes: PAGE as u64, nslots: 1 };
-        for slot in [-2, 1, (1i64 << 32), i64::MAX] {
+        for slot in [-3, 1, (1i64 << 32), i64::MAX] {
             assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[slot]).is_err());
         }
         assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[]).is_err());
         assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 1)], &[0]).is_err());
-        assert_eq!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[-1]).unwrap(), vec![false]);
+        for absent in [crate::node::SLOT_PENDING, crate::node::SLOT_GONE] {
+            assert_eq!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[absent]).unwrap(), vec![false]);
+        }
     }
 
     #[test]
     #[ignore = "requires a UCX mlx5_0 RDMA device"]
     fn registered_pool_lives_through_transfer_and_agent_teardown() {
-        let source = Arc::new(HostPool::create("rdma-source", PAGE, 1, 1).unwrap());
-        let target = Arc::new(HostPool::create("rdma-target", PAGE, 1, 1).unwrap());
+        let source = Arc::new(HostPool::create("rdma-source", PAGE, 1, Some(1)).unwrap());
+        let target = Arc::new(HostPool::create("rdma-target", PAGE, 1, Some(1)).unwrap());
         unsafe { source.slot_mut(0).fill(0x63) };
         let alive = Arc::downgrade(&source);
         let sender = Net::new("safety-source", &["mlx5_0".into()], source.clone()).unwrap();

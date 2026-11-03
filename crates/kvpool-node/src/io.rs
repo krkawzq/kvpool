@@ -1,6 +1,6 @@
 //! Per-device I/O threads. Each thread owns one io_uring of the device's slot
-//! file. Reads (promotions on a request's critical path) always go before
-//! writes (background write-back).
+//! file. Reads on the request's critical path get priority in bounded bursts,
+//! so continuous promotions cannot starve background write-back.
 
 use std::sync::Arc;
 
@@ -8,6 +8,8 @@ use crossbeam_channel::{never, select_biased, unbounded, Receiver, Sender};
 use kvpool_core::slotfile::{SlotFile, SlotIo};
 
 pub type Done = Box<dyn FnOnce(kvpool_core::Result<()>) + Send>;
+
+const READ_BURST: usize = 8;
 
 pub struct Job {
     pub ios: Vec<SlotIo>,
@@ -77,17 +79,24 @@ impl Device {
 
 fn serve(file: Arc<SlotFile>, ring: usize, mut reads: Receiver<Job>, mut writes: Receiver<Job>) {
     let (mut reads_open, mut writes_open) = (true, true);
+    let mut consecutive_reads = 0;
     while reads_open || writes_open {
-        let (job, write) = select_biased! {
-            recv(reads) -> j => match j {
-                Ok(j) => (j, false),
-                Err(_) => { reads_open = false; reads = never(); continue; },
-            },
-            recv(writes) -> j => match j {
-                Ok(j) => (j, true),
-                Err(_) => { writes_open = false; writes = never(); continue; },
-            },
+        let pending_write = if consecutive_reads >= READ_BURST { writes.try_recv().ok() } else { None };
+        let (job, write) = if let Some(job) = pending_write {
+            (job, true)
+        } else {
+            select_biased! {
+                recv(reads) -> j => match j {
+                    Ok(j) => (j, false),
+                    Err(_) => { reads_open = false; reads = never(); continue; },
+                },
+                recv(writes) -> j => match j {
+                    Ok(j) => (j, true),
+                    Err(_) => { writes_open = false; writes = never(); continue; },
+                },
+            }
         };
+        consecutive_reads = if write { 0 } else { (consecutive_reads + 1).min(READ_BURST) };
         let res = if job.ios.is_empty() {
             Ok(())
         } else if write {
@@ -102,7 +111,7 @@ fn serve(file: Arc<SlotFile>, ring: usize, mut reads: Receiver<Job>, mut writes:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvpool_core::AlignedBuf;
+    use kvpool_core::{AlignedBuf, PAGE};
 
     #[test]
     fn done_runs_once_for_any_batch_size() {
@@ -138,5 +147,49 @@ mod tests {
         buf.as_mut_slice().fill(0);
         unsafe { file.read(0, &[SlotIo::whole(0, buf.as_ptr(), 4096)]) }.unwrap();
         assert!(buf.as_slice().iter().all(|&b| b == 0x29));
+    }
+
+    #[test]
+    fn pending_write_progresses_before_a_queued_read_backlog_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = Arc::new(SlotFile::open(&dir.path().join("slots.bin"), PAGE, 1, 1, 2, false).unwrap());
+        let (reads, read_rx) = unbounded();
+        let (writes, write_rx) = unbounded();
+        let n = READ_BURST + 1;
+        let read_buf = AlignedBuf::new(n * PAGE);
+        let mut write_buf = AlignedBuf::new(PAGE);
+        write_buf.as_mut_slice().fill(0x6d);
+        let (tx, rx) = unbounded();
+        for i in 0..n {
+            let tx = tx.clone();
+            reads
+                .send(Job {
+                    ios: vec![SlotIo::whole(0, unsafe { read_buf.as_ptr().add(i * PAGE) }, PAGE)],
+                    done: Box::new(move |res| {
+                        res.unwrap();
+                        tx.send(false).unwrap();
+                    }),
+                })
+                .unwrap();
+        }
+        let completed = tx.clone();
+        writes
+            .send(Job {
+                ios: vec![SlotIo::whole(0, write_buf.as_ptr(), PAGE)],
+                done: Box::new(move |res| {
+                    res.unwrap();
+                    completed.send(true).unwrap();
+                }),
+            })
+            .unwrap();
+        drop(reads);
+        drop(writes);
+        drop(tx);
+        serve(file, 0, read_rx, write_rx);
+        let events: Vec<_> = rx.iter().collect();
+        assert_eq!(events.iter().filter(|&&write| write).count(), 1);
+        assert_eq!(events.last(), Some(&false), "reads still queued when write-back runs");
+        assert!(read_buf.as_slice()[..PAGE].iter().all(|&b| b == 0));
+        assert!(read_buf.as_slice()[(n - 1) * PAGE..].iter().all(|&b| b == 0x6d));
     }
 }

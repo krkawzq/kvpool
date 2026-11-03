@@ -43,6 +43,8 @@ pub struct SlotFile {
     nslots: u32,
     rings: Vec<Mutex<IoUring>>,
     queue_depth: usize,
+    /// The file was created by this open, so it holds no blocks yet.
+    created: bool,
 }
 
 impl SlotFile {
@@ -92,11 +94,16 @@ impl SlotFile {
             let ring = IoUring::new(depth.unwrap() as u32).map_err(|e| Error::io(path, e))?;
             rs.push(Mutex::new(ring));
         }
-        Ok(SlotFile { file, path: path.to_path_buf(), slot_bytes, nslots, rings: rs, queue_depth })
+        Ok(SlotFile { file, path: path.to_path_buf(), slot_bytes, nslots, rings: rs, queue_depth, created: current == 0 })
     }
 
     pub fn nslots(&self) -> u32 {
         self.nslots
+    }
+
+    /// Whether this open created the file; a new file has nothing to recover.
+    pub fn created(&self) -> bool {
+        self.created
     }
 
     pub fn slot_bytes(&self) -> usize {

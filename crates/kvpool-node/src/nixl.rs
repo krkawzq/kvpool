@@ -108,7 +108,10 @@ impl Agent {
             listen_port: 0,
             thread_sync: ffi::SYNC_STRICT,
             num_workers: 1,
-            pthr_delay_us: 0,
+            // NIXL turns this into the progress thread's poll() timeout (rounded
+            // up to whole ms). The thread still wakes at once on UCX events;
+            // zero would make it spin on poll(timeout=0) and burn a core per rail.
+            pthr_delay_us: 1_000,
             lthr_delay_us: 100_000,
             capture_telemetry: false,
         };

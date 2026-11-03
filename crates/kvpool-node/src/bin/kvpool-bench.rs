@@ -16,7 +16,7 @@ use clap::Parser;
 use kvpool_core::hostpool::HostPool;
 use kvpool_core::key::{chain_keys, namespace};
 use kvpool_core::BlockKey;
-use kvpool_node::proto::{encode_keys, read_frame, read_frame_with_fd, write_frame, Reply, Request};
+use kvpool_node::proto::{encode_keys, read_frame, read_frame_with_fds, write_frame, Reply, Request};
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -91,11 +91,10 @@ fn pattern_matches(buf: &[u8], key: BlockKey) -> bool {
 fn main() -> Result<()> {
     let a = Args::parse();
     let mut c = Client { s: UnixStream::connect(&a.socket)? };
-    write_frame(&mut c.s, &Request::Hello { client: "kvpool-bench".into() }, None)?;
-    let (hello, fd) = read_frame_with_fd::<Reply>(&mut c.s)?;
-    let Reply::Hello { slot_bytes, nslots, data_len, fingerprint, .. } = hello else { bail!("bad hello {hello:?}") };
-    let fd = fd.context("hello carried no memfd")?;
-    let pool = HostPool::attach(fd, slot_bytes as usize, nslots)?;
+    write_frame(&mut c.s, &Request::Hello { client: "kvpool-bench".into(), populate: false }, None)?;
+    let (hello, fds) = read_frame_with_fds::<Reply>(&mut c.s)?;
+    let Reply::Hello { slot_bytes, nslots, segment_slots, data_len, fingerprint, .. } = hello else { bail!("bad hello {hello:?}") };
+    let pool = HostPool::attach(fds, slot_bytes as usize, nslots, segment_slots)?;
     let ns = namespace(fingerprint, b"kvpool-bench");
     let data_len = data_len as usize;
     let seqs: Vec<Vec<BlockKey>> = (0..a.prefixes).map(|i| sequence(a.seed, i, a.blocks, ns)).collect();

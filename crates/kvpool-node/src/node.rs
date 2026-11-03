@@ -19,7 +19,8 @@ use tracing::{info, warn};
 use crate::dir::{Delta, Directory};
 use crate::io::Device;
 use crate::net::Net;
-use crate::proto::{EventMsg, Stats};
+use crate::proto::{EventMsg, LoadReport, Replica, Reply, Stats};
+use crate::telemetry::{unix_ms, Load, Telemetry};
 
 pub struct DiskSpec {
     pub path: PathBuf,
@@ -42,6 +43,10 @@ pub struct NodeConfig {
     pub verify_crc: bool,
     /// Zero-fill new slot files once at creation.
     pub prezero: bool,
+    /// Allocate the host pool at startup instead of when a worker first asks.
+    pub prefault_host: bool,
+    /// Register RDMA rails at startup instead of on the first request.
+    pub rails_at_start: bool,
     /// Events kept for `take_events` before the oldest are dropped.
     pub event_backlog: usize,
     pub node_name: String,
@@ -61,10 +66,18 @@ struct Counters {
     fetched: AtomicU64,
     fetch_failures: AtomicU64,
     auto_fetches: AtomicU64,
+    /// Bytes read from peers' host pools by pulls.
+    rdma_rx_bytes: AtomicU64,
+    /// Bytes of ready slots granted to peers' pulls, which read them.
+    rdma_tx_bytes: AtomicU64,
 }
 
 const FETCH_WORKERS: usize = 4;
 const FETCH_QUEUE: usize = 32;
+/// Acquire/poll slot value: pinned, and the daemon is still filling the host copy.
+pub const SLOT_PENDING: i64 = -1;
+/// Acquire/poll slot value: no usable copy and no pin; the caller must recompute.
+pub const SLOT_GONE: i64 = -2;
 
 struct Fetch {
     peer: String,
@@ -78,12 +91,17 @@ pub struct Node {
     /// Signalled when promotions finish or write-back work appears.
     changed: Condvar,
     pub host: Arc<HostPool>,
-    pub net: Option<Net>,
+    /// Completed once every host pool page is allocated (see `populate_host`).
+    populated: std::sync::Once,
+    /// RDMA rails, set up in the background on first use (see `start_rails`).
+    pub net: std::sync::OnceLock<Net>,
+    rails_started: std::sync::atomic::AtomicBool,
     dir: Option<Arc<Directory>>,
     subscribers: Mutex<Vec<crossbeam_channel::Sender<Arc<Delta>>>>,
     devices: Vec<Device>,
     fetches: crossbeam_channel::Sender<Fetch>,
     events: Mutex<std::collections::VecDeque<Event>>,
+    telemetry: Mutex<Telemetry>,
     counters: Counters,
     next_session: AtomicU64,
 }
@@ -98,12 +116,10 @@ impl Node {
         );
         anyhow::ensure!(cfg.peers.len() <= 64 && cfg.disks.len() <= u8::MAX as usize, "too many peers or disks");
         anyhow::ensure!(cfg.writeback_batch > 0 && cfg.rings > 0 && cfg.queue_depth > 0, "batch size, rings and queue depth must be positive");
-        let started = Instant::now();
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(32));
-        let host = Arc::new(HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots, threads).context("create host pool")?);
-        info!(secs = started.elapsed().as_secs_f64(), threads, "host pool faulted in");
-        info!(gib = host.len() as f64 / (1u64 << 30) as f64, slots = cfg.host_slots, "host pool ready");
-        let net = if cfg.rails.is_empty() { None } else { Some(Net::new(&cfg.node_name, &cfg.rails, host.clone())?) };
+        anyhow::ensure!(
+            cfg.host_slots > 0 && cfg.slot_bytes % PAGE == 0 && cfg.slot_bytes.checked_mul(cfg.host_slots as usize).is_some_and(|n| n <= isize::MAX as usize),
+            "invalid host pool geometry"
+        );
         let mut files = Vec::new();
         for d in &cfg.disks {
             let f = SlotFile::open(&d.path, cfg.slot_bytes, d.slots, cfg.rings, cfg.queue_depth, cfg.prezero)
@@ -121,6 +137,14 @@ impl Node {
         };
         let index = Index::recovered(icfg, found, gens);
         info!(blocks = recovered, secs = started.elapsed().as_secs_f64(), "recovered slot files");
+        let host = Arc::new(HostPool::create("kvpool-host", cfg.slot_bytes, cfg.host_slots, None).context("create host pool")?);
+        info!(
+            gib = host.len() as f64 / (1u64 << 30) as f64,
+            slots = cfg.host_slots,
+            segments = host.fds().len(),
+            shmem_huge_pages = kvpool_core::hostpool::shmem_huge_policy().as_deref().unwrap_or("unknown"),
+            "host pool ready"
+        );
         let devices = files.into_iter().enumerate().map(|(i, f)| Device::start(f, i)).collect();
         let (fetches, fetch_rx) = crossbeam_channel::bounded::<Fetch>(FETCH_QUEUE);
         let cfg_peers = cfg.peers.clone();
@@ -129,18 +153,27 @@ impl Node {
             index: Mutex::new(index),
             changed: Condvar::new(),
             host,
-            net,
+            populated: std::sync::Once::new(),
+            net: std::sync::OnceLock::new(),
+            rails_started: std::sync::atomic::AtomicBool::new(false),
             dir: (!cfg_peers.is_empty()).then(|| Directory::new(cfg_peers)),
             subscribers: Mutex::new(Vec::new()),
             devices,
             fetches,
             events: Mutex::new(Default::default()),
+            telemetry: Mutex::new(Telemetry::default()),
             counters: Counters::default(),
             next_session: AtomicU64::new(DAEMON + 1),
         });
         let n = Arc::downgrade(&node);
         std::thread::Builder::new().name("writeback".into()).spawn(move || Self::writeback_loop(n))?;
-        if node.net.is_some() {
+        if node.cfg.prefault_host {
+            node.populate_host();
+        }
+        if node.cfg.rails_at_start {
+            node.start_rails();
+        }
+        if !node.cfg.rails.is_empty() {
             for i in 0..FETCH_WORKERS {
                 let n = Arc::downgrade(&node);
                 let rx = fetch_rx.clone();
@@ -158,6 +191,53 @@ impl Node {
         Ok(node)
     }
 
+    /// Allocates every host pool page, once, with one thread per segment at a
+    /// time. Replica workers ask for this right before they pin the pool,
+    /// after loading their weights, so the page cache serves the weight load
+    /// and pinning only has to lock pages that already exist. Concurrent
+    /// callers wait for the first one to finish.
+    pub fn populate_host(&self) {
+        self.populated.call_once(|| {
+            let started = Instant::now();
+            let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(32));
+            self.host.prefault(threads);
+            info!(
+                gib = self.host.len() as f64 / (1u64 << 30) as f64,
+                threads,
+                secs = started.elapsed().as_secs_f64(),
+                huge_mapped_gib = kvpool_core::hostpool::shmem_huge_mapped_bytes().map_or(0.0, |b| b as f64 / (1u64 << 30) as f64),
+                "host pool allocated"
+            );
+        });
+    }
+
+    /// Registers the host pool with every RDMA rail on a background thread,
+    /// once. Registration pins the whole pool, so it waits for the first real
+    /// request: by then the local replicas have loaded their weights and the
+    /// page cache is no longer needed. Until it finishes, cross-node pulls are
+    /// skipped (local misses stay misses) and peers are told to retry.
+    pub fn start_rails(self: &Arc<Self>) {
+        // Checked on every lookup; read first so the hot path never writes the shared flag.
+        if self.cfg.rails.is_empty() || self.rails_started.load(Ordering::Acquire) || self.rails_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let node = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new().name("rails".into()).spawn(move || {
+            let Some(node) = node.upgrade() else { return };
+            // Registration faults missing pages one rail at a time; allocating first is far faster.
+            node.populate_host();
+            match Net::new(&node.cfg.node_name, &node.cfg.rails, node.host.clone()) {
+                Ok(net) => {
+                    let _ = node.net.set(net);
+                }
+                Err(e) => warn!(error = %e, "RDMA rails unavailable; cross-node pulls disabled"),
+            }
+        });
+        if let Err(e) = spawned {
+            warn!(error = %e, "could not start RDMA setup");
+        }
+    }
+
     pub fn new_session(&self) -> SessionId {
         self.next_session.fetch_add(1, Ordering::Relaxed)
     }
@@ -166,6 +246,57 @@ impl Node {
         let mut idx = self.index.lock();
         idx.close_session(s);
         self.collect_events(&mut idx);
+        drop(idx);
+        self.telemetry.lock().close_session(s);
+    }
+
+    /// Registers a replica served by this node for as long as `s` is open.
+    pub fn register_replica(&self, s: SessionId, replica: Replica) -> Result<()> {
+        info!(session = s, engine_id = replica.engine_id, instance_id = replica.instance_id, dp_rank = replica.dp_rank, "replica registered");
+        self.telemetry.lock().register(s, replica)
+    }
+
+    /// Keeps a replica's latest load, stamped with its arrival time, for
+    /// telemetry subscribers. Called once per scheduler step per replica.
+    pub fn report_load(&self, s: SessionId, mut report: LoadReport) -> Result<()> {
+        report.at_ms = unix_ms();
+        self.telemetry.lock().report(s, report)
+    }
+
+    pub fn watch_telemetry(&self) -> crossbeam_channel::Receiver<()> {
+        self.telemetry.lock().watch()
+    }
+
+    pub fn replicas_version(&self) -> u64 {
+        self.telemetry.lock().replicas_version()
+    }
+
+    pub fn replicas(&self) -> (u64, Vec<Replica>) {
+        self.telemetry.lock().replicas()
+    }
+
+    pub fn loads(&self) -> Vec<Load> {
+        self.telemetry.lock().loads()
+    }
+
+    /// Cumulative transfer counters and host pool occupancy.
+    pub fn node_stats(&self) -> Reply {
+        let s = self.index.lock().stats();
+        let slot = self.cfg.slot_bytes as u64;
+        Reply::NodeStats {
+            node: self.cfg.node_name.clone(),
+            at_ms: unix_ms(),
+            rdma_rx_bytes: self.counters.rdma_rx_bytes.load(Ordering::Relaxed),
+            rdma_tx_bytes: self.counters.rdma_tx_bytes.load(Ordering::Relaxed),
+            promoted_bytes: self.counters.promoted.load(Ordering::Relaxed) * slot,
+            host_slots: s.host_capacity,
+            host_free: s.host_capacity.saturating_sub(s.host_used),
+        }
+    }
+
+    /// Counts slots granted to a peer's pull, which reads each one whole.
+    pub fn note_remote_read(&self, slots: usize) {
+        self.counters.rdma_tx_bytes.fetch_add(slots as u64 * self.cfg.slot_bytes as u64, Ordering::Relaxed);
     }
 
     pub fn session_has_pins(&self, session: SessionId) -> bool {
@@ -177,8 +308,9 @@ impl Node {
     /// here but held by a peer is pulled from that peer and counted as
     /// available, so the caller treats it like a disk promotion.
     pub fn lookup(self: &Arc<Self>, keys: &[BlockKey]) -> (u32, u32) {
+        self.start_rails();
         let l = self.index.lock().lookup(keys);
-        if l.hits < keys.len() && self.net.is_some() {
+        if l.hits < keys.len() && self.net.get().is_some() {
             if let Some(dir) = &self.dir {
                 if let Some((peer, run)) = dir.best_run(&keys[l.hits..]) {
                     let blocks: Vec<(BlockKey, BlockKey)> =
@@ -192,6 +324,72 @@ impl Node {
             }
         }
         (l.hits as u32, l.host_hits as u32)
+    }
+
+    /// Starts bringing `keys` to this node for a replica that will look them
+    /// up next: promotions of blocks held here only on disk, then pulls of
+    /// each source's `from..to` range of `keys` for blocks absent here.
+    /// Promotions and pulls are daemon fills, so nothing is pinned for the
+    /// caller; a later lookup counts them as hits and an acquire waits for
+    /// them, exactly as for the pulls a lookup starts itself. Sources must
+    /// be configured peers, spelled as in `peers`. Returns the blocks
+    /// promoted and pulled.
+    pub fn gather(self: &Arc<Self>, keys: &[BlockKey], parents: &[BlockKey], sources: &[(String, u32, u32)]) -> Result<(u32, u32)> {
+        anyhow::ensure!(keys.len() == parents.len(), "keys and parents differ in length");
+        let mut pulls = Vec::with_capacity(sources.len());
+        for (peer, from, to) in sources {
+            let (from, to) = (*from as usize, *to as usize);
+            anyhow::ensure!(from <= to && to <= keys.len(), "source range {from}..{to} of {peer} is outside the {} keys", keys.len());
+            // Pulled bytes are published to every replica, so only trusted daemons may supply them.
+            let i = self.cfg.peers.iter().position(|p| p == peer).with_context(|| format!("{peer} is not a configured peer"))?;
+            if from < to {
+                pulls.push((i, from..to));
+            }
+        }
+        self.start_rails();
+        let promoting = self.promote_disk_only(keys);
+        let mut pulling = 0;
+        if self.net.get().is_some() {
+            for (i, range) in pulls {
+                let blocks: Vec<(BlockKey, BlockKey)> = range.map(|j| (keys[j], parents[j])).collect();
+                pulling += self.fetch_from(i, &blocks)?;
+            }
+        }
+        Ok((promoting, pulling))
+    }
+
+    /// Starts promotions of the listed blocks that are only on disk and
+    /// marks all of them recently used, so the host copies a replica is
+    /// about to load are the last to be evicted. Returns the promotions.
+    fn promote_disk_only(self: &Arc<Self>, keys: &[BlockKey]) -> u32 {
+        let mut promotions: HashMap<u8, Vec<Promotion>> = HashMap::new();
+        let mut started = 0;
+        {
+            let mut idx = self.index.lock();
+            idx.touch(keys);
+            // `begin_load` pins for its caller; a throwaway session takes those
+            // pins and drops them at once, while each promotion keeps its own
+            // daemon pin until it finishes.
+            let s = self.new_session();
+            for (k, step) in keys.iter().zip(idx.begin_load(s, keys)) {
+                if let LoadStep::Promote { dev, disk_slot, disk_generation, host_slot, verify, .. } = step {
+                    promotions.entry(dev).or_default().push(Promotion {
+                        key: *k,
+                        disk_slot,
+                        disk_generation,
+                        host_slot,
+                        verify: verify && self.cfg.verify_crc,
+                    });
+                    started += 1;
+                }
+            }
+            idx.end_load(s, keys);
+            self.collect_events(&mut idx);
+        }
+        for (dev, items) in promotions {
+            self.promote(dev, items);
+        }
+        started
     }
 
     fn fetch_from(self: &Arc<Self>, peer: usize, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
@@ -213,7 +411,8 @@ impl Node {
     }
 
     /// Pins the blocks and starts promotions for disk-only ones; returns the
-    /// host slots that are ready now.
+    /// host slots that are ready now, `SLOT_PENDING` for pinned blocks still
+    /// being filled and `SLOT_GONE` for blocks that are not on this node.
     pub fn acquire(self: &Arc<Self>, s: SessionId, keys: &[BlockKey]) -> (Vec<i64>, u32) {
         let mut promotions: HashMap<u8, Vec<Promotion>> = HashMap::new();
         let mut slots = Vec::with_capacity(keys.len());
@@ -231,9 +430,10 @@ impl Node {
                             host_slot,
                             verify: verify && self.cfg.verify_crc,
                         });
-                        slots.push(-1);
+                        slots.push(SLOT_PENDING);
                     }
-                    LoadStep::Wait | LoadStep::Missing => slots.push(-1),
+                    LoadStep::Wait => slots.push(SLOT_PENDING),
+                    LoadStep::Missing => slots.push(SLOT_GONE),
                 }
             }
             self.collect_events(&mut idx);
@@ -247,7 +447,14 @@ impl Node {
 
     pub fn poll(&self, session: SessionId, keys: &[BlockKey]) -> (Vec<i64>, u32) {
         let idx = self.index.lock();
-        let slots: Vec<i64> = keys.iter().map(|k| idx.pinned_host(session, *k).map_or(-1, |(s, _)| s as i64)).collect();
+        let slots: Vec<i64> = keys
+            .iter()
+            .map(|&k| match idx.pinned_host(session, k) {
+                Some((s, _)) => s as i64,
+                None if idx.fill_pending(session, k) => SLOT_PENDING,
+                None => SLOT_GONE,
+            })
+            .collect();
         let ready = slots.iter().take_while(|&&s| s >= 0).count() as u32;
         (slots, ready)
     }
@@ -324,7 +531,7 @@ impl Node {
     }
 
     fn start_fetch(self: &Arc<Self>, peer: &str, peer_idx: Option<usize>, blocks: &[(BlockKey, BlockKey)]) -> Result<u32> {
-        anyhow::ensure!(self.net.is_some(), "this daemon has no RDMA rails");
+        anyhow::ensure!(self.net.get().is_some(), "RDMA rails are not ready on this daemon");
         if self.fetches.is_full() {
             return Ok(0);
         }
@@ -350,7 +557,10 @@ impl Node {
     }
 
     fn finish_fetch(&self, peer: &str, peer_idx: Option<usize>, wanted: Vec<(BlockKey, u32)>) {
-        let net = self.net.as_ref().expect("fetch requires rails");
+        let Some(net) = self.net.get() else {
+            // Rails were requested when the job was queued; they cannot have gone away.
+            unreachable!("fetch queued without RDMA rails");
+        };
         // Every destination remains an exclusively owned daemon fill until pull returns.
         let arrived = match unsafe { net.pull(peer, &self.host, &wanted) } {
             Ok(a) => a,
@@ -359,21 +569,26 @@ impl Node {
                 vec![false; wanted.len()]
             }
         };
+        let read = arrived.iter().filter(|&&came| came).count() as u64;
+        self.counters.rdma_rx_bytes.fetch_add(read * self.cfg.slot_bytes as u64, Ordering::Relaxed);
         let (mut good, mut bad) = (Vec::new(), Vec::new());
         for (&(key, slot), &came) in wanted.iter().zip(&arrived) {
             // The slot was filled for this fetch only; check that it holds the block we asked for.
             let bytes = unsafe { self.host.slot(slot) };
-            let holds = came
-                && SlotHeader::decode(bytes, self.cfg.fingerprint)
-                    .is_some_and(|h| h.key == key && h.data_len as usize == self.cfg.data_len && h.data_matches(bytes));
-            if holds {
-                good.push(key)
+            let header = came
+                .then(|| SlotHeader::decode(bytes, self.cfg.fingerprint))
+                .flatten()
+                .filter(|h| h.key == key && h.data_len as usize == self.cfg.data_len && h.data_matches(bytes));
+            if let Some(header) = header {
+                good.push((key, header.parent))
             } else {
                 bad.push(key)
             }
         }
         let mut idx = self.index.lock();
-        idx.finish_store(DAEMON, &good, true);
+        for &(key, parent) in &good {
+            idx.finish_fetch(key, parent);
+        }
         idx.finish_store(DAEMON, &bad, false);
         self.collect_events(&mut idx);
         drop(idx);
@@ -404,6 +619,8 @@ impl Node {
             fetch_failures: self.counters.fetch_failures.load(Ordering::Relaxed),
             directory_entries: self.dir.as_ref().map_or(0, |d| d.entries() as u64),
             auto_fetches: self.counters.auto_fetches.load(Ordering::Relaxed),
+            rdma_rx_bytes: self.counters.rdma_rx_bytes.load(Ordering::Relaxed),
+            rdma_tx_bytes: self.counters.rdma_tx_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -515,6 +732,7 @@ impl Node {
     }
 
     fn writeback_loop(weak: Weak<Self>) {
+        let mut retry_delay = Duration::from_millis(20);
         while let Some(node) = weak.upgrade() {
             let batch = {
                 let mut idx = node.index.lock();
@@ -558,10 +776,14 @@ impl Node {
                 // Capturing staging buffers keeps them alive until every I/O completes.
                 unsafe { node.devices[dev as usize].submit(ios, true, Box::new(move |res| tx.send((staged, res)).expect("writeback receiver"))) };
             }
+            let mut failed = false;
             for _ in 0..parts {
                 let (wbs, res) = rx.recv().expect("writeback result");
                 if let Err(e) = &res {
-                    warn!(error = %e, "write-back failed");
+                    if !failed && retry_delay == Duration::from_millis(20) {
+                        warn!(error = %e, "write-back failed; retrying live host copies");
+                    }
+                    failed = true;
                 }
                 let mut idx = node.index.lock();
                 for (w, _) in &wbs {
@@ -571,6 +793,16 @@ impl Node {
                 let c = if res.is_ok() { &node.counters.written_back } else { &node.counters.writeback_failures };
                 c.fetch_add(wbs.len() as u64, Ordering::Relaxed);
                 node.changed.notify_all();
+            }
+            if failed {
+                // A failing device must not turn retained dirty blocks into a hot loop.
+                std::thread::sleep(retry_delay);
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(1));
+            } else {
+                if retry_delay != Duration::from_millis(20) {
+                    info!("write-back recovered");
+                }
+                retry_delay = Duration::from_millis(20);
             }
         }
     }
@@ -606,6 +838,9 @@ fn scan(files: &[SlotFile], fingerprint: u64, data_len: usize) -> Result<(Found,
             .map(|f| {
                 s.spawn(move || -> Result<(Vec<RecoveredBlock>, Vec<u32>)> {
                     let n = f.nslots() as usize;
+                    if f.created() {
+                        return Ok((Vec::new(), vec![0; n]));
+                    }
                     let per = n.div_ceil(f.rings()).max(1);
                     let parts: Vec<_> = (0..f.rings())
                         .map(|ring| {
@@ -690,6 +925,8 @@ pub(crate) mod tests {
             writeback_batch: 4,
             verify_crc: true,
             prezero: false,
+            prefault_host: true,
+            rails_at_start: true,
             event_backlog: 32,
             node_name: "safety-test".into(),
             rails: vec![],
@@ -728,7 +965,7 @@ pub(crate) mod tests {
         assert_eq!(n.counters.writeback_failures.load(Ordering::Relaxed), 0);
         assert_eq!(unsafe { n.host.slot(slot) }, expected.as_slice());
         drop(idx);
-        assert_eq!(n.poll(8, &[key]), (vec![-1], 0));
+        assert_eq!(n.poll(8, &[key]), (vec![SLOT_GONE], 0), "an unpinned block is not pending for another session");
         let mut buf = AlignedBuf::new(n.cfg.slot_bytes);
         unsafe { n.devices[0].file.read(0, &[SlotIo::whole(0, buf.as_ptr(), n.cfg.slot_bytes)]) }.unwrap();
         let disk = SlotHeader::decode(buf.as_slice(), 42).unwrap();
@@ -736,6 +973,51 @@ pub(crate) mod tests {
         assert_eq!(&buf.as_slice()[..n.cfg.data_len], &expected[..n.cfg.data_len]);
         buf.as_mut_slice()[n.cfg.data_len - 1] ^= 1;
         assert!(!disk.data_matches(buf.as_slice()));
+    }
+
+    fn wait_written_back(n: &Node, blocks: u64) {
+        let mut idx = n.index.lock();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while n.counters.written_back.load(Ordering::Relaxed) < blocks {
+            assert!(!n.changed.wait_until(&mut idx, deadline).timed_out(), "write-back did not finish");
+        }
+    }
+
+    #[test]
+    fn gather_promotes_disk_only_blocks_without_pinning_them_for_anyone() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = test_node(dir.path());
+        let keys: Vec<BlockKey> = (1..=3).map(BlockKey).collect();
+        // Two host slots: storing the third block evicts the first, which
+        // stays on disk only.
+        for (i, &k) in keys.iter().enumerate() {
+            n.store(7, &[(k, BlockKey::NONE)]);
+            n.commit(7, &[k], true);
+            wait_written_back(&n, i as u64 + 1);
+        }
+        assert_eq!(n.index.lock().lookup(&keys[..1]).host_hits, 0, "the first block was evicted from host");
+
+        let next_session = n.new_session() + 1;
+        assert_eq!(n.gather(&keys[..1], &[BlockKey::NONE], &[]).unwrap(), (1, 0));
+        assert_eq!(n.lookup(&keys[..1]).0, 1, "a promotion in flight counts as a hit");
+        assert_eq!(n.wait_ready(&keys[..1], Duration::from_secs(5)), 1);
+        assert!(!n.session_has_pins(next_session), "gather keeps no pins of its own");
+        assert!(!n.session_has_pins(DAEMON), "the finished promotion released its daemon pin");
+        // The replica's acquire finds the block ready; a repeated gather does nothing.
+        assert_eq!(n.acquire(8, &keys[..1]).1, 1);
+        assert_eq!(n.gather(&keys[..1], &[BlockKey::NONE], &[]).unwrap(), (0, 0));
+        n.release(8, &keys[..1]);
+        // The promotion's counter is bumped right after it publishes the block.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while n.counters.promoted.load(Ordering::Relaxed) < 1 {
+            assert!(Instant::now() < deadline, "promotion was not counted");
+            std::thread::yield_now();
+        }
+        let Reply::NodeStats { promoted_bytes, rdma_rx_bytes, .. } = n.node_stats() else { unreachable!() };
+        assert_eq!((promoted_bytes, rdma_rx_bytes), (n.cfg.slot_bytes as u64, 0));
+
+        assert!(n.gather(&keys[..1], &[], &[]).is_err(), "parents must match keys");
+        assert!(n.gather(&keys[..1], &[BlockKey::NONE], &[("127.0.0.1:1".into(), 0, 1)]).is_err(), "unconfigured peer");
     }
 
     #[test]
@@ -747,7 +1029,10 @@ pub(crate) mod tests {
             SlotHeader { fingerprint: 42, key: BlockKey(slot as u128 + 1), parent: BlockKey::NONE, generation: 7, data_len, crc }.encode(buf.as_mut_slice());
             unsafe { file.write(0, &[SlotIo::whole(slot, buf.as_ptr(), PAGE)]) }.unwrap();
         }
-        let (found, gens) = scan(&[file], 42, 32).unwrap();
+        // Recovery opens an existing file; a newly allocated handle may skip its empty scan.
+        drop(file);
+        let reopened = SlotFile::open(&dir.path().join("slots.bin"), PAGE, 3, 1, 2, false).unwrap();
+        let (found, gens) = scan(&[reopened], 42, 32).unwrap();
         assert_eq!(found, vec![vec![(0, 7, BlockKey(1), BlockKey::NONE)]]);
         assert_eq!(gens, vec![vec![7, 7, 7]]);
     }

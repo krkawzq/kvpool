@@ -33,6 +33,8 @@ class Daemon:
     fingerprint: int
     host_slots: int
     log_path: str
+    # `host:port` of the peer listener, when started with one.
+    peer_addr: str | None = None
 
     def client(self, name: str = "test") -> KvPoolClient:
         return KvPoolClient(self.socket, name=name)
@@ -64,11 +66,12 @@ def _wait_for_socket(path: str, proc: subprocess.Popen, log_path: str, timeout: 
 
 @pytest.fixture
 def start_daemon():
-    """Factory: start_daemon(host_slots, disk_slots) -> Daemon. Every daemon is
-    stopped by its PID and its files removed after the test."""
+    """Factory: start_daemon(host_slots, disk_slots, listen) -> Daemon. With
+    `listen`, the daemon also serves the peer protocol on a loopback port.
+    Every daemon is stopped by its PID and its files removed after the test."""
     started: list[tuple[subprocess.Popen, str, str]] = []
 
-    def start(host_slots: int = 16, disk_slots: int = 64) -> Daemon:
+    def start(host_slots: int = 16, disk_slots: int = 64, listen: bool = False) -> Daemon:
         tag = f"kvpool-test-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         sock = f"/tmp/{tag}.sock"
         disk_dir = os.path.join(DISK_ROOT, tag)
@@ -86,12 +89,18 @@ def start_daemon():
         ]
         if disk_slots:
             cmd += ["--disk", f"{disk_dir}/slots.bin:{_gib(disk_slots)}:1"]
+        peer_addr = None
+        if listen:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                peer_addr = f"127.0.0.1:{probe.getsockname()[1]}"
+            cmd += ["--listen", peer_addr]
         log = open(log_path, "w")
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "KVPOOL_LOG": "info"})
         log.close()
         started.append((proc, sock, disk_dir))
         _wait_for_socket(sock, proc, log_path)
-        return Daemon(socket=sock, fingerprint=FINGERPRINT, host_slots=host_slots, log_path=log_path)
+        return Daemon(socket=sock, fingerprint=FINGERPRINT, host_slots=host_slots, log_path=log_path, peer_addr=peer_addr)
 
     yield start
 
@@ -113,7 +122,8 @@ def pattern(key: bytes, n: int = DATA_BYTES) -> bytes:
 
 
 def map_pool(client: KvPoolClient) -> mmap.mmap:
-    fd = client.take_pool_fd()
+    # Test pools are far below the daemon's 1 GiB segment size.
+    (fd,) = client.take_pool_fds()
     try:
         return mmap.mmap(fd, client.info.nslots * client.info.slot_bytes, flags=mmap.MAP_SHARED)
     finally:

@@ -275,3 +275,58 @@ def test_reset_keeps_in_flight_jobs_until_workers_flush(setup):
     manager.on_reset_flushed()
     assert all(s >= 0 for s in raw.store(b"".join(filler), bytes(64))[0])
     assert raw.lookup(b"".join(daemon_keys(tokens, FULL))) == (0, 0)
+
+
+def _scheduler_load(**overrides):
+    from vllm.v1.core.sched.output import SchedulerLoad
+
+    fields = dict(
+        waiting=[("w0", 9000, 0)],
+        prefilling=[("p0", 4096, 1024)],
+        num_decoding=7,
+        decoding_kv_tokens=70000,
+        kv_cache_usage=0.75,
+        num_scheduled_tokens=1031,
+        prev_step_tokens=1030,
+        prev_step_s=0.025,
+    )
+    fields.update(overrides)
+    return SchedulerLoad(**fields)
+
+
+def test_step_end_reports_the_schedulers_load(start_daemon):
+    d = start_daemon()
+    manager = KvPoolManager(d.client("scheduler"), FINGERPRINT, GROUPS, engine_id="engine-7")
+    router = d.client("router")
+    frames = router.subscribe("router", telemetry=True)
+    try:
+        assert next(frames)["kind"] == "replicas"
+        manager.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), load=_scheduler_load()))
+        load = next(f for f in frames if f["kind"] == "replica_load")
+        assert (load["engine_id"], load["seq"]) == ("engine-7", 1)
+        assert [tuple(w) for w in load["waiting"]] == [("w0", 9000, 0)]
+        assert [tuple(p) for p in load["prefilling"]] == [("p0", 4096, 1024)]
+        assert (load["decoding"], load["decoding_kv_tokens"], load["step_tokens"]) == (7, 70000, 1030)
+        assert abs(load["kv_usage"] - 0.75) < 1e-6 and abs(load["step_ms"] - 25.0) < 1e-3
+        # A step without a snapshot reports nothing and changes no sequence number.
+        manager.on_schedule_end(STEP_END)
+        manager.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), load=_scheduler_load(num_decoding=8)))
+        load = next(f for f in frames if f["kind"] == "replica_load")
+        assert (load["seq"], load["decoding"]) == (2, 8)
+    finally:
+        manager.shutdown()
+        router.close()
+
+
+def test_a_failing_load_report_never_fails_the_step(start_daemon):
+    d = start_daemon()
+    manager = KvPoolManager(d.client("scheduler"), FINGERPRINT, GROUPS, engine_id="x" * 2000)
+    try:
+        # The daemon rejects the over-long engine id on every report.
+        for _ in range(3):
+            manager.on_schedule_end(ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), load=_scheduler_load()))
+        assert manager._step == 3
+        # The session stays usable for the scheduler's own requests.
+        assert manager._client.lookup(bytes(16)) == (0, 0)
+    finally:
+        manager.shutdown()

@@ -10,7 +10,7 @@ from vllm.v1.kv_offload.cpu import gpu_worker, shared_offload_region
 
 def _region(client, rank=0, cpu_page_size=DATA_BYTES):
     info = client.info
-    return KvPoolRegion(client.take_pool_fd(), info.nslots, info.slot_bytes, cpu_page_size, rank)
+    return KvPoolRegion(client.take_pool_fds(), info.nslots, info.slot_bytes, info.segment_slots, cpu_page_size, rank)
 
 
 def test_worker_view_rows_are_daemon_slots(start_daemon):
@@ -62,3 +62,22 @@ def test_pinning_registers_the_whole_pool_and_cleanup_unregisters(start_daemon, 
         assert registered == [(base, 16 * SLOT_BYTES)]
         region.cleanup()
         assert unregistered == [base]
+
+
+def test_segments_map_back_to_back_into_one_region(start_daemon):
+    # Over 2 GiB, so the daemon splits the pool into two memfds.
+    d = start_daemon(host_slots=20_000)
+    with d.client("a") as a, d.client("b") as b:
+        assert 0 < a.info.segment_slots < a.info.nslots
+        first, second = _region(a), _region(b)
+        writer = first.create_next_worker_view(DATA_BYTES)
+        reader = second.create_next_worker_view(DATA_BYTES)
+        k = keys_of(3, "segments")
+        boundary = a.info.segment_slots
+        for slot, key in zip([0, boundary - 1, boundary], k):
+            writer[slot].copy_(torch.frombuffer(bytearray(pattern(key)), dtype=torch.int8))
+        for slot, key in zip([0, boundary - 1, boundary], k):
+            assert bytes(reader[slot].numpy()) == pattern(key)
+        del writer, reader
+        first.cleanup()
+        second.cleanup()

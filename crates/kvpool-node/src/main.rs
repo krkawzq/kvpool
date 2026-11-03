@@ -57,6 +57,14 @@ struct Args {
     /// Zero-fill new slot files once (slower start, cheaper first writes).
     #[arg(long)]
     prezero: bool,
+    /// Allocate the whole host pool at startup. By default it is allocated
+    /// when the first replica worker connects to pin it, which is after the
+    /// replica loaded its weights, so the load keeps the page cache.
+    #[arg(long)]
+    prefault_host: bool,
+    /// Register RDMA rails at startup instead of on the first request.
+    #[arg(long)]
+    rails_at_start: bool,
     /// Skip data checksums of recovered blocks (headers are always checked).
     #[arg(long)]
     no_verify_crc: bool,
@@ -99,6 +107,8 @@ fn main() -> Result<()> {
         writeback_batch: a.writeback_batch,
         verify_crc: !a.no_verify_crc,
         prezero: a.prezero,
+        prefault_host: a.prefault_host,
+        rails_at_start: a.rails_at_start,
         event_backlog: 1 << 20,
         node_name: a.node_name.clone().unwrap_or_else(hostname),
         rails: a.rails.clone(),

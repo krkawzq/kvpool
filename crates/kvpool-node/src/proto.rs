@@ -3,14 +3,15 @@
 //! Frames are a little-endian u32 length followed by a MessagePack map.
 //! Requests are tagged by `op`, replies by `kind`. Block keys travel as one
 //! byte string of 16-byte little-endian keys, which keeps large requests
-//! cheap to encode on both sides. The reply to `hello` carries the host pool
-//! memfd as SCM_RIGHTS ancillary data.
+//! cheap to encode on both sides. The reply to `hello` carries the host pool's
+//! segment memfds, in mapping order, as SCM_RIGHTS ancillary data.
 
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use anyhow::{bail, Context, Result};
+use kvpool_core::hostpool::MAX_SEGMENTS;
 use kvpool_core::BlockKey;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,10 @@ pub const MAX_FRAME: usize = 64 << 20;
 pub enum Request {
     Hello {
         client: String,
+        /// The client will pin the whole pool (a replica worker): allocate
+        /// every page first, in parallel, and reply once that is done.
+        #[serde(default)]
+        populate: bool,
     },
     Lookup {
         #[serde(with = "serde_bytes")]
@@ -66,10 +71,14 @@ pub enum Request {
     NetHello {
         node: String,
     },
-    /// Peer daemons: stream this node's block presence (a snapshot, then
-    /// changes) as `dir_delta` frames for the rest of the connection.
+    /// Stream this node's block presence (a snapshot, then changes) as
+    /// `dir_delta` frames for the rest of the connection. Routers set
+    /// `telemetry` and also receive `replicas`, `replica_load` and
+    /// `node_stats` frames; peer daemons get directory frames only.
     Subscribe {
         node: String,
+        #[serde(default)]
+        telemetry: bool,
     },
     /// Copy blocks from the host pool of the daemon at `peer` (`host:port`)
     /// into this node's host pool, where they are published as ordinary
@@ -84,6 +93,59 @@ pub enum Request {
         #[serde(default)]
         wait_ms: u32,
     },
+    /// Start bringing blocks to this node ahead of a replica's lookup: disk
+    /// promotions for listed blocks held here only on disk, and pulls of
+    /// `keys[from..to]` from each source peer for blocks absent here. Pins
+    /// nothing for the caller; the replica's own lookup and acquire find
+    /// the blocks ready or in flight. `parents` is parallel to `keys`.
+    Gather {
+        #[serde(with = "serde_bytes")]
+        keys: Vec<u8>,
+        #[serde(with = "serde_bytes")]
+        parents: Vec<u8>,
+        #[serde(default)]
+        sources: Vec<(String, u32, u32)>,
+    },
+    /// A replica served by this node; registered while the session is open.
+    RegisterReplica(Replica),
+    /// A replica scheduler's load after one scheduling step.
+    ReportLoad(LoadReport),
+}
+
+/// A replica a local Dynamo vLLM worker registered with its node daemon.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Replica {
+    pub engine_id: String,
+    /// Dynamo instance id the frontend routes to.
+    pub instance_id: u64,
+    pub dp_rank: u32,
+    pub endpoint: String,
+    /// GPU KV cache capacity of the replica, in tokens.
+    pub gpu_kv_tokens: u64,
+}
+
+/// One scheduling step's load of a replica. Request entries are
+/// `(req_id, prompt_tokens, computed_tokens)`, where `prompt_tokens -
+/// computed_tokens` is the prefill still to run.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct LoadReport {
+    pub engine_id: String,
+    pub seq: u64,
+    /// Wall-clock milliseconds since the Unix epoch at which the daemon
+    /// received the report; set by the daemon, ignored in requests.
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default)]
+    pub waiting: Vec<(String, u32, u32)>,
+    #[serde(default)]
+    pub prefilling: Vec<(String, u32, u32)>,
+    pub decoding: u32,
+    pub decoding_kv_tokens: u64,
+    pub kv_usage: f32,
+    /// Tokens scheduled by the replica's previous step and the wall time
+    /// from that step to this one.
+    pub step_tokens: u32,
+    pub step_ms: f32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -93,6 +155,8 @@ pub enum Reply {
         session: u64,
         slot_bytes: u64,
         nslots: u32,
+        /// Slots per memfd segment; the last segment may hold fewer.
+        segment_slots: u32,
         data_len: u32,
         header_bytes: u32,
         fingerprint: u64,
@@ -101,8 +165,10 @@ pub enum Reply {
         hits: u32,
         host_hits: u32,
     },
-    /// Host slot of each block (-1 when not available) and the count of
-    /// leading blocks that are available.
+    /// Host slot of each block and the count of leading blocks that are
+    /// available. For `store`, -1 means no slot was reserved. For `acquire`
+    /// and `poll`, -1 means pinned but still being filled and -2 means the
+    /// block has no usable copy (not pinned; recompute it).
     Slots {
         slots: Vec<i64>,
         ready_prefix: u32,
@@ -135,6 +201,33 @@ pub enum Reply {
         started: u32,
         ready_prefix: u32,
     },
+    /// Blocks a `gather` started promoting from disk and pulling from peers.
+    Gathered {
+        promoting: u32,
+        pulling: u32,
+    },
+    /// Telemetry: the replicas registered on `node`, sent first and on
+    /// every change.
+    Replicas {
+        node: String,
+        replicas: Vec<Replica>,
+    },
+    /// Telemetry: the latest load report of a replica, at most every 20 ms
+    /// per replica.
+    ReplicaLoad(LoadReport),
+    /// Telemetry: cumulative counters of `node`, every second.
+    NodeStats {
+        node: String,
+        at_ms: u64,
+        /// Bytes this node read from peers' host pools.
+        rdma_rx_bytes: u64,
+        /// Bytes peers were granted to read from this node's host pool.
+        rdma_tx_bytes: u64,
+        /// Bytes promoted from disk into the host pool.
+        promoted_bytes: u64,
+        host_slots: u32,
+        host_free: u32,
+    },
     Error {
         message: String,
     },
@@ -158,6 +251,8 @@ pub struct Stats {
     pub directory_entries: u64,
     /// Lookups that started a pull from a peer.
     pub auto_fetches: u64,
+    pub rdma_rx_bytes: u64,
+    pub rdma_tx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -202,22 +297,30 @@ pub fn read_frame<T: for<'de> Deserialize<'de>, S: Read>(s: &mut S) -> Result<Op
 
 /// Writes one frame; `fd` (Unix sockets only) is attached as SCM_RIGHTS.
 pub fn write_frame<T: Serialize, S: Write + AsRawFd>(s: &mut S, msg: &T, fd: Option<RawFd>) -> Result<()> {
+    write_frame_fds(s, msg, fd.as_slice())
+}
+
+/// Writes one frame with `fds` (Unix sockets only) attached as SCM_RIGHTS.
+pub fn write_frame_fds<T: Serialize, S: Write + AsRawFd>(s: &mut S, msg: &T, fds: &[RawFd]) -> Result<()> {
+    anyhow::ensure!(fds.len() <= MAX_SEGMENTS, "too many file descriptors for one frame");
     let body = rmp_serde::to_vec_named(msg)?;
     anyhow::ensure!(body.len() <= MAX_FRAME, "outgoing frame exceeds the limit");
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
     frame.extend_from_slice(&body);
-    match fd {
-        None => s.write_all(&frame)?,
-        Some(fd) => send_with_fd(s, &frame, fd)?,
+    if fds.is_empty() {
+        s.write_all(&frame)?;
+    } else {
+        send_with_fds(s, &frame, fds)?;
     }
     Ok(())
 }
 
-/// Sends `data` with `fd` attached to its first byte.
-fn send_with_fd<S: Write + AsRawFd>(s: &mut S, data: &[u8], fd: RawFd) -> Result<()> {
+/// Sends `data` with `fds` attached to its first byte.
+fn send_with_fds<S: Write + AsRawFd>(s: &mut S, data: &[u8], fds: &[RawFd]) -> Result<()> {
     let mut iov = libc::iovec { iov_base: data.as_ptr() as *mut libc::c_void, iov_len: data.len() };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let fd_bytes = std::mem::size_of_val(fds) as u32;
+    let space = unsafe { libc::CMSG_SPACE(fd_bytes) } as usize;
     let mut cbuf = vec![0usize; space.div_ceil(std::mem::size_of::<usize>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -228,8 +331,10 @@ fn send_with_fd<S: Write + AsRawFd>(s: &mut S, data: &[u8], fd: RawFd) -> Result
         let c = libc::CMSG_FIRSTHDR(&msg);
         (*c).cmsg_level = libc::SOL_SOCKET;
         (*c).cmsg_type = libc::SCM_RIGHTS;
-        (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
-        std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, fd);
+        (*c).cmsg_len = libc::CMSG_LEN(fd_bytes) as _;
+        for (i, &fd) in fds.iter().enumerate() {
+            std::ptr::write_unaligned((libc::CMSG_DATA(c) as *mut RawFd).add(i), fd);
+        }
     }
     let n = loop {
         let n = unsafe { libc::sendmsg(s.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
@@ -246,11 +351,11 @@ fn send_with_fd<S: Write + AsRawFd>(s: &mut S, data: &[u8], fd: RawFd) -> Result
     Ok(())
 }
 
-/// Receives one frame whose first byte may carry a file descriptor.
-pub fn read_frame_with_fd<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<(T, Option<OwnedFd>)> {
+/// Receives one frame whose first byte may carry file descriptors.
+pub fn read_frame_with_fds<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> Result<(T, Vec<OwnedFd>)> {
     let mut first = [0u8; 4];
     let mut iov = libc::iovec { iov_base: first.as_mut_ptr() as *mut libc::c_void, iov_len: 4 };
-    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+    let space = unsafe { libc::CMSG_SPACE((MAX_SEGMENTS * std::mem::size_of::<RawFd>()) as u32) } as usize;
     let mut cbuf = vec![0usize; space.div_ceil(std::mem::size_of::<usize>())];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
@@ -282,13 +387,13 @@ pub fn read_frame_with_fd<T: for<'de> Deserialize<'de>>(s: &mut UnixStream) -> R
             c = libc::CMSG_NXTHDR(&msg, c);
         }
     }
-    anyhow::ensure!(msg.msg_flags & libc::MSG_CTRUNC == 0 && fds.len() <= 1, "truncated or multiple file descriptors");
+    anyhow::ensure!(msg.msg_flags & libc::MSG_CTRUNC == 0 && fds.len() <= MAX_SEGMENTS, "truncated file descriptor list");
     s.read_exact(&mut first[n as usize..])?;
     let len = u32::from_le_bytes(first) as usize;
     anyhow::ensure!(len <= MAX_FRAME, "frame of {len} bytes exceeds the limit");
     let mut buf = vec![0u8; len];
     s.read_exact(&mut buf)?;
-    Ok((rmp_serde::from_slice(&buf)?, fds.pop()))
+    Ok((rmp_serde::from_slice(&buf)?, fds))
 }
 
 #[cfg(test)]
@@ -297,13 +402,16 @@ mod tests {
 
     #[test]
     fn received_descriptors_are_owned_and_close_on_bad_frames() {
-        let pool = kvpool_core::hostpool::HostPool::create("frame-test", 4096, 1, 1).unwrap();
+        let pool = kvpool_core::hostpool::HostPool::create_segmented("frame-test", 4096, 1025, 512, Some(1)).unwrap();
         let (mut tx, mut rx) = UnixStream::pair().unwrap();
-        write_frame(&mut tx, &Reply::Ok, Some(pool.fd())).unwrap();
-        let (reply, fd) = read_frame_with_fd::<Reply>(&mut rx).unwrap();
+        write_frame_fds(&mut tx, &Reply::Ok, &pool.fds()).unwrap();
+        let (reply, fds) = read_frame_with_fds::<Reply>(&mut rx).unwrap();
         assert!(matches!(reply, Reply::Ok));
-        let fd = fd.unwrap();
-        assert_ne!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        assert_eq!(fds.len(), 3, "every segment arrives, in order");
+        for fd in &fds {
+            assert_ne!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+        }
+        kvpool_core::hostpool::HostPool::attach(fds, 4096, 1025, 512).unwrap();
 
         for frame in [vec![1, 0, 0, 0, 0xc1], (MAX_FRAME as u32 + 1).to_le_bytes().to_vec(), vec![1, 0]] {
             let mut pipe = [-1; 2];
@@ -311,10 +419,10 @@ mod tests {
             let reader = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
             let writer = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
             let (mut tx, mut rx) = UnixStream::pair().unwrap();
-            send_with_fd(&mut tx, &frame, writer.as_raw_fd()).unwrap();
+            send_with_fds(&mut tx, &frame, &[writer.as_raw_fd()]).unwrap();
             drop(writer);
             drop(tx);
-            assert!(read_frame_with_fd::<Reply>(&mut rx).is_err());
+            assert!(read_frame_with_fds::<Reply>(&mut rx).is_err());
             let mut byte = 0u8;
             // EOF proves the received write end was closed on the error path.
             assert_eq!(unsafe { libc::read(reader.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) }, 0);

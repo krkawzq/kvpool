@@ -54,13 +54,30 @@ def test_hello_reports_pool_and_hands_over_memfd(start_daemon):
         info = c.info
         assert (info.fingerprint, info.data_len, info.slot_bytes, info.nslots) == (FINGERPRINT, DATA_BYTES, SLOT_BYTES, 16)
         assert info.data_len + info.header_bytes <= info.slot_bytes
-        fd = c.take_pool_fd()
+        assert info.segment_slots == info.nslots, "a small pool is one segment"
+        (fd,) = c.take_pool_fds()
         try:
             assert os.fstat(fd).st_size == info.nslots * info.slot_bytes
         finally:
             os.close(fd)
         with pytest.raises(KvPoolError):
-            c.take_pool_fd()
+            c.take_pool_fds()
+
+
+def test_populating_hello_allocates_the_pool_once_and_keeps_data(start_daemon):
+    d = start_daemon(host_slots=16)
+    with d.client("writer") as w:
+        pool = map_pool(w)
+        k = keys_of(1, "kept")
+        (slot,), _ = w.store(k[0], bytes(16))
+        write_slot(pool, slot, pattern(k[0]))
+        w.commit(k[0])
+        for _ in range(2):
+            with KvPoolClient(d.socket, name="worker", populate=True) as worker:
+                assert worker.info.nslots == 16
+        assert read_slot(pool, slot) == pattern(k[0])
+        assert "host pool allocated" in open(d.log_path).read()
+        pool.close()
 
 
 def test_committed_blocks_are_visible_to_another_process(start_daemon):
@@ -111,6 +128,20 @@ def test_disconnect_drops_pins_and_unfinished_stores(start_daemon):
         assert probe.store(newcomer[0], bytes(16))[0] == [-1], "every host slot is pinned"
         b.close()
         assert _eventually(lambda: probe.store(newcomer[0], bytes(16))[0][0] >= 0)
+
+
+def test_acquire_and_poll_tell_missing_blocks_from_pending_ones(start_daemon):
+    d = start_daemon(host_slots=4)
+    with d.client("writer") as w, d.client("reader") as r:
+        present = keys_of(1, "present")
+        slots, _ = w.store(present[0], bytes(16))
+        w.commit(present[0])
+        missing = keys_of(1, "missing")
+        slots, ready = r.acquire(present[0] + missing[0])
+        assert slots[0] >= 0 and slots[1] == -2 and ready == 1, "a missing block is gone, not pending"
+        assert r.poll(present[0] + missing[0])[0] == [slots[0], -2]
+        assert w.poll(present[0])[0] == [-2], "a block this session never pinned is not pending for it"
+        r.release(present[0])
 
 
 def test_lookup_each_reports_holes(start_daemon):

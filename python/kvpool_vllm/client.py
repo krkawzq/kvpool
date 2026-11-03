@@ -13,6 +13,7 @@ import os
 import socket
 import struct
 import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
 import msgpack
@@ -22,6 +23,8 @@ _LEN = struct.Struct("<I")
 # Pipelined requests per round trip; small enough that neither side's socket
 # buffer fills while the other is still writing.
 _PIPELINE_DEPTH = 256
+# Most host pool segments the daemon sends (`hostpool::MAX_SEGMENTS`).
+_MAX_POOL_FDS = 64
 
 
 class KvPoolError(RuntimeError):
@@ -35,6 +38,8 @@ class PoolInfo:
     session: int
     slot_bytes: int
     nslots: int
+    # Slots per memfd segment; the pool is the segments mapped back to back.
+    segment_slots: int
     data_len: int
     header_bytes: int
     fingerprint: int
@@ -49,61 +54,77 @@ class KvPoolClient:
     """One daemon session. Calls are serialized by an internal lock, so a
     client may be shared between threads."""
 
-    def __init__(self, socket_path: str, name: str = "kvpool_vllm", timeout: float | None = 60.0):
+    def __init__(
+        self,
+        socket_path: str,
+        name: str = "kvpool_vllm",
+        timeout: float | None = 60.0,
+        populate: bool = False,
+    ):
+        """With `populate`, the daemon allocates the whole host pool before it
+        answers (the caller is about to pin it), so the hello has no timeout."""
         self._lock = threading.Lock()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._sock.settimeout(timeout)
-        self._pool_fd: int | None = None
+        self._sock.settimeout(None if populate else timeout)
+        self._pool_fds: list[int] | None = None
         try:
             self._sock.connect(socket_path)
-            self.info, self._pool_fd = self._hello(name)
+            self.info, self._pool_fds = self._hello(name, populate)
+            self._sock.settimeout(timeout)
         except BaseException:
             self.close()
             raise
 
     # --- connection ---------------------------------------------------------
 
-    def _hello(self, name: str) -> tuple[PoolInfo, int]:
-        self._sock.sendall(_frame({"op": "hello", "client": name}))
-        # The memfd rides on the first byte of the reply.
+    def _hello(self, name: str, populate: bool) -> tuple[PoolInfo, list[int]]:
+        self._sock.sendall(_frame({"op": "hello", "client": name, "populate": populate}))
+        # The segment memfds ride on the first byte of the reply.
         fds = array.array("i")
-        head, ancdata, _, _ = self._sock.recvmsg(_LEN.size, socket.CMSG_SPACE(fds.itemsize))
-        if not head:
-            raise KvPoolError("daemon closed the connection during hello")
+        head, ancdata, flags, _ = self._sock.recvmsg(_LEN.size, socket.CMSG_SPACE(_MAX_POOL_FDS * fds.itemsize))
         for level, kind, data in ancdata:
             if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
                 fds.frombytes(data[: len(data) - len(data) % fds.itemsize])
-        if len(head) < _LEN.size:
-            head += self._recv_exact(_LEN.size - len(head))
-        reply = self._decode(self._recv_exact(_LEN.unpack(head)[0]))
-        if not fds:
-            raise KvPoolError("hello reply carried no host pool fd")
-        for extra in fds[1:]:
-            os.close(extra)
-        if reply.get("kind") != "hello":
-            os.close(fds[0])
-            raise KvPoolError(f"unexpected hello reply: {reply!r}")
-        info = PoolInfo(
-            session=reply["session"],
-            slot_bytes=reply["slot_bytes"],
-            nslots=reply["nslots"],
-            data_len=reply["data_len"],
-            header_bytes=reply["header_bytes"],
-            fingerprint=reply["fingerprint"],
-        )
-        return info, fds[0]
+        try:
+            if not head:
+                raise KvPoolError("daemon closed the connection during hello")
+            if flags & socket.MSG_CTRUNC:
+                raise KvPoolError("hello reply carried more host pool fds than expected")
+            if len(head) < _LEN.size:
+                head += self._recv_exact(_LEN.size - len(head))
+            reply = self._decode(self._recv_exact(_LEN.unpack(head)[0]))
+            if reply.get("kind") != "hello":
+                raise KvPoolError(f"unexpected hello reply: {reply!r}")
+            info = PoolInfo(
+                session=reply["session"],
+                slot_bytes=reply["slot_bytes"],
+                nslots=reply["nslots"],
+                segment_slots=reply["segment_slots"],
+                data_len=reply["data_len"],
+                header_bytes=reply["header_bytes"],
+                fingerprint=reply["fingerprint"],
+            )
+            if info.segment_slots <= 0 or len(fds) != -(-info.nslots // info.segment_slots):
+                raise KvPoolError(f"hello reply carried {len(fds)} host pool fds for {info}")
+        except BaseException:
+            for fd in fds:
+                os.close(fd)
+            raise
+        return info, list(fds)
 
-    def take_pool_fd(self) -> int:
-        """Hands the host pool memfd to the caller, who must close it."""
-        if self._pool_fd is None:
-            raise KvPoolError("host pool fd was already taken")
-        fd, self._pool_fd = self._pool_fd, None
-        return fd
+    def take_pool_fds(self) -> list[int]:
+        """Hands the host pool's segment memfds (in mapping order) to the
+        caller, who must close them."""
+        if self._pool_fds is None:
+            raise KvPoolError("host pool fds were already taken")
+        fds, self._pool_fds = self._pool_fds, None
+        return fds
 
     def close(self) -> None:
-        if self._pool_fd is not None:
-            os.close(self._pool_fd)
-            self._pool_fd = None
+        if self._pool_fds is not None:
+            for fd in self._pool_fds:
+                os.close(fd)
+            self._pool_fds = None
         self._sock.close()
 
     def __enter__(self) -> KvPoolClient:
@@ -200,3 +221,89 @@ class KvPoolClient:
 
     def take_events(self) -> list[dict]:
         return self._call({"op": "take_events"}, "events")["events"]
+
+    # --- replicas and routing -------------------------------------------------
+
+    def register_replica(
+        self, engine_id: str, instance_id: int, dp_rank: int, endpoint: str, gpu_kv_tokens: int
+    ) -> None:
+        """Registers a replica this node serves, for as long as this session
+        stays open; routers subscribed to the daemon see it."""
+        self._call(
+            {
+                "op": "register_replica",
+                "engine_id": engine_id,
+                "instance_id": instance_id,
+                "dp_rank": dp_rank,
+                "endpoint": endpoint,
+                "gpu_kv_tokens": gpu_kv_tokens,
+            },
+            "ok",
+        )
+
+    def report_load(
+        self,
+        engine_id: str,
+        seq: int,
+        waiting: list[tuple[str, int, int]],
+        prefilling: list[tuple[str, int, int]],
+        decoding: int,
+        decoding_kv_tokens: int,
+        kv_usage: float,
+        step_tokens: int,
+        step_ms: float,
+    ) -> None:
+        """Reports one scheduler step's load. Request entries are
+        (req_id, prompt_tokens, computed_tokens)."""
+        self._call(
+            {
+                "op": "report_load",
+                "engine_id": engine_id,
+                "seq": seq,
+                "waiting": waiting,
+                "prefilling": prefilling,
+                "decoding": decoding,
+                "decoding_kv_tokens": decoding_kv_tokens,
+                "kv_usage": float(kv_usage),
+                "step_tokens": step_tokens,
+                "step_ms": float(step_ms),
+            },
+            "ok",
+        )
+
+    def gather(self, keys: bytes, parents: bytes, sources: Iterable[tuple[str, int, int]] = ()) -> tuple[int, int]:
+        """Starts promoting the blocks held here only on disk, and pulling
+        `keys[from:to]` from each (peer, from, to) source for blocks absent
+        here, without pinning anything. Returns (promoting, pulling)."""
+        r = self._call({"op": "gather", "keys": keys, "parents": parents, "sources": [list(s) for s in sources]}, "gathered")
+        return r["promoting"], r["pulling"]
+
+    def wait_closed(self) -> None:
+        """Blocks until the daemon ends this session or `interrupt` is
+        called. For sessions that only hold registrations: the daemon sends
+        nothing unrequested, so the read returns only at disconnect."""
+        with self._lock:
+            self._sock.settimeout(None)
+            try:
+                while self._sock.recv(4096):
+                    pass
+            except OSError:
+                pass
+
+    def interrupt(self) -> None:
+        """Wakes a `wait_closed` in another thread by shutting the socket down."""
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def subscribe(self, node: str, telemetry: bool = False) -> Iterator[dict]:
+        """Turns this session into the daemon's presence stream (and, with
+        `telemetry`, replica and node telemetry) and yields its frames. The
+        session serves nothing else afterwards."""
+        with self._lock:
+            self._sock.sendall(_frame({"op": "subscribe", "node": node, "telemetry": telemetry}))
+        while True:
+            with self._lock:
+                frame = self._read_reply()
+            yield frame
