@@ -3,3 +3,4 @@
 /python/*.so
 __pycache__/
 /target-bin
+/tmp

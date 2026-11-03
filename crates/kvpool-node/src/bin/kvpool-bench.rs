@@ -7,7 +7,6 @@
 //! `fetch`: pull the sequences written by `fill` on another node (`--peer`)
 //! into this node over RDMA, timing each pull, then verify them.
 
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -96,7 +95,7 @@ fn main() -> Result<()> {
     let (hello, fd) = read_frame_with_fd::<Reply>(&mut c.s)?;
     let Reply::Hello { slot_bytes, nslots, data_len, fingerprint, .. } = hello else { bail!("bad hello {hello:?}") };
     let fd = fd.context("hello carried no memfd")?;
-    let pool = HostPool::attach(unsafe { OwnedFd::from_raw_fd(fd) }, slot_bytes as usize, nslots)?;
+    let pool = HostPool::attach(fd, slot_bytes as usize, nslots)?;
     let ns = namespace(fingerprint, b"kvpool-bench");
     let data_len = data_len as usize;
     let seqs: Vec<Vec<BlockKey>> = (0..a.prefixes).map(|i| sequence(a.seed, i, a.blocks, ns)).collect();
@@ -144,7 +143,12 @@ fn main() -> Result<()> {
         let Reply::Stats(st) = c.call(Request::Stats)? else { bail!("stats") };
         if st.writeback_queue == 0 && st.written_back_blocks + st.writeback_failures >= stored as u64 {
             let s = t1.elapsed().as_secs_f64() + store_s;
-            println!("{{\"op\":\"writeback\",\"blocks\":{},\"failures\":{},\"s_since_start\":{s:.2},\"gb_s\":{:.2}}}", st.written_back_blocks, st.writeback_failures, gb(st.written_back_blocks as usize) / s);
+            println!(
+                "{{\"op\":\"writeback\",\"blocks\":{},\"failures\":{},\"s_since_start\":{s:.2},\"gb_s\":{:.2}}}",
+                st.written_back_blocks,
+                st.writeback_failures,
+                gb(st.written_back_blocks as usize) / s
+            );
             println!("{{\"op\":\"stats\",\"stats\":\"{st:?}\"}}");
             break;
         }

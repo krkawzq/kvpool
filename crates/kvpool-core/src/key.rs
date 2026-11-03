@@ -33,6 +33,10 @@ pub fn chain_keys(ns: u64, tokens: &[u32], block_tokens: usize) -> Vec<BlockKey>
 /// Keys of the full blocks of `tokens`, continuing a chain whose last key is
 /// `parent` (`BlockKey::NONE` to start a new chain).
 pub fn extend_keys(ns: u64, mut parent: BlockKey, tokens: &[u32], block_tokens: usize) -> Vec<BlockKey> {
+    assert!(block_tokens > 0, "block_tokens must be positive");
+    if tokens.len() < block_tokens {
+        return Vec::new();
+    }
     let mut keys = Vec::with_capacity(tokens.len() / block_tokens);
     let mut buf = Vec::with_capacity(24 + 4 * block_tokens);
     for block in tokens.chunks_exact(block_tokens) {
@@ -71,5 +75,6 @@ mod tests {
 
         assert_ne!(chain_keys(namespace(1, b"tenant-a"), &tokens, 64)[0], full[0]);
         assert_ne!(chain_keys(namespace(2, b""), &tokens, 64)[0], full[0]);
+        assert!(chain_keys(ns, &tokens, usize::MAX).is_empty(), "an incomplete block needs no staging allocation");
     }
 }

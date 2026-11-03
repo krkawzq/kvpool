@@ -11,7 +11,7 @@
 //! tail of the sequence gets the oldest timestamp, so a prefix chain is
 //! evicted from its end and never loses its head while its tail survives.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::alloc::SlotAllocator;
 use crate::BlockKey;
@@ -51,13 +51,15 @@ struct Entry {
     parent: BlockKey,
     host: Option<Copy>,
     disk: Option<(u8, Copy)>,
-    pins: u32,
+    pins: u64,
     /// Session that is filling the host copy, while it is `Filling`.
     filler: Option<SessionId>,
     /// The disk copy was written by this process (or has been verified since),
     /// so promotions need not checksum it. Copies found by a recovery scan
     /// may be torn by a crash and are checked once.
     disk_trusted: bool,
+    /// FIFO ticket while this host copy is queued for write-back, or zero.
+    writeback_ticket: u64,
     tick: u64,
 }
 
@@ -95,7 +97,7 @@ pub enum LoadStep {
     Host { slot: u32, generation: u32 },
     /// Read `disk_slot` of device `dev` into `host_slot`, then call
     /// `finish_promotion`. `verify` asks for a data checksum check.
-    Promote { dev: u8, disk_slot: u32, host_slot: u32, host_generation: u32, verify: bool },
+    Promote { dev: u8, disk_slot: u32, disk_generation: u32, host_slot: u32, host_generation: u32, verify: bool },
     /// Another load is already bringing the block into the host pool.
     Wait,
     /// Not on this node any more, or no host slot is free.
@@ -129,10 +131,10 @@ pub struct Index {
     disks: Vec<SlotAllocator>,
     host_lru: BTreeSet<(u64, BlockKey)>,
     disk_lru: Vec<BTreeSet<(u64, BlockKey)>>,
-    writeback: VecDeque<BlockKey>,
+    writeback: BTreeSet<(u64, BlockKey)>,
     /// Smooth weighted round-robin state over devices.
     disk_credit: Vec<i64>,
-    pins: HashMap<SessionId, HashMap<BlockKey, u32>>,
+    pins: HashMap<SessionId, HashMap<BlockKey, u64>>,
     clock: u64,
     events: Vec<Event>,
 }
@@ -152,7 +154,7 @@ impl Index {
             cfg,
             entries: HashMap::new(),
             host_lru: BTreeSet::new(),
-            writeback: VecDeque::new(),
+            writeback: BTreeSet::new(),
             pins: HashMap::new(),
             clock: 1,
             events: Vec::new(),
@@ -185,7 +187,7 @@ impl Index {
                 let tick = idx.next_tick(1);
                 idx.disk_lru[dev].insert((tick, key));
                 let disk = Some((dev as u8, Copy { slot, generation, state: CopyState::Ready }));
-                idx.entries.insert(key, Entry { parent, host: None, disk, pins: 0, filler: None, disk_trusted: false, tick });
+                idx.entries.insert(key, Entry { parent, host: None, disk, pins: 0, filler: None, disk_trusted: false, writeback_ticket: 0, tick });
             }
         }
         idx
@@ -254,7 +256,7 @@ impl Index {
             let t = tick + (blocks.len() - 1 - i) as u64;
             self.host_lru.insert((t, key));
             let host = Some(Copy { slot, generation, state: CopyState::Filling });
-            self.entries.insert(key, Entry { parent, host, disk: None, pins: 0, filler: Some(session), disk_trusted: false, tick: t });
+            self.entries.insert(key, Entry { parent, host, disk: None, pins: 0, filler: Some(session), disk_trusted: false, writeback_ticket: 0, tick: t });
             self.pin(session, key);
             out.push(Some((slot, generation)));
         }
@@ -264,6 +266,7 @@ impl Index {
     /// Publishes (or abandons) blocks reserved by `begin_store`.
     pub fn finish_store(&mut self, session: SessionId, keys: &[BlockKey], ok: bool) {
         for &key in keys {
+            let ticket = self.next_tick(1);
             let Some(e) = self.entries.get_mut(&key) else { continue };
             if e.filler != Some(session) {
                 continue;
@@ -274,7 +277,10 @@ impl Index {
                     h.state = CopyState::Ready;
                 }
                 self.events.push(Event::Stored { key, parent: e.parent, tier: Tier::Host });
-                self.writeback.push_back(key);
+                if !self.disks.is_empty() {
+                    e.writeback_ticket = ticket;
+                    self.writeback.insert((ticket, key));
+                }
                 self.unpin(session, key);
             } else {
                 self.unpin(session, key);
@@ -303,7 +309,7 @@ impl Index {
                         let (tick, verify) = (e.tick, !e.disk_trusted);
                         self.host_lru.insert((tick, key));
                         self.pin(DAEMON, key);
-                        LoadStep::Promote { dev, disk_slot: d.slot, host_slot, host_generation, verify }
+                        LoadStep::Promote { dev, disk_slot: d.slot, disk_generation: d.generation, host_slot, host_generation, verify }
                     }
                     None => LoadStep::Missing,
                 },
@@ -345,6 +351,16 @@ impl Index {
         (h.state == CopyState::Ready).then_some((h.slot, h.generation))
     }
 
+    /// A ready slot is usable only while this session owns a read pin.
+    pub fn pinned_host(&self, session: SessionId, key: BlockKey) -> Option<(u32, u32)> {
+        self.pins.get(&session)?.get(&key)?;
+        self.host_ready(key)
+    }
+
+    pub fn session_has_pins(&self, session: SessionId) -> bool {
+        self.pins.contains_key(&session)
+    }
+
     /// Host slot that `session` reserved for `key` and has not published yet.
     pub fn filling_host_slot(&self, session: SessionId, key: BlockKey) -> Option<(u32, u32)> {
         let e = self.entries.get(&key)?;
@@ -354,7 +370,10 @@ impl Index {
 
     pub fn end_load(&mut self, session: SessionId, keys: &[BlockKey]) {
         for &k in keys {
-            self.unpin(session, k);
+            // A release RPC cannot abandon a writer's reservation.
+            if self.entries.get(&k).is_none_or(|e| e.filler != Some(session)) {
+                self.unpin(session, k);
+            }
         }
     }
 
@@ -367,6 +386,8 @@ impl Index {
             if e.filler == Some(session) {
                 e.filler = None;
                 self.drop_host(key, false);
+            } else if e.pins == 0 && e.host.is_none() && e.disk.is_none() {
+                self.entries.remove(&key);
             }
         }
     }
@@ -375,17 +396,18 @@ impl Index {
     pub fn take_writebacks(&mut self, max: usize) -> Vec<WriteBack> {
         let mut out = Vec::new();
         while out.len() < max {
-            let Some(key) = self.writeback.pop_front() else { break };
+            let Some((ticket, key)) = self.writeback.pop_first() else { break };
             let Some(e) = self.entries.get(&key) else { continue };
             let Some(h) = e.host else { continue };
             if h.state != CopyState::Ready || e.disk.is_some() {
                 continue;
             }
             let Some((dev, disk_slot, disk_generation)) = self.alloc_disk() else {
-                self.writeback.push_front(key);
+                self.writeback.insert((ticket, key));
                 break;
             };
             let e = self.entries.get_mut(&key).expect("entry");
+            e.writeback_ticket = 0;
             e.disk = Some((dev, Copy { slot: disk_slot, generation: disk_generation, state: CopyState::Filling }));
             let (tick, parent) = (e.tick, e.parent);
             self.disk_lru[dev as usize].insert((tick, key));
@@ -454,8 +476,11 @@ impl Index {
 
     fn pin(&mut self, session: SessionId, key: BlockKey) {
         if let Some(e) = self.entries.get_mut(&key) {
-            e.pins += 1;
-            *self.pins.entry(session).or_default().entry(key).or_default() += 1;
+            let held = self.pins.entry(session).or_default().entry(key).or_default();
+            let total = e.pins.checked_add(1).expect("block pin count overflow");
+            let per_session = held.checked_add(1).expect("session pin count overflow");
+            e.pins = total;
+            *held = per_session;
         }
     }
 
@@ -471,6 +496,9 @@ impl Index {
         }
         if let Some(e) = self.entries.get_mut(&key) {
             e.pins -= 1;
+            if e.pins == 0 && e.host.is_none() && e.disk.is_none() {
+                self.entries.remove(&key);
+            }
         }
     }
 
@@ -549,6 +577,10 @@ impl Index {
     fn drop_host(&mut self, key: BlockKey, announce: bool) {
         let Some(e) = self.entries.get_mut(&key) else { return };
         let Some(h) = e.host.take() else { return };
+        if e.writeback_ticket != 0 {
+            self.writeback.remove(&(e.writeback_ticket, key));
+            e.writeback_ticket = 0;
+        }
         self.host_lru.remove(&(e.tick, key));
         self.host.release(h.slot);
         if announce || h.state == CopyState::Ready {
@@ -697,14 +729,75 @@ mod tests {
     #[test]
     fn recovery_keeps_one_copy_per_key() {
         let cfg = IndexConfig { host_slots: 4, disk_slots: vec![4, 4], disk_weights: vec![1, 1], evict_batch: 1 };
-        let found = vec![
-            vec![(0, 3, BlockKey(1), BlockKey::NONE), (2, 5, BlockKey(2), BlockKey(1))],
-            vec![(1, 2, BlockKey(2), BlockKey(1))],
-        ];
+        let found = vec![vec![(0, 3, BlockKey(1), BlockKey::NONE), (2, 5, BlockKey(2), BlockKey(1))], vec![(1, 2, BlockKey(2), BlockKey(1))]];
         let gens = vec![vec![3, 0, 5, 0], vec![0, 2, 0, 0]];
         let mut idx = Index::recovered(cfg, found, gens);
         assert_eq!(idx.lookup(&keys(1..3)).hits, 2);
         assert_eq!(idx.stats().disk_used, 2);
         assert!(matches!(idx.begin_load(1, &keys(1..2))[0], LoadStep::Promote { dev: 0, disk_slot: 0, verify: true, .. }));
+    }
+
+    #[test]
+    fn slots_require_the_calling_sessions_pin() {
+        let mut idx = index(1, 2);
+        let ks = keys(1..2);
+        store(&mut idx, &ks);
+        idx.begin_load(7, &ks);
+        assert!(idx.pinned_host(7, ks[0]).is_some());
+        assert!(idx.pinned_host(8, ks[0]).is_none());
+        idx.end_load(7, &ks);
+        assert!(idx.pinned_host(7, ks[0]).is_none());
+    }
+
+    #[test]
+    fn release_does_not_discard_a_writers_reservation() {
+        let mut idx = index(1, 1);
+        let ks = keys(1..2);
+        idx.begin_store(7, &chain(&ks));
+        idx.end_load(7, &ks);
+        idx.close_session(7);
+        assert_eq!(idx.stats().host_used, 0);
+        assert!(idx.begin_store(8, &chain(&ks))[0].is_some());
+    }
+
+    #[test]
+    fn failed_fills_with_waiters_can_be_stored_again_after_release() {
+        for disconnect in [false, true] {
+            let mut idx = index(1, 2);
+            let ks = keys(1..2);
+            idx.begin_store(DAEMON, &chain(&ks));
+            assert_eq!(idx.begin_load(7, &ks), vec![LoadStep::Wait]);
+            idx.finish_store(DAEMON, &ks, false);
+            assert!(idx.pinned_host(7, ks[0]).is_none());
+            if disconnect {
+                idx.close_session(7)
+            } else {
+                idx.end_load(7, &ks)
+            }
+            assert_eq!(idx.stats().blocks, 0);
+            assert!(idx.begin_store(8, &chain(&ks))[0].is_some());
+        }
+    }
+
+    #[test]
+    fn writeback_only_keeps_live_dirty_slots_and_preserves_publish_order() {
+        let mut idx = index(3, 1);
+        store(&mut idx, &keys(1..4));
+        idx.touch(&keys(1..4));
+        let first = idx.take_writebacks(1);
+        assert_eq!(first[0].key, BlockKey(1));
+        // Pin the only disk slot while newly committed blocks replace host tails.
+        store(&mut idx, &keys(4..6));
+        assert!(idx.take_writebacks(1).is_empty());
+        assert_eq!(idx.stats().writeback_queue, 2);
+        idx.finish_writeback(first[0].key, true);
+        assert_eq!(idx.take_writebacks(1)[0].key, BlockKey(4));
+        assert_eq!(idx.stats().writeback_queue, 1);
+
+        let mut host_only = Index::new(IndexConfig { host_slots: 2, disk_slots: vec![], disk_weights: vec![], evict_batch: 1 });
+        store(&mut host_only, &keys(10..12));
+        store(&mut host_only, &keys(12..14));
+        assert_eq!(host_only.stats().writeback_queue, 0);
+        assert_eq!(host_only.stats().blocks, 2);
     }
 }

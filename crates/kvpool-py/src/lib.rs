@@ -14,13 +14,16 @@ fn namespace(fingerprint: u64, salt: &[u8]) -> u64 {
 /// little-endian keys (the daemon's wire format).
 #[pyfunction]
 #[pyo3(signature = (ns, tokens, block_tokens=64))]
-fn chain_keys<'py>(py: Python<'py>, ns: u64, tokens: Vec<u32>, block_tokens: usize) -> Bound<'py, PyBytes> {
+fn chain_keys<'py>(py: Python<'py>, ns: u64, tokens: Vec<u32>, block_tokens: usize) -> PyResult<Bound<'py, PyBytes>> {
+    if block_tokens == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("block_tokens must be positive"));
+    }
     let keys = py.detach(|| kvpool_core::chain_keys(ns, &tokens, block_tokens));
     let mut out = Vec::with_capacity(keys.len() * 16);
     for k in keys {
         out.extend_from_slice(&k.0.to_le_bytes());
     }
-    PyBytes::new(py, &out)
+    Ok(PyBytes::new(py, &out))
 }
 
 /// Continues a chain from `parent` (16-byte key, or empty for the start), so
@@ -28,6 +31,9 @@ fn chain_keys<'py>(py: Python<'py>, ns: u64, tokens: Vec<u32>, block_tokens: usi
 #[pyfunction]
 #[pyo3(signature = (ns, parent, tokens, block_tokens=64))]
 fn extend_keys<'py>(py: Python<'py>, ns: u64, parent: &[u8], tokens: Vec<u32>, block_tokens: usize) -> PyResult<Bound<'py, PyBytes>> {
+    if block_tokens == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err("block_tokens must be positive"));
+    }
     let parent = match parent.len() {
         0 => kvpool_core::BlockKey::NONE,
         16 => kvpool_core::BlockKey(u128::from_le_bytes(parent.try_into().unwrap())),

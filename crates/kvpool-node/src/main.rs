@@ -47,13 +47,16 @@ struct Args {
     /// Comma-separated UCX devices, one RDMA rail each (e.g. mlx5_0:1,...,mlx5_7:1).
     #[arg(long, value_delimiter = ',')]
     rails: Vec<String>,
-    /// Comma-separated peer daemon addresses (their --listen); a local miss
-    /// that a peer holds is pulled from it.
+    /// Comma-separated trusted peer daemon addresses (their --listen). Their
+    /// IPs may connect to this daemon; local misses can pull their blocks.
     #[arg(long, value_delimiter = ',')]
     peers: Vec<String>,
     /// Node name used for NIXL agents; defaults to the host name.
     #[arg(long)]
     node_name: Option<String>,
+    /// Zero-fill new slot files once (slower start, cheaper first writes).
+    #[arg(long)]
+    prezero: bool,
     /// Skip data checksums of recovered blocks (headers are always checked).
     #[arg(long)]
     no_verify_crc: bool,
@@ -64,18 +67,22 @@ fn parse_hex(s: &str) -> Result<u64> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("KVPOOL_LOG").unwrap_or_else(|_| "info".into()))
-        .init();
+    tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("KVPOOL_LOG").unwrap_or_else(|_| "info".into())).init();
     let a = Args::parse();
+    anyhow::ensure!(a.data_bytes > 0 && a.data_bytes <= u32::MAX as usize, "--data-bytes must fit a positive u32");
     let slot_bytes = slot_bytes_for(a.data_bytes);
-    let slots_in = |gib: f64| ((gib * (1u64 << 30) as f64) as u64 / slot_bytes as u64) as u32;
+    let slots_in = |gib: f64| -> Result<u32> {
+        let slots = (gib * (1u64 << 30) as f64 / slot_bytes as f64).floor();
+        anyhow::ensure!(slots.is_finite() && slots >= 1.0 && slots <= u32::MAX as f64, "pool size must hold 1..=u32::MAX slots");
+        Ok(slots as u32)
+    };
     let mut disks = Vec::new();
     for d in &a.disks {
         let mut parts = d.split(':');
         let (Some(path), Some(gib)) = (parts.next(), parts.next()) else { bail!("--disk expects PATH:GIB[:WEIGHT]") };
         let weight = parts.next().map(str::parse).transpose()?.unwrap_or(1);
-        disks.push(DiskSpec { path: path.into(), slots: slots_in(gib.parse()?), weight });
+        anyhow::ensure!(parts.next().is_none(), "--disk expects PATH:GIB[:WEIGHT]");
+        disks.push(DiskSpec { path: path.into(), slots: slots_in(gib.parse()?)?, weight });
     }
     if disks.len() > u8::MAX as usize {
         bail!("too many disks");
@@ -84,13 +91,14 @@ fn main() -> Result<()> {
         fingerprint: a.fingerprint,
         data_len: a.data_bytes,
         slot_bytes,
-        host_slots: slots_in(a.host_gib),
+        host_slots: slots_in(a.host_gib)?,
         disks,
         rings: a.rings,
         queue_depth: a.queue_depth,
         evict_batch: a.evict_batch,
         writeback_batch: a.writeback_batch,
         verify_crc: !a.no_verify_crc,
+        prezero: a.prezero,
         event_backlog: 1 << 20,
         node_name: a.node_name.clone().unwrap_or_else(hostname),
         rails: a.rails.clone(),

@@ -27,9 +27,9 @@ pub struct SlotHeader {
     /// pins instead, so the field carries no meaning there.
     pub generation: u32,
     pub data_len: u32,
-    /// CRC-32 of the `data_len` data bytes that follow the header, when known.
-    /// Blocks published from GPU memory get it on their first write-back, so
-    /// storing never waits on checksumming.
+    /// CRC-32 of the `data_len` bytes at the start of the slot, when known.
+    /// Published host blocks carry this checksum so remote readers can reject
+    /// snapshots torn by concurrent slot reuse after a control disconnect.
     pub crc: Option<u32>,
 }
 
@@ -91,14 +91,7 @@ mod tests {
     use super::*;
 
     fn sample() -> SlotHeader {
-        SlotHeader {
-            fingerprint: 0xfeed,
-            key: BlockKey(7 << 100 | 3),
-            parent: BlockKey(5),
-            generation: 9,
-            data_len: 1000,
-            crc: None,
-        }
+        SlotHeader { fingerprint: 0xfeed, key: BlockKey(7 << 100 | 3), parent: BlockKey(5), generation: 9, data_len: 1000, crc: None }
     }
 
     #[test]

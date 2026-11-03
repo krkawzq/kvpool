@@ -1,5 +1,6 @@
 import multiprocessing
 import os
+import sys
 import time
 
 import pytest
@@ -16,6 +17,16 @@ from conftest import (
     write_slot,
 )
 from kvpool_vllm.client import KvPoolClient, KvPoolError
+import kvpool_native
+
+
+@pytest.mark.parametrize("extend", [False, True])
+def test_native_keys_reject_zero_size_and_skip_incomplete_blocks(extend):
+    fn = kvpool_native.extend_keys if extend else kvpool_native.chain_keys
+    args = (42, b"", [1, 2]) if extend else (42, [1, 2])
+    with pytest.raises(ValueError, match="block_tokens must be positive"):
+        fn(*args, block_tokens=0)
+    assert fn(*args, block_tokens=2 * sys.maxsize + 1) == b""
 
 
 def _read_blocks_in_other_process(socket_path: str, keys: list[bytes], out) -> None:
