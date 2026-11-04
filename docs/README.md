@@ -10,7 +10,7 @@ kvpool 是 DeepSeek-V4.1-Flash 自建部署的路由与 KV 缓存管理项目：
 | [vllm-integration.md](vllm-integration.md) | vLLM 接入层 `kvpool_vllm`、scheduler 负载快照、单份 KV 布局 |
 | [frontend.md](frontend.md) | dynamo-wzq 的 `dynamo.frontend`：对外协议、指纹、官方模板渲染、与 router 的协作 |
 | [deployment.md](deployment.md) | 启动参数、资源规划、研究/验证脚本、上线前检查 |
-| 维护日志 | 整套系统共用一份：部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4x4/docs/log.md` |
+| 维护日志 | 整套系统共用一份：部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4xN/docs/log.md` |
 
 约定：
 - 当前设计以本目录为准。部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4x4` 里的 `RESEARCH-32g-kvcache-throughput.md` 是按时间记录的实验日志，用来查数据与结论来源，不作为操作说明。

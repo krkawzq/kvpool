@@ -1,6 +1,6 @@
 # 组件启动参考
 
-整套部署的步骤、资源规划与验证见部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4x4/docs/deployment.md`。这里只列 kvpool 两个进程的参数。
+整套部署的步骤、资源规划与验证见部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4xN/docs/deployment.md`（每个节点的进程由它的 `scripts/node.py` 按 `config/deployment.json` 生成）。这里只列 kvpool 两个进程的参数。
 
 ## 构建（只在 pod 上）
 

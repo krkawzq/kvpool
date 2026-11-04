@@ -36,6 +36,7 @@
 | `kvpool` | `master` | `kvpool-core`（host 池、槽位文件、索引、key 规则）、`kvpool-node`（守护进程）、`kvpool-router`、`kvpool-py`（Python 绑定 `kvpool_native`）、`python/kvpool_vllm`（vLLM 接入层）、本文档 |
 | `vllm-wzq` | `wzq` | 推理引擎；API profile；DeepSeek-V4.1 官方编码器接入；scheduler 负载快照；单份 KV 布局；gpuidle 保活；mHC 实验 kernel |
 | `dynamo-wzq` | `wzq` | Dynamo 运行时（发现、请求面、流式、取消）；新的 `dynamo.frontend`；vLLM worker 的 kvpool 注册 |
+| `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4xN` | `master` | 新架构的部署项目：`config/deployment.json`、构建（`scripts/build.sh`）、每节点监管（`scripts/node.py`）、rjob 提交、系统文档与维护日志 |
 | `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4x4` | `wzq` | 现网两个 16 卡部署的运行目录（`.venv`、`runtime/`、`scripts/`、`config/`、`logs/`、`state/`、`tmp/rjob-runs/`）；研究脚本在 `tmp/research-32g-20261102/` |
 
 ## 已被取代、不要在其上开发
@@ -43,5 +44,5 @@
 - dynamo-wzq 原 `dynamo.frontend`（Rust HTTP 服务的启动器、vllm/sglang 预处理器）——已删除。
 - dynamo-wzq 的 Rust HTTP 层与预处理器、Dynamo KV router（含 `lib/router-plugins`、`lib/kv-router` 的 router 部分、global router、mocker 回放）、`dynamo.router` / `dynamo.global_router` 等组件、worker 侧 router 功能（KV 事件、state agent、KV hint、first-token 事件、router 参数）——已删除（dynamo-wzq `71511385e5`…`3a2872087d`）。剩下的 `lib/kv-router` 只含 worker 与 bindings 仍用的类型和 publisher；bindings 的 `RouterConfig`/`KvRouterConfig` 只为 sglang/trtllm 的参数保留。
 - vllm-wzq 的 DeepSeek-V4.1 编码器移植版——已删除，改为加载模型目录的官方 `encoding/encoding.py`。
-- 部署项目的 `scripts/gateway.py`、official policy、`config/official-contract.json`——现网仍在用，新架构上线后下线。
+- 旧部署目录（`…-agg-tp4x4`）的 `scripts/gateway.py`、official policy、`config/official-contract.json`——现网仍在用，新架构（`…-agg-tp4xN`）上线后下线。
 - 一期方案（vLLM 自带 CPU/fs 二级缓存 + SQLite 目录、Dynamo KV router 调参）——只在研究日志中保留记录。
