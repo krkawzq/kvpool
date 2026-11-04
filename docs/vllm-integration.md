@@ -22,7 +22,7 @@
 
 - 只卸载前缀查询型的 KV 组（DeepSeek-V4.1 为组 8）；滑动窗口组与环形缓冲不进池。
 - 多模态和 prompt-embeds 请求不进池。
-- token ids 目前通过 scheduler 的私有字段读取（`_vllm_request`），vllm-wzq 内可改为正式字段。
+- token ids、salt、LoRA 与多模态输入取自 `ReqContext.request`（vllm-wzq 为 offloading manager 提供的调度中请求；不在 scheduler 内时为 None，此时请求不入池）。
 - daemon 重启后 vLLM 需要重启（共享池映射与 CUDA 注册不能热替换）。
 
 ## vllm-wzq 中的配套改动

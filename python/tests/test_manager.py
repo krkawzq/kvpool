@@ -24,7 +24,7 @@ STEP_END = ScheduleEndContext(new_req_ids=(), preempted_req_ids=())
 
 class FakeScheduler:
     """Stands in for vLLM's OffloadingConnectorScheduler: owns the request
-    table that `_VllmReqContext` and the manager read."""
+    table that `_VllmReqContext.request` reads."""
 
     def __init__(self):
         self._req_status = {}

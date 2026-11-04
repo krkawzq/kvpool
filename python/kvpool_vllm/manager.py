@@ -99,14 +99,6 @@ class _Request:
     finished: bool = False
 
 
-def _vllm_request(req_context: ReqContext) -> object | None:
-    """The scheduler's `Request` behind a context. vLLM's `ReqContext` carries
-    no token ids, so this reads the scheduler's own request table."""
-    scheduler = getattr(req_context, "_scheduler", None)
-    status = getattr(scheduler, "_req_status", {}).get(req_context.req_id)
-    return getattr(status, "req", None)
-
-
 class KvPoolManager(OffloadingManager):
     def __init__(
         self,
@@ -406,7 +398,7 @@ class KvPoolManager(OffloadingManager):
     # --- request lifecycle --------------------------------------------------
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        request = _vllm_request(req_context)
+        request = req_context.request
         offloadable = (
             request is not None
             and not getattr(request, "mm_features", None)
