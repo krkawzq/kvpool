@@ -10,8 +10,8 @@ from the model's chat template and nothing else, and responses follow the
 profile. That frontend renders and tokenizes, asks kvpool-router which
 replica serves the request, and sends token ids to the replica's Dynamo
 vLLM worker over the Dynamo runtime (discovery, request plane, streaming,
-cancellation). Dynamo's Rust HTTP layer, preprocessor and KV router are not
-used.
+cancellation). Dynamo's Rust HTTP layer, preprocessor and KV router have been
+removed from dynamo-wzq.
 
 ## Rules
 
