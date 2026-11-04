@@ -23,7 +23,7 @@
 - 只卸载前缀查询型的 KV 组（DeepSeek-V4.1 为组 8）；滑动窗口组与环形缓冲不进池。
 - 多模态和 prompt-embeds 请求不进池。
 - token ids、salt、LoRA 与多模态输入取自 `ReqContext.request`（vllm-wzq 为 offloading manager 提供的调度中请求；不在 scheduler 内时为 None，此时请求不入池）。
-- daemon 重启后 vLLM 需要重启（共享池映射与 CUDA 注册不能热替换）。
+- daemon 退出或重启时副本不会崩溃：manager 检测到连接断开后进入脱离状态，此后查询一律未命中、不再写回，已准备的加载照常完成（worker 映射的 host 池内存在 daemon 退出后仍有效）。要重新使用池需重启 vLLM（共享池映射与 CUDA 注册不能热替换）；`ReplicaRegistration` 会把副本重新登记到新 daemon，router 仍会把请求放到它上面，这期间该副本按无缓存重算。
 
 ## vllm-wzq 中的配套改动
 

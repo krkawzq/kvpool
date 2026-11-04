@@ -47,7 +47,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from kvpool_vllm.client import KEY_BYTES, KvPoolClient, KvPoolError
+from kvpool_vllm.client import KEY_BYTES, KvPoolClient, KvPoolDisconnected, KvPoolError
 from kvpool_vllm.keys import ZERO_KEY, group_namespace, request_salt
 
 import kvpool_native
@@ -130,6 +130,10 @@ class KvPoolManager(OffloadingManager):
         self._engine_id = engine_id
         self._load_seq = 0
         self._load_report_failed = False
+        # Set when the daemon connection is lost: the replica keeps serving
+        # without the pool (every lookup misses, nothing is stored) until the
+        # engine restarts and attaches to the daemon again.
+        self._detached = False
 
     # --- keys ---------------------------------------------------------------
 
@@ -171,12 +175,28 @@ class KvPoolManager(OffloadingManager):
 
     # --- pins ---------------------------------------------------------------
 
+    def _detach(self, error: KvPoolError) -> None:
+        """Stops using the daemon. Pinned blocks stay readable: workers map
+        the host pool memory, which outlives the daemon, so loads already
+        prepared finish; blocks still being promoted never will."""
+        if not self._detached:
+            logger.error("kvpool: lost the daemon (%s); serving without the KV pool until the engine restarts", error)
+            self._detached = True
+        for h in self._held.values():
+            if h.slot == _PENDING:
+                h.slot = _GONE
+        self._num_pending = 0
+
     def _hold(self, dks: list[bytes]) -> list[bool]:
         """Pins blocks, once per manager. Returns which ones are now held;
         blocks the daemon no longer has are not."""
         fresh = list(dict.fromkeys(k for k in dks if k not in self._held))
-        if fresh:
-            slots, _ = self._client.acquire(b"".join(fresh))
+        if fresh and not self._detached:
+            try:
+                slots, _ = self._client.acquire(b"".join(fresh))
+            except KvPoolDisconnected as e:
+                self._detach(e)
+                slots = [_GONE] * len(fresh)
             now = time.monotonic()
             for k, s in zip(fresh, slots):
                 if s != _GONE:
@@ -199,8 +219,11 @@ class KvPoolManager(OffloadingManager):
                 del self._held[k]
                 self._num_pending -= h.slot == _PENDING
                 done.append(k)
-        if done:
-            self._client.release(b"".join(done))
+        if done and not self._detached:
+            try:
+                self._client.release(b"".join(done))
+            except KvPoolDisconnected as e:
+                self._detach(e)
 
     def _refresh_pending(self, force: bool = False) -> None:
         """Re-reads the slots of pinned blocks that were still being promoted,
@@ -211,7 +234,11 @@ class KvPoolManager(OffloadingManager):
         if not self._num_pending:
             return
         pending = [k for k, h in self._held.items() if h.slot == _PENDING]
-        slots, _ = self._client.poll(b"".join(pending))
+        try:
+            slots, _ = self._client.poll(b"".join(pending))
+        except KvPoolDisconnected as e:
+            self._detach(e)
+            return
         for k, s in zip(pending, slots):
             if s != _PENDING:
                 # A ready slot, or _GONE: the fill failed and the pin guards nothing.
@@ -268,6 +295,15 @@ class KvPoolManager(OffloadingManager):
                 r.lookup_holds[(g, j)] = dk
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if self._detached:
+            return LookupResult.MISS
+        try:
+            return self._lookup(key, req_context)
+        except KvPoolDisconnected as e:
+            self._detach(e)
+            return LookupResult.MISS
+
+    def _lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         loc = self._locate(key, req_context)
         if loc is None:
             return LookupResult.MISS
@@ -355,8 +391,11 @@ class KvPoolManager(OffloadingManager):
             if loc is not None:
                 r, g, i = loc
                 dks.append(self._key(r, g, i))
-        if dks:
-            self._client.touch(b"".join(dks))
+        if dks and not self._detached:
+            try:
+                self._client.touch(b"".join(dks))
+            except KvPoolDisconnected as e:
+                self._detach(e)
 
     # --- store --------------------------------------------------------------
 
@@ -370,9 +409,13 @@ class KvPoolManager(OffloadingManager):
             _, g, i = loc
             parent = self._key(r, g, i - 1) if i > 0 else ZERO_KEY
             candidates.append((key, self._key(r, g, i), parent))
-        if not candidates:
+        if not candidates or self._detached:
             return PrepareStoreOutput(keys_to_store=[], store_spec=CPULoadStoreSpec([]), evicted_keys=[])
-        slots, _ = self._client.store(b"".join(c[1] for c in candidates), b"".join(c[2] for c in candidates))
+        try:
+            slots, _ = self._client.store(b"".join(c[1] for c in candidates), b"".join(c[2] for c in candidates))
+        except KvPoolDisconnected as e:
+            self._detach(e)
+            return PrepareStoreOutput(keys_to_store=[], store_spec=CPULoadStoreSpec([]), evicted_keys=[])
         keys_to_store: list[OffloadKey] = []
         store_slots: list[int] = []
         for (key, dk, _), slot in zip(candidates, slots):
@@ -392,8 +435,16 @@ class KvPoolManager(OffloadingManager):
             return
         dks = [r.stores.pop(k) for k in keys if k in r.stores]
         if dks:
-            self._client.commit(b"".join(dks), ok=success)
+            self._commit(dks, success)
         self._maybe_forget(r)
+
+    def _commit(self, dks: list[bytes], ok: bool) -> None:
+        if self._detached:
+            return
+        try:
+            self._client.commit(b"".join(dks), ok=ok)
+        except KvPoolDisconnected as e:
+            self._detach(e)
 
     # --- request lifecycle --------------------------------------------------
 
@@ -487,7 +538,7 @@ class KvPoolManager(OffloadingManager):
         stores, self._fenced_stores = self._fenced_stores, []
         self._release(loads)
         if stores:
-            self._client.commit(b"".join(stores), ok=False)
+            self._commit(stores, False)
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         # The pool is node-wide and evicts on its own; per-replica events would

@@ -31,6 +31,10 @@ class KvPoolError(RuntimeError):
     """The daemon rejected a request or the connection broke."""
 
 
+class KvPoolDisconnected(KvPoolError):
+    """The connection to the daemon is gone (the daemon exited or restarted)."""
+
+
 @dataclass(frozen=True)
 class PoolInfo:
     """What the daemon reports in its hello reply."""
@@ -142,7 +146,7 @@ class KvPoolClient:
         while got < n:
             r = self._sock.recv_into(view[got:])
             if r == 0:
-                raise KvPoolError("daemon closed the connection")
+                raise KvPoolDisconnected("daemon closed the connection")
             got += r
         return bytes(buf)
 
@@ -159,8 +163,11 @@ class KvPoolClient:
 
     def _call(self, msg: dict, kind: str) -> dict:
         with self._lock:
-            self._sock.sendall(_frame(msg))
-            reply = self._read_reply()
+            try:
+                self._sock.sendall(_frame(msg))
+                reply = self._read_reply()
+            except OSError as e:
+                raise KvPoolDisconnected(f"daemon connection lost: {e}") from e
         if reply.get("kind") != kind:
             raise KvPoolError(f"expected a {kind!r} reply to {msg['op']!r}, got {reply!r}")
         return reply
@@ -178,12 +185,15 @@ class KvPoolClient:
         singles = [keys[i : i + KEY_BYTES] for i in range(0, len(keys), KEY_BYTES)]
         out: list[tuple[bool, bool]] = []
         with self._lock:
-            for start in range(0, len(singles), _PIPELINE_DEPTH):
-                batch = singles[start : start + _PIPELINE_DEPTH]
-                self._sock.sendall(b"".join(_frame({"op": "lookup", "keys": k}) for k in batch))
-                for _ in batch:
-                    r = self._read_reply()
-                    out.append((r["hits"] > 0, r["host_hits"] > 0))
+            try:
+                for start in range(0, len(singles), _PIPELINE_DEPTH):
+                    batch = singles[start : start + _PIPELINE_DEPTH]
+                    self._sock.sendall(b"".join(_frame({"op": "lookup", "keys": k}) for k in batch))
+                    for _ in batch:
+                        r = self._read_reply()
+                        out.append((r["hits"] > 0, r["host_hits"] > 0))
+            except OSError as e:
+                raise KvPoolDisconnected(f"daemon connection lost: {e}") from e
         return out
 
     def acquire(self, keys: bytes, wait_ms: int = 0) -> tuple[list[int], int]:

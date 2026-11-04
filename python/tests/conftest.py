@@ -35,6 +35,7 @@ class Daemon:
     log_path: str
     # `host:port` of the peer listener, when started with one.
     peer_addr: str | None = None
+    process: subprocess.Popen | None = None
 
     def client(self, name: str = "test") -> KvPoolClient:
         return KvPoolClient(self.socket, name=name)
@@ -100,7 +101,7 @@ def start_daemon():
         log.close()
         started.append((proc, sock, disk_dir))
         _wait_for_socket(sock, proc, log_path)
-        return Daemon(socket=sock, fingerprint=FINGERPRINT, host_slots=host_slots, log_path=log_path, peer_addr=peer_addr)
+        return Daemon(socket=sock, fingerprint=FINGERPRINT, host_slots=host_slots, log_path=log_path, peer_addr=peer_addr, process=proc)
 
     yield start
 

@@ -294,6 +294,33 @@ def _scheduler_load(**overrides):
     return SchedulerLoad(**fields)
 
 
+def test_losing_the_daemon_falls_back_to_serving_without_the_pool(setup):
+    d, manager, _, pool, sched = setup()
+    tokens = tokens_of(256, 4)
+    a, a_keys = sched.add(manager, "a", tokens)
+    store_request(manager, pool, a, a_keys, tokens)
+    manager.on_request_finished(a)
+    manager.on_schedule_end(STEP_END)
+    b, b_keys = sched.add(manager, "b", tokens)
+    assert manager.lookup(b_keys[FULL][0], b) is LookupResult.HIT
+    spec = manager.prepare_load([b_keys[FULL][0]], b)
+
+    d.process.kill()
+    d.process.wait()
+
+    # A load prepared before the loss still reads the mapped pool memory.
+    assert read_slot(pool, int(spec.block_ids[0])) == pattern(daemon_keys(tokens, FULL)[0])
+    manager.complete_load({b_keys[FULL][0]}, b)
+    c, c_keys = sched.add(manager, "c", tokens)
+    assert [manager.lookup(k, c) for k in c_keys[FULL]] == [LookupResult.MISS] * 4
+    assert manager.prepare_store(c_keys[FULL] + c_keys[WINDOW], c).keys_to_store == []
+    manager.touch(c_keys[FULL], c)
+    manager.on_request_finished(b)
+    manager.on_request_finished(c)
+    manager.on_schedule_end(STEP_END)
+    assert not manager.has_pending_work()
+
+
 def test_step_end_reports_the_schedulers_load(start_daemon):
     d = start_daemon()
     manager = KvPoolManager(d.client("scheduler"), FINGERPRINT, GROUPS, engine_id="engine-7")
