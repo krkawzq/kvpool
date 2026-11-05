@@ -74,6 +74,12 @@ dp rank, vLLM `engine_id`, GPU KV capacity), so the router learns which
 replicas exist and which node serves each from the daemons alone; replica
 load reports carry the `engine_id`.
 
+A lost daemon subscription removes that node's replicas from the candidates
+and clears their GPU-cache estimates and load reports. Removing or replacing
+a replica also discards its old bookings and wakes requests waiting for its
+prefill. Late lifecycle events for those bookings are ignored; discovery
+alone cannot re-enable a replica before the daemon registers it again.
+
 ## Placement
 
 For request R with pool block keys K (64-token blocks of KV group 8, key rule
@@ -97,8 +103,11 @@ in `kvpool-core::key`):
      requests placed since, converted to seconds with r's measured prefill
      rate (rule 2: this rate never decides compute-vs-load);
    - `load(r)`: bytes of `P` not on r's GPU, split into node-local and
-     remote parts, divided by the bandwidth available to r's node now
-     (headroom of its NIC and of the source NICs). Small unless a link is
+     remote parts. Remote transfer time uses the same source stripes as the
+     gather plan: the maximum of total remote bytes divided by destination
+     receive bandwidth / pull capacity, and each source's assigned bytes
+     divided by its free transmit bandwidth. A fast source cannot compensate
+     for blocks only a slow source holds. This is small unless a link is
      nearly saturated. Host-to-GPU copies are charged like GPU hits by
      default (`--pool-load-ms-per-ktok 0.1`), so cache location never
      decides while bandwidth is ample; the measured 0.9 ms per 1K tokens
@@ -123,7 +132,10 @@ the router's longest in-flight id that equals it or is its prefix ending
 right before an ASCII non-alphanumeric character (vLLM appends `-<suffix>`).
 A matched waiting entry counts the booked uncached tokens (waiting requests
 report no cache hits yet); an entry that leaves both queues is treated as
-started; a booking no fresh report shows within 5 s stops counting.
+started; a booking no report shows within 5 s stops counting even if the
+report stream is silent, and requests waiting on its prefix are released.
+A late report restores both its queued work and its in-flight prefix; a late
+first token records its GPU cache and decode load normally.
 A hold on a predecessor that a fresh report shows queued or prefilling is
 extended at its deadline; otherwise the deadline releases it.
 

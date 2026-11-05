@@ -316,7 +316,7 @@ impl<'a> Run<'a> {
                     }
                 })
                 .collect();
-            router.set_replicas(n, &list);
+            assert!(router.set_replicas(0.0, n, &list).is_empty());
             router.view.apply_dir(n, &[], &[], true);
         }
         Run {

@@ -155,8 +155,6 @@ struct Cand {
     gpu: usize,
     local: usize,
     remote: usize,
-    /// Nodes holding the blocks to pull.
-    sources: u64,
     /// When every cached block is loadable by this candidate.
     avail: f64,
     queue_s: f64,
@@ -175,7 +173,6 @@ impl Cand {
             gpu: 0,
             local: 0,
             remote: 0,
-            sources: 0,
             avail: f64::NEG_INFINITY,
             queue_s: 0.0,
             load_s: 0.0,
@@ -296,8 +293,30 @@ impl Router {
         }
     }
 
-    pub fn set_replicas(&mut self, node: NodeId, list: &[ReplicaInfo]) {
-        self.view.set_replicas(node, list);
+    pub fn set_replicas(&mut self, now: f64, node: NodeId, list: &[ReplicaInfo]) -> Vec<Action> {
+        let retired = self.view.set_replicas(node, list);
+        self.retire_replicas(now, &retired)
+    }
+
+    pub fn node_down(&mut self, now: f64, node: NodeId) -> Vec<Action> {
+        let retired = self.view.node_down(node);
+        self.retire_replicas(now, &retired)
+    }
+
+    fn retire_replicas(&mut self, now: f64, replicas: &[ReplicaId]) -> Vec<Action> {
+        let slots: Vec<_> = replicas.iter().flat_map(|&r| self.view.replicas[r].inflight.iter().copied()).collect();
+        // Remove all failed work before waking requests, so no waiter moves
+        // from one retired predecessor to another.
+        for &slot in &slots {
+            self.stop_computing(slot);
+        }
+        let mut out = Vec::new();
+        for slot in slots {
+            let id = self.slot(slot).id.clone();
+            self.by_id.remove(&id);
+            self.release(slot, now, &mut out);
+        }
+        out
     }
 
     pub fn inflight(&self) -> usize {
@@ -359,6 +378,12 @@ impl Router {
     /// Expires holds and old records.
     pub fn tick(&mut self, now: f64) -> Vec<Action> {
         let mut out = Vec::new();
+        let unseen: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, q)| {
+            q.as_ref().filter(|q| q.phase == Phase::Placed && !q.dropped && now - q.placed_at > self.cfg.unseen_ttl_s).map(|_| slot)
+        }).collect();
+        for slot in unseen {
+            self.drop_booking(slot, now, &mut out);
+        }
         let due: Vec<u64> = self.held.iter().filter(|(_, h)| h.until <= now).map(|(s, _)| *s).collect();
         for seq in due {
             let Some(h) = self.held.remove(&seq) else { continue };
@@ -393,6 +418,9 @@ impl Router {
     pub fn replica_load(&mut self, now: f64, load: &ReplicaLoad) -> Vec<Action> {
         let mut out = Vec::new();
         let Some(r) = self.view.replica_by_engine(&load.engine_id) else { return out };
+        if !self.view.replicas[r].registered {
+            return out;
+        }
         {
             let cfg = &self.cfg;
             let rep = &mut self.view.replicas[r];
@@ -425,12 +453,16 @@ impl Router {
         matched.sort_by_key(|m| m.0);
         let mut started = Vec::new();
         let mut dropped = Vec::new();
+        let mut resumed = Vec::new();
         for slot in self.view.replicas[r].inflight.clone() {
             let q = self.slots[slot].as_mut().expect("in-flight slot");
             match matched.binary_search_by_key(&slot, |m| m.0) {
                 Ok(i) => {
                     let (_, phase, left) = matched[i];
                     if q.phase != Phase::Decoding {
+                        if q.dropped {
+                            resumed.push(slot);
+                        }
                         q.phase = phase;
                         q.dropped = false;
                         if phase == Phase::Prefilling {
@@ -455,17 +487,15 @@ impl Router {
             kv_usage: load.kv_usage,
             step_ms: load.step_ms,
         });
+        for slot in resumed {
+            self.start_computing(slot);
+        }
         for slot in started {
             self.counters.implicit_starts += 1;
             self.mark_started(slot, now, &mut out);
         }
         for slot in dropped {
-            self.counters.dropped_bookings += 1;
-            self.stop_computing(slot);
-            let q = self.slots[slot].as_mut().expect("in-flight slot");
-            q.dropped = true;
-            let gen = q.gen;
-            self.wake(slot, gen, now, &mut out);
+            self.drop_booking(slot, now, &mut out);
         }
         out
     }
@@ -570,7 +600,7 @@ impl Router {
             }
         }
         for c in cs.iter_mut() {
-            self.cost(now, c, policy);
+            self.cost(now, c, policy, req);
         }
         let best = self.choose(&cs, policy);
         if may_hold && best.avail > now + 1e-6 {
@@ -613,7 +643,6 @@ impl Router {
                         c.local += 1;
                     } else {
                         c.remote += 1;
-                        c.sources |= nodes;
                     }
                     any = true;
                     continue;
@@ -626,7 +655,6 @@ impl Router {
                             c.local += 1;
                         } else {
                             c.remote += 1;
-                            c.sources |= at;
                         }
                         c.avail = c.avail.max(t);
                         any = true;
@@ -702,11 +730,11 @@ impl Router {
         self.view.replicas[q.replica].report.as_ref().is_some_and(|p| now - p.at <= self.cfg.report_stale_s)
     }
 
-    fn cost(&self, now: f64, c: &mut Cand, policy: Policy) {
+    fn cost(&self, now: f64, c: &mut Cand, policy: Policy, req: &RouteRequest) {
         c.queue_s = self.queue_s(c.r, now);
         let kv = self.decode_kv(c.r, now);
         c.decode_s = self.cfg.decode_s_per_mtok * kv / 1e6;
-        c.load_s = self.load_s(now, c);
+        c.load_s = self.load_s(now, c, req);
         c.cost = match policy {
             Policy::Full => c.queue_s.max(c.avail - now) + c.load_s + c.decode_s,
             Policy::LoadOnly => c.queue_s,
@@ -757,32 +785,26 @@ impl Router {
     }
 
     /// Transfer time of the cached prefix into the candidate's GPU.
-    fn load_s(&self, now: f64, c: &Cand) -> f64 {
+    fn load_s(&self, now: f64, c: &Cand, req: &RouteRequest) -> f64 {
         let bt = self.cfg.block_tokens as f64;
         let gpu_tokens = c.gpu as f64 * bt;
         let pool_tokens = (c.cached - c.gpu) as f64 * bt;
         let mut s = gpu_tokens / 1000.0 * self.cfg.gpu_load_s_per_ktok + pool_tokens / 1000.0 * self.cfg.pool_load_s_per_ktok;
         if c.remote > 0 {
             let node = self.view.replicas[c.r].node;
-            s += c.remote as f64 * self.cfg.block_bytes as f64 / self.pull_bandwidth(now, node, c.sources);
+            let (rx, _) = self.view.link_headroom(node, now, &self.cfg);
+            let mut transfer_s = c.remote as f64 * self.cfg.block_bytes as f64 / self.cfg.pull_bytes_per_s.min(rx);
+            let mut bytes = vec![0.0; self.view.nodes.len()];
+            for stripe in self.gather_sources(now, &req.keys, c.r, c.gpu, c.cached) {
+                bytes[stripe.node] += (stripe.to - stripe.from) as f64 * self.cfg.block_bytes as f64;
+            }
+            for (source, bytes) in bytes.into_iter().enumerate().filter(|(_, b)| *b > 0.0) {
+                let (_, tx) = self.view.link_headroom(source, now, &self.cfg);
+                transfer_s = transfer_s.max(bytes / tx);
+            }
+            s += transfer_s;
         }
         s
-    }
-
-    /// Bandwidth a pull into `dst` from `sources` gets now.
-    fn pull_bandwidth(&self, now: f64, dst: NodeId, sources: u64) -> f64 {
-        let (rx, _) = self.view.link_headroom(dst, now, &self.cfg);
-        let mut tx = 0.0;
-        let mut m = sources & !(1u64 << dst);
-        while m != 0 {
-            let s = m.trailing_zeros() as usize;
-            m &= m - 1;
-            tx += self.view.link_headroom(s, now, &self.cfg).1;
-        }
-        if tx == 0.0 {
-            tx = self.cfg.pull_bytes_per_s;
-        }
-        self.cfg.pull_bytes_per_s.min(rx).min(tx)
     }
 
     fn commit(&mut self, now: f64, req: RouteRequest, since: f64, c: Cand, n_cands: u32, out: &mut Vec<Action>) {
@@ -875,6 +897,15 @@ impl Router {
         }
         let keys = &req.keys;
         let dst = self.view.replicas[r].node;
+        let sources = self.gather_sources(now, keys, r, gpu, cached);
+        let parents = (gpu..cached).map(|j| if j == 0 { BlockKey::NONE } else { keys[j - 1] }).collect();
+        Some(GatherPlan { request_id: req.request_id.clone(), node: dst, keys: keys[gpu..cached].to_vec(), parents, sources })
+    }
+
+    /// Costing and prefetch use the same source assignment. A fast source
+    /// cannot hide a slow source that alone holds part of the prefix.
+    fn gather_sources(&self, now: f64, keys: &[BlockKey], r: ReplicaId, gpu: usize, cached: usize) -> Vec<Stripe> {
+        let dst = self.view.replicas[r].node;
         let own = 1u64 << dst;
         let mut sources = Vec::new();
         let mut i = gpu;
@@ -899,8 +930,7 @@ impl Router {
             }
             self.stripe(now, start, i, alive, gpu, &mut sources);
         }
-        let parents = (gpu..cached).map(|j| if j == 0 { BlockKey::NONE } else { keys[j - 1] }).collect();
-        Some(GatherPlan { request_id: req.request_id.clone(), node: dst, keys: keys[gpu..cached].to_vec(), parents, sources })
+        sources
     }
 
     /// Splits blocks `start..end`, held by every node in `holders`, over the
@@ -961,10 +991,20 @@ impl Router {
         }
     }
 
+    fn drop_booking(&mut self, slot: usize, now: f64, out: &mut Vec<Action>) {
+        self.stop_computing(slot);
+        let q = self.slots[slot].as_mut().expect("in-flight slot");
+        q.dropped = true;
+        let gen = q.gen;
+        self.counters.dropped_bookings += 1;
+        self.wake(slot, gen, now, out);
+    }
+
     fn mark_started(&mut self, slot: usize, now: f64, out: &mut Vec<Action>) {
         self.stop_computing(slot);
         let q = self.slots[slot].as_mut().expect("live slot");
         q.phase = Phase::Decoding;
+        q.dropped = false;
         let (r, gen, keys) = (q.replica, q.gen, std::mem::take(&mut q.keys));
         self.view.gpu_insert(r, &keys, now);
         self.wake(slot, gen, now, out);
@@ -1022,7 +1062,7 @@ mod tests {
                     ReplicaInfo { engine_id: format!("e{i}"), instance_id: 100 + i as u64, dp_rank: 0, endpoint: String::new(), gpu_kv_tokens: 9_000_000 }
                 })
                 .collect();
-            rt.set_replicas(n, &list);
+            assert!(rt.set_replicas(0.0, n, &list).is_empty());
             rt.view.apply_dir(n, &[], &[], true);
         }
         rt
@@ -1314,5 +1354,109 @@ mod tests {
         let mut r = req("c", chain(15, 2));
         r.candidates = vec![100];
         assert_eq!(routed(&rt.route(0.0, r)).instance_id, 100);
+    }
+
+    #[test]
+    fn disconnected_node_releases_waiters_and_ignores_late_events() {
+        let mut rt = router(2, 1);
+        let k = chain(20, 20);
+        let q = routed(&rt.route(0.0, req("q", k.clone())));
+        assert_eq!(q.node, 0);
+        held(&rt.route(0.1, req("waiter", k.clone())));
+        let d = routed(&rt.node_down(0.2, 0));
+        assert_eq!((d.request_id.as_str(), d.node, d.cached_tokens), ("waiter", 1, 0));
+        assert_eq!(rt.held(), 0);
+        assert_eq!(rt.phase("q"), None);
+        assert!(rt.started(0.3, "q").is_empty());
+        let late = ReplicaLoad { engine_id: q.engine_id, seq: 99, prefilling: vec![QueuedRequest("q-x".into(), 1290, 0)], ..Default::default() };
+        assert!(rt.replica_load(0.3, &late).is_empty());
+        assert!(rt.view.replicas[0].report.is_none());
+        assert_eq!(rt.view.gpu_mask(short(k[0])), 0);
+        let mut next = req("next", chain(21, 2));
+        next.candidates = vec![100, 101];
+        assert_eq!(routed(&rt.route(0.4, next)).instance_id, 101, "stale frontend discovery cannot select the disconnected node");
+    }
+
+    #[test]
+    fn removed_gpu_holder_does_not_make_other_replicas_wait_for_publication() {
+        let mut rt = router(2, 1);
+        let k = chain(22, 10);
+        let q = routed(&rt.route(0.0, req("q", k.clone())));
+        rt.started(0.1, "q");
+        assert_ne!(rt.view.gpu_mask(short(k[0])), 0);
+        assert!(rt.set_replicas(0.2, q.node, &[]).is_empty());
+        let d = routed(&rt.route(0.3, req("next", k.clone())));
+        assert_eq!((d.node, d.cached_tokens, d.held_ms), (1, 0, 0));
+        assert_eq!(rt.view.gpu_mask(short(k[0])), 0);
+    }
+
+    #[test]
+    fn restarted_replica_does_not_inherit_bookings_or_prefill_rate() {
+        let mut rt = router(1, 1);
+        let k = chain(23, 10);
+        routed(&rt.route(0.0, req("q", k.clone())));
+        let load = ReplicaLoad { engine_id: "e0".into(), seq: 1, prefilling: vec![QueuedRequest("q-x".into(), 650, 0)], step_tokens: 8192, step_ms: 100.0, ..Default::default() };
+        rt.replica_load(0.1, &load);
+        assert_ne!(rt.view.replicas[0].prefill_tok_s, rt.cfg.default_prefill_tok_s);
+        held(&rt.route(0.2, req("waiter", k)));
+        let mut replacement = rt.view.replicas[0].info.clone();
+        replacement.instance_id = 900;
+        let d = routed(&rt.set_replicas(0.3, 0, &[replacement]));
+        assert_eq!((d.instance_id, d.cached_tokens, d.queue_s), (900, 0, 0.0));
+        assert_eq!(rt.phase("q"), None);
+        assert_eq!(rt.inflight(), 1);
+        assert_eq!(rt.view.replicas[0].prefill_tok_s, rt.cfg.default_prefill_tok_s);
+    }
+
+    #[test]
+    fn gather_cost_accounts_for_the_source_that_alone_holds_a_prefix_part() {
+        let mut rt = router(3, 1);
+        let k = chain(24, 10_000);
+        rt.view.apply_dir(1, &shorts(&k[..5000]), &[], true);
+        rt.view.apply_dir(2, &shorts(&k[5000..]), &[], true);
+        rt.view.node_counters(1, &NodeCounters::default(), 0.0);
+        rt.view.node_counters(1, &NodeCounters { rdma_tx_bytes: 195_000_000_000, ..Default::default() }, 1.0);
+        let mut request = req("r", k);
+        request.candidates = vec![100];
+        let actions = rt.route(1.0, request);
+        let d = routed(&actions);
+        let p = gather(&actions);
+        assert_eq!(p.sources, vec![Stripe { node: 1, from: 0, to: 5000 }, Stripe { node: 2, from: 5000, to: 10_000 }]);
+        let pool_s = 10_000.0 * BT as f64 / 1000.0 * rt.cfg.pool_load_s_per_ktok;
+        let slow_source_s = 5000.0 * rt.cfg.block_bytes as f64 / 5e9;
+        assert!((d.load_s - pool_s - slow_source_s).abs() < 1e-9, "the fast source cannot provide the slow source's blocks");
+    }
+
+    #[test]
+    fn unseen_booking_expires_without_reports_and_late_start_is_counted() {
+        let mut rt = router(1, 1);
+        let k = chain(25, 2000);
+        routed(&rt.route(0.0, req("q", k.clone())));
+        held(&rt.route(4.9, req("waiter", k.clone())));
+        let d = routed(&rt.tick(5.1));
+        assert_eq!((d.request_id.as_str(), d.cached_tokens, d.queue_s), ("waiter", 0, 0.0));
+        assert_eq!(rt.counters.dropped_bookings, 1);
+        rt.tick(5.2);
+        assert_eq!(rt.counters.dropped_bookings, 1, "an expired booking is dropped once");
+        rt.started(5.3, "q");
+        assert_eq!(rt.phase("q"), Some(Phase::Decoding));
+        assert_ne!(rt.view.gpu_mask(short(k[0])), 0);
+        assert!(rt.decode_kv(0, 5.3) >= k.len() as f64 * BT as f64);
+    }
+
+    #[test]
+    fn late_report_restores_the_booking_and_its_inflight_prefix() {
+        let mut rt = router(1, 1);
+        let k = chain(26, 10);
+        let q = routed(&rt.route(0.0, req("q", k.clone())));
+        assert!(rt.tick(5.1).is_empty());
+        assert_eq!(rt.queue_s(0, 5.1), 0.0);
+        let load = ReplicaLoad { engine_id: q.engine_id, seq: 1, prefilling: vec![QueuedRequest("q-x".into(), q.prompt_tokens, 0)], ..Default::default() };
+        rt.replica_load(5.2, &load);
+        assert_eq!(rt.phase("q"), Some(Phase::Prefilling));
+        assert!(rt.queue_s(0, 5.2) > 0.0);
+        held(&rt.route(5.3, req("waiter", k)));
+        let d = routed(&rt.started(5.4, "q"));
+        assert_eq!((d.request_id.as_str(), d.cached_tokens), ("waiter", 10 * BT));
     }
 }

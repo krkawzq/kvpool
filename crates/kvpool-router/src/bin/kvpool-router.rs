@@ -258,7 +258,8 @@ impl Core {
                 if self.router.view.nodes[node].up {
                     warn!(daemon = self.router.view.nodes[node].addr, "daemon subscription lost; its blocks are forgotten");
                 }
-                self.router.view.node_down(node);
+                let actions = self.router.node_down(now, node);
+                self.execute(actions);
             }
             Event::Dir { node, present, absent, snapshot_done } => {
                 let first = snapshot_done && !self.router.view.nodes[node].snapshot_done;
@@ -270,7 +271,8 @@ impl Core {
             }
             Event::Replicas { node, list } => {
                 info!(daemon = self.router.view.nodes[node].addr, replicas = ?list.iter().map(|r| (&r.engine_id, r.instance_id, r.dp_rank)).collect::<Vec<_>>(), "replicas registered");
-                self.router.set_replicas(node, &list);
+                let actions = self.router.set_replicas(now, node, &list);
+                self.execute(actions);
             }
             Event::Load { load } => {
                 let actions = self.router.replica_load(now, &load);

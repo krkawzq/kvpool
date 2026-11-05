@@ -190,7 +190,7 @@ impl ClusterView {
 
     /// A subscription ended: the node's directory and traffic are unknown
     /// until it streams again.
-    pub fn node_down(&mut self, node: NodeId) {
+    pub fn node_down(&mut self, node: NodeId) -> Vec<ReplicaId> {
         let bit = 1u64 << node;
         self.directory.retain(|_, m| {
             *m &= !bit;
@@ -202,6 +202,7 @@ impl ClusterView {
         n.blocks = 0;
         n.link = Link::default();
         n.counters = None;
+        self.set_replicas(node, &[])
     }
 
     pub fn node_counters(&mut self, node: NodeId, c: &NodeCounters, now: f64) {
@@ -230,7 +231,8 @@ impl ClusterView {
     /// Replaces a node's registered replicas. A replica that comes back with
     /// another instance id (or on another node) restarted: its GPU estimate
     /// and report are dropped.
-    pub fn set_replicas(&mut self, node: NodeId, list: &[ReplicaInfo]) {
+    pub fn set_replicas(&mut self, node: NodeId, list: &[ReplicaInfo]) -> Vec<ReplicaId> {
+        let mut retired = Vec::new();
         for r in self.replicas.iter_mut().filter(|r| r.node == node) {
             r.registered = false;
         }
@@ -249,8 +251,10 @@ impl ClusterView {
                     }
                     let rep = &mut self.replicas[r];
                     if restarted {
+                        retired.push(r);
                         rep.report = None;
                         rep.last_seq = 0;
+                        rep.prefill_tok_s = self.default_prefill_tok_s;
                     }
                     rep.node = node;
                     rep.info = info.clone();
@@ -272,10 +276,22 @@ impl ClusterView {
                 }
             }
         }
+        let removed: Vec<_> = self.replicas.iter().enumerate().filter(|(_, r)| r.node == node && !r.registered).map(|(r, _)| r).collect();
+        for r in removed {
+            self.clear_gpu(r);
+            let rep = &mut self.replicas[r];
+            rep.report = None;
+            rep.last_seq = 0;
+            rep.prefill_tok_s = self.default_prefill_tok_s;
+            retired.push(r);
+        }
         self.by_instance.clear();
         for (r, rep) in self.replicas.iter().enumerate().filter(|(_, rep)| rep.registered) {
             self.by_instance.entry(rep.info.instance_id).or_default().push(r);
         }
+        retired.sort_unstable();
+        retired.dedup();
+        retired
     }
 
     /// Records a prompt as resident on a replica's GPU.
