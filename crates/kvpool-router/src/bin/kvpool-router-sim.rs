@@ -70,7 +70,7 @@ struct Args {
     #[arg(long, default_value_t = 0.9)]
     pool_ms_per_ktok: f64,
     /// What the policy charges for it (the router's --pool-load-ms-per-ktok).
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = 0.9)]
     policy_pool_ms_per_ktok: f64,
     #[arg(long, default_value_t = 0.1)]
     gpu_ms_per_ktok: f64,

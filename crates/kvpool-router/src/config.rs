@@ -75,10 +75,8 @@ pub struct Config {
     /// (scheduling, first decode step), measured 0.138 s.
     pub request_overhead_s: f64,
     /// Cost the policy charges per 1K cached tokens loaded from the node's
-    /// host pool into the GPU. The measured time is 0.9 ms, but cache
-    /// location may only decide placement when bandwidth runs short, so by
-    /// default it equals `gpu_load_s_per_ktok` and only link headroom (the
-    /// cross-node pull term) can favour a replica holding the prefix.
+    /// host pool into the GPU. The default is the measured 0.9 ms;
+    /// GPU-resident prefixes avoid this transfer cost.
     pub pool_load_s_per_ktok: f64,
     /// Time per 1K cached tokens already in the replica's GPU (0.1 ms).
     pub gpu_load_s_per_ktok: f64,
@@ -141,7 +139,7 @@ impl Default for Config {
             prefill_rate_alpha: 0.05,
             rate_min_step_tokens: 2048,
             request_overhead_s: 0.138,
-            pool_load_s_per_ktok: 0.0001,
+            pool_load_s_per_ktok: 0.0009,
             gpu_load_s_per_ktok: 0.0001,
             pull_bytes_per_s: 36e9,
             nic_bytes_per_s: 200e9,

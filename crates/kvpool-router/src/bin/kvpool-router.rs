@@ -58,10 +58,8 @@ struct Args {
     #[arg(long, default_value_t = 36.0)]
     pull_gbps: f64,
     /// Placement cost of loading 1K cached tokens from the node pool instead
-    /// of finding them on the replica's GPU (measured 0.9 ms). The default
-    /// matches the GPU cost, so cache location decides only through link
-    /// headroom.
-    #[arg(long, default_value_t = 0.1)]
+    /// of finding them on the replica's GPU (measured 0.9 ms).
+    #[arg(long, default_value_t = 0.9)]
     pool_load_ms_per_ktok: f64,
     /// Decode term: seconds per million KV tokens a replica decodes.
     #[arg(long, default_value_t = 0.25)]

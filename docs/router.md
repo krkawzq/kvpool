@@ -108,10 +108,10 @@ in `kvpool-core::key`):
      receive bandwidth / pull capacity, and each source's assigned bytes
      divided by its free transmit bandwidth. A fast source cannot compensate
      for blocks only a slow source holds. This is small unless a link is
-     nearly saturated. Host-to-GPU copies are charged like GPU hits by
-     default (`--pool-load-ms-per-ktok 0.1`), so cache location never
-     decides while bandwidth is ample; the measured 0.9 ms per 1K tokens
-     can be charged instead;
+     nearly saturated. Host-to-GPU copies use the measured default
+     `--pool-load-ms-per-ktok 0.9`, while GPU hits cost 0.1 ms per 1K tokens.
+     A GPU-resident prefix therefore avoids the measured copy cost even
+     when network bandwidth is ample;
    - `decode(r)`: slowdown R causes to r's running decodes, a small term that
      keeps per-request decode speed (≥100 tok/s target).
    Choose the minimum of `max(queue, publication wait) + load + decode`;

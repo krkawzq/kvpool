@@ -41,7 +41,7 @@ kvpool-router --socket /tmp/kvpool-router.sock --fingerprint d5f41a64 --block-to
 ```
 
 - `--daemons ADDR=PEER_ADDR`：本节点 daemon 只接受 loopback 与 `--peers` 内的 IP，所以 router 经 loopback 连本节点，而 gather 计划里用它的 peer 地址称呼它。
-- `--pool-load-ms-per-ktok`（默认 0.1，与 GPU 命中相同）：带宽充裕时缓存位置不参与决策；实测从 host 池加载约 0.9 ms/千 token，是否计入待实测后决定。
+- `--pool-load-ms-per-ktok`（默认 0.9）：按 H200 部署的实测 host→GPU 成本计入加载时间；GPU 命中仍为 0.1 ms/千 token，因此排队和解码负载相近时优先利用已在 GPU 上的前缀。
 - `--nic-gbps`（默认 200）、`--pull-gbps`（36）、`--decode-s-per-mtok`（0.25）、`--policy full|load-only|kv-tokens`、`--summary-secs`。
 - socket 上的 `stats` 操作返回计数、在途与 hold 情况。
 
@@ -49,7 +49,7 @@ kvpool-router --socket /tmp/kvpool-router.sock --fingerprint d5f41a64 --block-to
 
 ```sh
 kvpool-router-sim --trace <requests.jsonl> [--scale 3] [--nic-gbps 2] [--policy full,load-only,kv-tokens] \
-  [--pool-ms-per-ktok 0.9 --policy-pool-ms-per-ktok 0.1]
+  [--pool-ms-per-ktok 0.9 --policy-pool-ms-per-ktok 0.9]
 ```
 
 用 router 的同一套放置代码回放 `session_replay.py` 的请求记录；`kv-tokens` 复现旧的 Dynamo 配置，可作校准（实测 0.34/0.84/1.99 s）。
