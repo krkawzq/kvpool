@@ -129,12 +129,13 @@ class KvPoolSpec(OffloadingSpec):
             rank = 0 if self.replicated_layout else self.config.parallel.rank
             region = KvPoolRegion(fds, info.nslots, info.slot_bytes, info.segment_slots, self.cpu_page_size, rank)
             try:
-                self._worker = CPUOffloadingWorker(
-                    kv_caches=kv_caches,
-                    blocks_per_chunk=self.blocks_per_chunk,
-                    num_cpu_chunks=info.nslots,
-                    mmap_region=region,
-                )
+                with region.registration_guard():
+                    self._worker = CPUOffloadingWorker(
+                        kv_caches=kv_caches,
+                        blocks_per_chunk=self.blocks_per_chunk,
+                        num_cpu_chunks=info.nslots,
+                        mmap_region=region,
+                    )
             except BaseException:
                 region.cleanup()
                 raise

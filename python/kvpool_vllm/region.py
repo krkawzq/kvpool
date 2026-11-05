@@ -15,14 +15,19 @@ region is a single contiguous buffer like vLLM's own multi-file region.
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import mmap
 import os
+import time
+from contextlib import contextmanager
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 _MAP_FIXED = 0x10
+logger = init_logger(__name__)
 
 
 def _libc_mmap():
@@ -47,13 +52,56 @@ class KvPoolRegion(SharedOffloadRegion):
         rank: int,
     ) -> None:
         """Takes ownership of `fds`: they are closed once mapped, or on error."""
+        self._registration_fd: int | None = None
         try:
             self._init(fds, num_chunks, slot_bytes, segment_slots, cpu_page_size, rank)
+            # SCM_RIGHTS duplicates share an open file description. Reopen the
+            # memfd so flock actually excludes the other worker processes.
+            self._registration_fd = os.open(f"/proc/self/fd/{fds[0]}", os.O_RDONLY | os.O_CLOEXEC)
+        except BaseException:
+            if getattr(self, "_base", None) is not None:
+                self.cleanup()
+            raise
         finally:
             for fd in fds:
                 os.close(fd)
         # The mappings keep the segments alive; the parent's cleanup has no fd to close.
         self.fd = None
+
+    @contextmanager
+    def registration_guard(self, timeout_s: float = 1800.0):
+        """Serialize CUDA registration of this pool across local processes."""
+        fd = self._registration_fd
+        if fd is None:
+            raise RuntimeError("kvpool region has been released")
+        started = time.monotonic()
+        deadline = started + timeout_s
+        next_log = started
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError(f"kvpool: timed out after {timeout_s:g}s waiting to register the host pool")
+                if now >= next_log:
+                    logger.info("kvpool: waiting for host registration, pid=%d pool=%.2f GiB waited=%.1fs", os.getpid(), self.total_size_bytes / 2**30, now - started)
+                    next_log = now + 30.0
+                time.sleep(min(0.1, deadline - now))
+        try:
+            logger.info("kvpool: acquired host registration lock, pid=%d waited=%.1fs", os.getpid(), time.monotonic() - started)
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def cleanup(self) -> None:
+        try:
+            super().cleanup()
+        finally:
+            if self._registration_fd is not None:
+                os.close(self._registration_fd)
+                self._registration_fd = None
 
     def _init(self, fds, num_chunks, slot_bytes, segment_slots, cpu_page_size, rank) -> None:
         self.page_size = mmap.PAGESIZE
