@@ -14,7 +14,7 @@
 | 模块 | 作用 |
 | --- | --- |
 | `spec.py` `KvPoolSpec` | vLLM `OffloadingSpec`：启动时校验 daemon 指纹与每行字节数；scheduler 拿 `KvPoolManager`，worker 拿基于共享池的 `CPUOffloadingWorker` |
-| `region.py` `KvPoolRegion` | worker 侧把 daemon 发来的各段 memfd 首尾相接映射成一块区域；vLLM chunk id = daemon 槽位号；随后由 vLLM 自己 `cudaHostRegister` 并用其拷贝内核 |
+| `region.py` `KvPoolRegion` | worker 侧把 daemon 发来的各段 memfd 首尾相接映射成一块区域；vLLM chunk id = daemon 槽位号；使用 pageable CUDA 批量拷贝，不对共享池执行 CUDA host 注册 |
 | `manager.py` `KvPoolManager` | scheduler 侧 `OffloadingManager`：`lookup` 连续查询并 pin 命中块；磁盘上或在途拉取的块返回 HIT_PENDING，-2（已不在）立即按未命中处理；`prepare_store/complete_store` 写回；每步 `on_schedule_end` 上报负载 |
 | `client.py` | 控制 socket 客户端（hello 接收段 fd，`populate=True` 时无超时等待整池分配） |
 | `replica.py` `ReplicaRegistration` | 后台线程持有注册 session，daemon 重启后自动重新注册 |
@@ -22,10 +22,9 @@
 
 - 只卸载前缀查询型的 KV 组（DeepSeek-V4.1 为组 8）；滑动窗口组与环形缓冲不进池。
 - 多模态和 prompt-embeds 请求不进池。
-- worker 用同一池首段 memfd 上的进程锁串行完成 CUDA host 注册；锁描述符从 `/proc/self/fd` 重新打开，使不同 worker 真正互斥，不依赖共享盘文件锁。等待每 30 秒记录一次，最长 30 分钟；进程退出会自动释放锁。池容量、槽位编号与各 rank 的映射保持一致，启动完成后不再持锁。
-- vllm-wzq 将单次 host 注册限制为最多 1 GiB（按槽位边界对齐），每 10 秒记录一次完成量，并记录总耗时。返回失败或抛出异常时回滚已完成的注册。缩小注册块和串行初始化用于限制启动压力，不能替代真实 GPU 上的注册耗时与稳定性验证。
+- worker 以 `pin_memory=False` 构建：共享池容量与 CUDA 锁页预算分离，所有 GPU 进程映射同一份物理数据，经 native CUDA 批量拷贝加载和写回；不使用要求 UVA 注册的 Triton 路径。小型传输描述符继续锁页。NIXL 的 host RDMA 注册由 daemon 管理，与 GPU worker 的 CUDA 注册独立。
 - token ids、salt、LoRA 与多模态输入取自 `ReqContext.request`（vllm-wzq 为 offloading manager 提供的调度中请求；不在 scheduler 内时为 None，此时请求不入池）。
-- daemon 退出或重启时副本不会崩溃：manager 检测到连接断开后进入脱离状态，此后查询一律未命中、不再写回，已准备的加载照常完成（worker 映射的 host 池内存在 daemon 退出后仍有效）。要重新使用池需重启 vLLM（共享池映射与 CUDA 注册不能热替换）；`ReplicaRegistration` 会把副本重新登记到新 daemon，router 仍会把请求放到它上面，这期间该副本按无缓存重算。
+- daemon 退出或重启时副本不会崩溃：manager 检测到连接断开后进入脱离状态，此后查询一律未命中、不再写回，已准备的加载照常完成（worker 映射的 host 池内存在 daemon 退出后仍有效）。要重新使用池需重启 vLLM（共享池映射不能热替换）；`ReplicaRegistration` 会把副本重新登记到新 daemon，router 仍会把请求放到它上面，这期间该副本按无缓存重算。
 
 ## vllm-wzq 中的配套改动
 

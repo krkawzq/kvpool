@@ -1,11 +1,7 @@
 """The worker-side region maps the daemon's pool so that vLLM's CPU worker
 views address daemon slots. CUDA host registration is replaced by a recorder."""
 
-import os
-import subprocess
-import sys
 
-import pytest
 import torch
 
 from conftest import DATA_BYTES, SLOT_BYTES, keys_of, map_pool, pattern, read_slot, write_slot
@@ -86,66 +82,3 @@ def test_segments_map_back_to_back_into_one_region(start_daemon):
         del writer, reader
         first.cleanup()
         second.cleanup()
-
-
-def test_registration_guard_excludes_same_pool_but_not_other_pools(start_daemon):
-    d, other = start_daemon(host_slots=4), start_daemon(host_slots=4)
-    with d.client() as a, d.client() as b, other.client() as c:
-        first, second, unrelated = _region(a), _region(b), _region(c)
-    try:
-        with first.registration_guard(), unrelated.registration_guard(timeout_s=0):
-            with pytest.raises(TimeoutError, match="waiting to register"):
-                with second.registration_guard(timeout_s=0):
-                    pytest.fail("the same pool must not register concurrently")
-        with second.registration_guard(timeout_s=0):
-            with pytest.raises(TimeoutError):
-                with first.registration_guard(timeout_s=0):
-                    pytest.fail("a timed-out waiter must still acquire later")
-    finally:
-        first.cleanup()
-        second.cleanup()
-        unrelated.cleanup()
-
-
-def test_registration_guard_releases_after_exception(start_daemon):
-    d = start_daemon(host_slots=4)
-    with d.client() as a, d.client() as b:
-        first, second = _region(a), _region(b)
-    try:
-        with pytest.raises(ValueError, match="registration failed"):
-            with first.registration_guard():
-                raise ValueError("registration failed")
-        with second.registration_guard(timeout_s=0):
-            assert second.total_size_bytes == 4 * SLOT_BYTES
-    finally:
-        first.cleanup()
-        second.cleanup()
-
-
-def test_registration_guard_recovers_when_holder_process_dies(start_daemon):
-    d = start_daemon(host_slots=4)
-    with d.client() as c:
-        region = _region(c)
-    path = f"/proc/{os.getpid()}/fd/{region._registration_fd}"
-    code = """
-import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY)
-fcntl.flock(fd, fcntl.LOCK_EX)
-print('locked', flush=True)
-sys.stdin.read(1)
-"""
-    child = subprocess.Popen([sys.executable, "-c", code, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    try:
-        assert child.stdout.readline().strip() == "locked"
-        with pytest.raises(TimeoutError):
-            with region.registration_guard(timeout_s=0):
-                pytest.fail("a different process holds this pool's lock")
-        child.kill()
-        child.wait(timeout=10)
-        with region.registration_guard(timeout_s=1):
-            assert region.total_size_bytes == 4 * SLOT_BYTES
-    finally:
-        if child.poll() is None:
-            child.kill()
-        child.communicate(timeout=10)
-        region.cleanup()

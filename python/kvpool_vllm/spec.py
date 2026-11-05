@@ -120,22 +120,23 @@ class KvPoolSpec(OffloadingSpec):
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         if self._worker is None:
             if not current_platform.is_cuda_alike() or current_platform.is_rocm():
-                raise RuntimeError("KvPoolSpec workers need CUDA host registration of the shared pool")
-            # The worker pins the whole pool next, so the daemon allocates it
-            # first (in parallel, once per node) and only then answers.
+                raise RuntimeError("KvPoolSpec workers need CUDA memory transfers")
+            # Populate once in the daemon before exposing slots to GPU copies.
             with self._connect("worker", populate=True) as client:
                 info = self._check(client.info)
                 fds = client.take_pool_fds()
             rank = 0 if self.replicated_layout else self.config.parallel.rank
             region = KvPoolRegion(fds, info.nslots, info.slot_bytes, info.segment_slots, self.cpu_page_size, rank)
             try:
-                with region.registration_guard():
-                    self._worker = CPUOffloadingWorker(
-                        kv_caches=kv_caches,
-                        blocks_per_chunk=self.blocks_per_chunk,
-                        num_cpu_chunks=info.nslots,
-                        mmap_region=region,
-                    )
+                self._worker = CPUOffloadingWorker(
+                    kv_caches=kv_caches,
+                    blocks_per_chunk=self.blocks_per_chunk,
+                    num_cpu_chunks=info.nslots,
+                    mmap_region=region,
+                    # Cache capacity must not multiply CUDA registration
+                    # resources across all GPU processes on the node.
+                    pin_memory=False,
+                )
             except BaseException:
                 region.cleanup()
                 raise

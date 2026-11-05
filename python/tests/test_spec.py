@@ -4,6 +4,7 @@ CUDA-specific worker construction is stubbed."""
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from conftest import DATA_BYTES, FINGERPRINT, SLOT_BYTES
 import kvpool_vllm.spec as spec_module
@@ -17,6 +18,13 @@ from vllm.v1.kv_offload.config import (
     OffloadingParallelConfig,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCaches,
+    CanonicalKVCacheRef,
+    CanonicalKVCacheTensor,
+    GPULoadStoreSpec,
+)
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
 
 def make_config(socket, fingerprint=FINGERPRINT, replicated=True, rank=0, world_size=4):
@@ -85,3 +93,33 @@ def test_every_rank_maps_the_pool_at_the_single_copy(start_daemon, monkeypatch):
     assert kw["num_cpu_chunks"] == 8 and kw["blocks_per_chunk"] == 1
     assert (region.num_chunks, region._row_stride, region.rank, region.cpu_page_size) == (8, SLOT_BYTES, 0, DATA_BYTES)
     region.cleanup()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("expedited", [False, True])
+def test_pageable_pool_roundtrip(start_daemon, expedited):
+    """Real daemon slots retain GPU bytes through both load queues without
+    registering the shared pool in CUDA."""
+    d = start_daemon(host_slots=8)
+    spec = KvPoolSpec(make_config(d.socket))
+    expected = torch.arange(4 * DATA_BYTES, device="cuda").to(torch.int8).view(4, DATA_BYTES)
+    data = expected.clone()
+    caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(data, DATA_BYTES)],
+        group_data_refs=[[CanonicalKVCacheRef(0, DATA_BYTES)]],
+    )
+    worker = spec.get_worker(caches)
+    gpu = GPULoadStoreSpec([0, 1, 2, 3], group_sizes=(4,), block_indices=(0,))
+    cpu = CPULoadStoreSpec([1, 3, 5, 7])
+    try:
+        assert not worker._mmap_region.is_pinned
+        assert worker.submit_store(1, gpu, cpu)
+        worker.wait({1})
+        assert [(r.job_id, r.success) for r in worker.get_finished()] == [(1, True)]
+        data.zero_()
+        assert worker.submit_load(2, cpu, gpu, expedited=expedited)
+        worker.wait({2})
+        assert [(r.job_id, r.success) for r in worker.get_finished()] == [(2, True)]
+        assert torch.equal(data, expected)
+    finally:
+        worker.shutdown()
