@@ -91,6 +91,13 @@ impl Directory {
         self.backoff.lock()[peer] = Some(Instant::now() + Duration::from_secs(5));
     }
 
+    pub fn known(&self, keys: &[BlockKey]) -> Vec<bool> {
+        let now = Instant::now();
+        let usable = self.backoff.lock().iter().enumerate().filter(|(_, b)| b.is_none_or(|t| t <= now)).fold(0u64, |m, (i, _)| m | 1 << i);
+        let holders = self.holders.lock();
+        keys.iter().map(|k| holders.get(&short(*k)).is_some_and(|m| m & usable != 0)).collect()
+    }
+
     /// The usable peer holding the longest run of `keys` from the start, and
     /// the run length. Ties rotate, so a prefix every node holds is not pulled
     /// from the same node's NICs every time.

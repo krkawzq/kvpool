@@ -22,7 +22,9 @@ use crate::proto::{encode_keys, read_frame, write_frame, Reply, Request};
 
 pub struct Net {
     pub node: String,
-    agents: Vec<Agent>,
+    agents: Vec<Arc<Agent>>,
+    workers: Vec<RailWorker>,
+    peer_connections: usize,
     peers: Mutex<HashMap<String, PeerState>>,
     // Registered memory outlives every agent, including failed setup and teardown.
     _host: Arc<HostPool>,
@@ -30,9 +32,27 @@ pub struct Net {
 
 type PeerState = Arc<Mutex<Option<Arc<Peer>>>>;
 
-/// Control connections per peer, so concurrent pulls do not queue behind
-/// each other's pin round trips.
-const CONNS_PER_PEER: usize = 4;
+struct RailJob {
+    remote: String,
+    pairs: Vec<(usize, usize)>,
+    slot_bytes: usize,
+    deadline: Instant,
+    done: crossbeam_channel::Sender<Result<()>>,
+}
+
+struct RailWorker {
+    jobs: Option<crossbeam_channel::Sender<RailJob>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RailWorker {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 pub struct Peer {
     conns: Vec<Mutex<TcpStream>>,
@@ -46,7 +66,8 @@ pub struct Peer {
 
 impl Net {
     /// `rails` are UCX device names such as `mlx5_0:1`, one agent each.
-    pub fn new(node: &str, rails: &[String], host: Arc<HostPool>) -> Result<Net> {
+    pub fn new(node: &str, rails: &[String], host: Arc<HostPool>, peer_connections: usize, queue_depth: usize) -> Result<Net> {
+        anyhow::ensure!(peer_connections > 0 && queue_depth > 0, "peer connections and rail queue depth must be positive");
         let started = Instant::now();
         // Registration pins and maps the whole pool per NIC; the rails do it in parallel.
         let (base, len) = (host.base() as usize, host.len());
@@ -56,17 +77,39 @@ impl Net {
                 .iter()
                 .enumerate()
                 .map(|(i, dev)| {
-                    s.spawn(move || -> Result<Agent> {
+                    s.spawn(move || -> Result<Arc<Agent>> {
                         let a = Agent::new(&format!("{node}-{}-{epoch}-r{i}", std::process::id()), dev).with_context(|| format!("NIXL agent on {dev}"))?;
                         unsafe { a.register_dram(base as *mut u8, len) }.with_context(|| format!("register host pool on {dev}"))?;
-                        Ok(a)
+                        Ok(Arc::new(a))
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().expect("rail setup panicked")).collect::<Result<Vec<_>>>()
         })?;
         info!(rails = agents.len(), secs = started.elapsed().as_secs_f64(), "RDMA rails ready");
-        Ok(Net { node: node.to_string(), agents, peers: Mutex::new(HashMap::new()), _host: host })
+        Self::from_agents(node, agents, host, peer_connections, queue_depth)
+    }
+
+    fn from_agents(node: &str, agents: Vec<Arc<Agent>>, host: Arc<HostPool>, peer_connections: usize, queue_depth: usize) -> Result<Self> {
+        let mut workers = Vec::new();
+        for (i, agent) in agents.iter().enumerate() {
+            let (tx, rx) = crossbeam_channel::bounded(queue_depth);
+            let (agent, host) = (agent.clone(), host.clone());
+            let thread = std::thread::Builder::new().name(format!("rdma-{i}")).spawn(move || serve_rail(agent, host, rx))?;
+            workers.push(RailWorker { jobs: Some(tx), thread: Some(thread) });
+        }
+        Ok(Net { node: node.to_string(), agents, workers, peer_connections, peers: Mutex::new(HashMap::new()), _host: host })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_for_test(node: &str, host: Arc<HostPool>, rails: usize, connections: usize, queue: usize) -> Self {
+        let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let agents = (0..rails).map(|i| {
+            let agent = Agent::tcp_for_test(&format!("{node}-{}-{epoch}-{i}", std::process::id())).unwrap();
+            unsafe { agent.register_dram(host.base(), host.len()) }.unwrap();
+            Arc::new(agent)
+        }).collect();
+        Self::from_agents(node, agents, host, connections, queue).unwrap()
     }
 
     pub fn hello(&self, host: &HostPool) -> Result<Reply> {
@@ -97,7 +140,7 @@ impl Net {
             remote_agents.push(agent.load_remote(md)?);
         }
         let mut conns = vec![Mutex::new(conn)];
-        for _ in 1..CONNS_PER_PEER {
+        for _ in 1..self.peer_connections {
             let c = connect_peer(addr)?;
             conns.push(Mutex::new(c));
         }
@@ -173,7 +216,7 @@ impl Net {
         let mut n = 0;
         for (i, (&(_, local), &r)) in blocks.iter().zip(remote).enumerate() {
             // Still filling after the acquire wait, or no longer held: not pulled this time.
-            if r == crate::node::SLOT_PENDING || r == crate::node::SLOT_GONE {
+            if matches!(r, crate::node::SLOT_PENDING | crate::node::SLOT_GONE | crate::node::SLOT_BUSY) {
                 continue;
             }
             anyhow::ensure!(r >= 0 && r < peer.nslots as i64, "peer returned invalid slot {r}");
@@ -183,35 +226,86 @@ impl Net {
             per_rail[n % rails].push((raddr, host.slot_ptr(local) as usize));
             n += 1;
         }
-        // Creating a request validates every descriptor, so each rail builds,
-        // posts and waits for its own request on its own thread.
+        // Each rail has one permanent submit/completion thread. Multiple pulls
+        // overlap on it without multiplying polling threads by fetch concurrency.
         let deadline = Instant::now() + Duration::from_secs(10);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = per_rail
-                .iter()
-                .enumerate()
-                .filter(|(_, pairs)| !pairs.is_empty())
-                .map(|(r, pairs)| {
-                    let agent = &self.agents[r];
-                    let peer_agent = &peer.remote_agents[r];
-                    scope.spawn(move || -> Result<()> {
-                        // Local fills are exclusively reserved and remote slots remain pinned
-                        // on this control connection until all rail requests are released.
-                        let x = unsafe { agent.read(peer_agent, pairs, slot) }?;
-                        while !x.done()? {
-                            if Instant::now() > deadline {
-                                bail!("RDMA read on rail {r} timed out");
-                            }
-                            std::hint::spin_loop();
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            handles.into_iter().try_for_each(|h| h.join().expect("rail thread panicked"))
-        })?;
+        let (done, completed) = crossbeam_channel::unbounded();
+        let mut submitted = 0;
+        let mut first_error = None;
+        for (r, pairs) in per_rail.into_iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            let job = RailJob { remote: peer.remote_agents[r].clone(), pairs, slot_bytes: slot, deadline, done: done.clone() };
+            match self.workers[r].jobs.as_ref().expect("live rail").send(job) {
+                Ok(()) => submitted += 1,
+                Err(_) => { first_error = Some(anyhow::anyhow!("RDMA rail {r} is unavailable")); }
+            }
+        }
+        drop(done);
+        // A failed rail must not release source pins or destination slots before
+        // every other submitted rail has drained its DMA and released its request.
+        for _ in 0..submitted {
+            let result = completed.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("RDMA completion worker exited")));
+            if let Err(error) = result {
+                if first_error.is_none() { first_error = Some(error); }
+            }
+        }
+        if let Some(error) = first_error { return Err(error); }
         Ok(present)
     }
+}
+
+fn serve_rail(agent: Arc<Agent>, host: Arc<HostPool>, jobs: crossbeam_channel::Receiver<RailJob>) {
+    struct Active<'a> {
+        transfer: crate::nixl::Xfer<'a>,
+        deadline: Instant,
+        done: crossbeam_channel::Sender<Result<()>>,
+    }
+    let mut active = Vec::<Active<'_>>::new();
+    let mut open = true;
+    while open || !active.is_empty() {
+        let incoming = if active.is_empty() {
+            jobs.recv().map_err(|_| crossbeam_channel::RecvTimeoutError::Disconnected)
+        } else if open {
+            jobs.recv_timeout(Duration::from_micros(50))
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        };
+        let mut next = match incoming {
+            Ok(job) => Some(job),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => { open = false; None }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+        };
+        loop {
+            if let Some(job) = next.take() {
+                // The caller retains registered destination fills and source read
+                // leases until the completion is sent after Xfer has been dropped.
+                match unsafe { agent.read(&job.remote, &job.pairs, job.slot_bytes) } {
+                    Ok(transfer) => active.push(Active { transfer, deadline: job.deadline, done: job.done }),
+                    Err(error) => { let _ = job.done.send(Err(error)); }
+                }
+            }
+            match jobs.try_recv() {
+                Ok(job) => next = Some(job),
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => { open = false; break; }
+            }
+        }
+        let mut i = 0;
+        while i < active.len() {
+            let result = match active[i].transfer.done() {
+                Ok(false) if Instant::now() < active[i].deadline => { i += 1; continue; }
+                Ok(false) => Err(anyhow::anyhow!("RDMA read timed out")),
+                Ok(true) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let task = active.swap_remove(i);
+            drop(task.transfer);
+            let _ = task.done.send(result);
+        }
+    }
+    drop(active);
+    drop(agent);
+    drop(host);
 }
 
 /// Bounded control-plane waits keep failed peers from holding fills forever.
@@ -239,7 +333,7 @@ mod tests {
     #[test]
     fn late_failure_cannot_forget_a_replacement_peer_or_block_other_peers() {
         let host = Arc::new(HostPool::create("peer-cache", PAGE, 1, Some(1)).unwrap());
-        let net = Net { node: "test".into(), agents: vec![], peers: Mutex::new(HashMap::new()), _host: host };
+        let net = Net { node: "test".into(), agents: vec![], workers: vec![], peer_connections: 8, peers: Mutex::new(HashMap::new()), _host: host };
         let make_peer = || Arc::new(Peer { conns: vec![], next: Default::default(), remote_agents: vec![], base: 0, slot_bytes: PAGE as u64, nslots: 1 });
         let failed = make_peer();
         let replacement = make_peer();
@@ -257,14 +351,14 @@ mod tests {
     #[test]
     fn malformed_remote_slots_never_reach_rdma() {
         let host = Arc::new(HostPool::create("bad-slots", PAGE, 1, Some(1)).unwrap());
-        let net = Net { node: "test".into(), agents: vec![], peers: Mutex::new(HashMap::new()), _host: host.clone() };
+        let net = Net { node: "test".into(), agents: vec![], workers: vec![], peer_connections: 8, peers: Mutex::new(HashMap::new()), _host: host.clone() };
         let peer = Peer { conns: vec![], next: Default::default(), remote_agents: vec!["remote".into()], base: 0, slot_bytes: PAGE as u64, nslots: 1 };
-        for slot in [-3, 1, (1i64 << 32), i64::MAX] {
+        for slot in [-4, 1, (1i64 << 32), i64::MAX] {
             assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[slot]).is_err());
         }
         assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[]).is_err());
         assert!(net.read_striped(&peer, &host, &[(BlockKey(1), 1)], &[0]).is_err());
-        for absent in [crate::node::SLOT_PENDING, crate::node::SLOT_GONE] {
+        for absent in [crate::node::SLOT_PENDING, crate::node::SLOT_GONE, crate::node::SLOT_BUSY] {
             assert_eq!(net.read_striped(&peer, &host, &[(BlockKey(1), 0)], &[absent]).unwrap(), vec![false]);
         }
     }
@@ -276,8 +370,8 @@ mod tests {
         let target = Arc::new(HostPool::create("rdma-target", PAGE, 1, Some(1)).unwrap());
         unsafe { source.slot_mut(0).fill(0x63) };
         let alive = Arc::downgrade(&source);
-        let sender = Net::new("safety-source", &["mlx5_0".into()], source.clone()).unwrap();
-        let receiver = Net::new("safety-target", &["mlx5_0".into()], target.clone()).unwrap();
+        let sender = Net::new("safety-source", &["mlx5_0".into()], source.clone(), 8, 8).unwrap();
+        let receiver = Net::new("safety-target", &["mlx5_0".into()], target.clone(), 8, 8).unwrap();
         let remote = receiver.agents[0].load_remote(&sender.agents[0].local_metadata().unwrap()).unwrap();
         let pairs = [(source.base() as usize, target.base() as usize)];
         let transfer = unsafe { receiver.agents[0].read(&remote, &pairs, PAGE) }.unwrap();
@@ -296,5 +390,37 @@ mod tests {
         assert!(alive.upgrade().is_some());
         drop(sender);
         assert!(alive.upgrade().is_none());
+    }
+
+    #[test]
+    fn native_ucx_multiplexes_concurrent_rail_requests_and_drains_a_failed_pull() {
+        let source = Arc::new(HostPool::create("mux-source", PAGE, 128, Some(128)).unwrap());
+        let target = Arc::new(HostPool::create("mux-target", PAGE, 128, Some(128)).unwrap());
+        for i in 0..128u32 { unsafe { source.slot_mut(i).fill(i as u8) }; }
+        let sender = Net::tcp_for_test("mux-source", source.clone(), 8, 8, 8);
+        let receiver = Net::tcp_for_test("mux-target", target.clone(), 8, 8, 8);
+        let remote_agents = receiver.agents.iter().zip(&sender.agents)
+            .map(|(a, b)| a.load_remote(&b.local_metadata().unwrap()).unwrap()).collect();
+        let mut peer = Peer { conns: vec![], next: Default::default(), remote_agents,
+                              base: source.base() as u64, slot_bytes: PAGE as u64, nslots: 128 };
+        std::thread::scope(|scope| {
+            for batch in 0..8u32 {
+                let (receiver, target, peer) = (&receiver, &target, &peer);
+                scope.spawn(move || {
+                    let slots: Vec<_> = (batch * 16..(batch + 1) * 16).collect();
+                    let blocks: Vec<_> = slots.iter().map(|&i| (BlockKey(i as u128 + 1), i)).collect();
+                    let remote: Vec<_> = slots.iter().map(|&i| i as i64).collect();
+                    assert_eq!(receiver.read_striped(peer, target, &blocks, &remote).unwrap(), vec![true; 16]);
+                });
+            }
+        });
+        for i in 0..128u32 { assert!(unsafe { target.slot(i) }.iter().all(|&b| b == i as u8)); }
+        let correct = peer.remote_agents[3].clone();
+        peer.remote_agents[3] = "missing-test-agent".into();
+        let blocks: Vec<_> = (0..8).map(|i| (BlockKey(i as u128 + 1), i)).collect();
+        let remote: Vec<_> = (0..8).map(i64::from).collect();
+        assert!(receiver.read_striped(&peer, &target, &blocks, &remote).is_err());
+        peer.remote_agents[3] = correct;
+        assert!(receiver.read_striped(&peer, &target, &blocks, &remote).is_ok());
     }
 }

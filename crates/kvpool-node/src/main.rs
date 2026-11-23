@@ -11,6 +11,7 @@ use clap::Parser;
 use kvpool_core::header::slot_bytes_for;
 
 use kvpool_node::node::{DiskSpec, Node, NodeConfig};
+use kvpool_node::concurrency::Concurrency;
 use kvpool_node::server;
 
 #[derive(Parser, Debug)]
@@ -32,15 +33,10 @@ struct Args {
     /// device's relative read bandwidth (default 1).
     #[arg(long = "disk")]
     disks: Vec<String>,
-    /// io_uring rings (threads) per device.
-    #[arg(long, default_value_t = 4)]
-    rings: usize,
-    #[arg(long, default_value_t = 32)]
-    queue_depth: usize,
+    #[command(flatten)]
+    concurrency: Concurrency,
     #[arg(long, default_value_t = 256)]
     evict_batch: u32,
-    #[arg(long, default_value_t = 256)]
-    writeback_batch: usize,
     /// Address for peer daemons (cross-node pulls), e.g. 0.0.0.0:7701.
     #[arg(long)]
     listen: Option<String>,
@@ -101,10 +97,8 @@ fn main() -> Result<()> {
         slot_bytes,
         host_slots: slots_in(a.host_gib)?,
         disks,
-        rings: a.rings,
-        queue_depth: a.queue_depth,
+        concurrency: a.concurrency,
         evict_batch: a.evict_batch,
-        writeback_batch: a.writeback_batch,
         verify_crc: !a.no_verify_crc,
         prezero: a.prezero,
         prefault_host: a.prefault_host,

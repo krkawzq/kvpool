@@ -99,8 +99,16 @@ impl Agent {
     /// `device` is an IB device name such as `mlx5_0`; NIXL appends the port.
     pub fn new(name: &str, device: &str) -> Result<Agent> {
         let device = device.split(':').next().unwrap_or(device);
+        Self::with_device(name, Some(device))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_for_test(name: &str) -> Result<Agent> {
+        Self::with_device(name, None)
+    }
+
+    fn with_device(name: &str, device: Option<&str>) -> Result<Agent> {
         let cname = CString::new(name)?;
-        let (k, v) = (CString::new("device_list")?, CString::new(device)?);
         let plugin = CString::new("UCX")?;
         let cfg = ffi::agent_config {
             enable_prog_thread: true,
@@ -120,7 +128,10 @@ impl Agent {
         let agent = Agent { raw, name: name.to_string(), remote_metadata: Default::default() };
         let mut params = std::ptr::null_mut();
         check("create params", unsafe { ffi::nixl_capi_create_params(&mut params) })?;
-        let added = unsafe { ffi::nixl_capi_params_add(params, k.as_ptr(), v.as_ptr()) };
+        let added = if let Some(device) = device {
+            let (key, value) = (CString::new("device_list")?, CString::new(device)?);
+            unsafe { ffi::nixl_capi_params_add(params, key.as_ptr(), value.as_ptr()) }
+        } else { ffi::SUCCESS };
         let mut backend = std::ptr::null_mut();
         let created = unsafe { ffi::nixl_capi_create_backend(agent.raw, plugin.as_ptr(), params, &mut backend) };
         unsafe { ffi::nixl_capi_destroy_params(params) };

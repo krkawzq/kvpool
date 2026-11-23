@@ -57,6 +57,11 @@ logger = init_logger(__name__)
 # Slot values of the daemon's acquire/poll replies besides real slot ids.
 _PENDING = -1
 _GONE = -2
+_BUSY = -3
+
+
+def _pending(slot: int) -> bool:
+    return slot in (_PENDING, _BUSY)
 
 
 @dataclass(frozen=True)
@@ -183,7 +188,7 @@ class KvPoolManager(OffloadingManager):
             logger.error("kvpool: lost the daemon (%s); serving without the KV pool until the engine restarts", error)
             self._detached = True
         for h in self._held.values():
-            if h.slot == _PENDING:
+            if _pending(h.slot):
                 h.slot = _GONE
         self._num_pending = 0
 
@@ -201,7 +206,7 @@ class KvPoolManager(OffloadingManager):
             for k, s in zip(fresh, slots):
                 if s != _GONE:
                     self._held[k] = _Held(s, now)
-                    self._num_pending += s == _PENDING
+                    self._num_pending += _pending(s)
         held = []
         for k in dks:
             h = self._held.get(k)
@@ -217,7 +222,7 @@ class KvPoolManager(OffloadingManager):
             h.holders -= 1
             if h.holders == 0:
                 del self._held[k]
-                self._num_pending -= h.slot == _PENDING
+                self._num_pending -= _pending(h.slot)
                 done.append(k)
         if done and not self._detached:
             try:
@@ -234,15 +239,24 @@ class KvPoolManager(OffloadingManager):
         if not self._num_pending:
             return
         pending = [k for k, h in self._held.items() if h.slot == _PENDING]
+        busy = [k for k, h in self._held.items() if h.slot == _BUSY]
         try:
-            slots, _ = self._client.poll(b"".join(pending))
+            updates = []
+            if pending:
+                slots, _ = self._client.poll(b"".join(pending))
+                updates.extend(zip(pending, slots))
+            if busy:
+                # BUSY owns no daemon pin. Acquire again when admission frees
+                # up; polling an unpinned key would incorrectly turn it into MISS.
+                slots, _ = self._client.acquire(b"".join(busy))
+                updates.extend(zip(busy, slots))
         except KvPoolDisconnected as e:
             self._detach(e)
             return
-        for k, s in zip(pending, slots):
-            if s != _PENDING:
+        for k, s in updates:
+            self._held[k].slot = s
+            if not _pending(s):
                 # A ready slot, or _GONE: the fill failed and the pin guards nothing.
-                self._held[k].slot = s
                 self._num_pending -= 1
 
     def _drop_lookup_holds(self, r: _Request) -> None:
@@ -320,7 +334,7 @@ class KvPoolManager(OffloadingManager):
             if dk is None:
                 return LookupResult.MISS
         h = self._held[dk]
-        if h.slot == _PENDING:
+        if _pending(h.slot):
             self._refresh_pending()
         if h.slot >= 0:
             return LookupResult.HIT
@@ -370,7 +384,7 @@ class KvPoolManager(OffloadingManager):
             raise KvPoolError("blocks to load are no longer on this node")
         if duplicates:
             self._release(duplicates)
-        if any(self._held[k].slot == _PENDING for k in dks):
+        if any(_pending(self._held[k].slot) for k in dks):
             self._refresh_pending(force=True)
         slots = [self._held[k].slot for k in dks]
         if any(s < 0 for s in slots):

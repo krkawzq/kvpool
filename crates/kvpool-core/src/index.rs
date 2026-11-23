@@ -100,6 +100,8 @@ pub enum LoadStep {
     Promote { dev: u8, disk_slot: u32, disk_generation: u32, host_slot: u32, host_generation: u32, verify: bool },
     /// Another load is already bringing the block into the host pool.
     Wait,
+    /// A copy exists, but host space or the promotion budget is busy. No pin was taken.
+    Busy,
     /// Not on this node any more, or no host slot is free.
     Missing,
 }
@@ -304,6 +306,11 @@ impl Index {
     /// Pins every block for `session` and says how to get each one into the
     /// host pool. A block that turns out `Missing` is not pinned.
     pub fn begin_load(&mut self, session: SessionId, keys: &[BlockKey]) -> Vec<LoadStep> {
+        self.begin_load_limited(session, keys, usize::MAX)
+    }
+
+    /// Limits new promotions without changing the availability of disk copies.
+    pub fn begin_load_limited(&mut self, session: SessionId, keys: &[BlockKey], mut promotions: usize) -> Vec<LoadStep> {
         let mut steps = Vec::with_capacity(keys.len());
         for &key in keys {
             let Some(e) = self.entries.get(&key) else {
@@ -313,6 +320,7 @@ impl Index {
             let step = match (e.host, e.disk) {
                 (Some(h), _) if h.state == CopyState::Ready => LoadStep::Host { slot: h.slot, generation: h.generation },
                 (Some(_), _) if e.filler == Some(DAEMON) => LoadStep::Wait,
+                (None, Some((_, d))) if d.state == CopyState::Ready && promotions == 0 => LoadStep::Busy,
                 (None, Some((dev, d))) if d.state == CopyState::Ready => match self.alloc_host() {
                     Some((host_slot, host_generation)) => {
                         let e = self.entries.get_mut(&key).expect("entry");
@@ -321,13 +329,14 @@ impl Index {
                         let (tick, verify) = (e.tick, !e.disk_trusted);
                         self.host_lru.insert((tick, key));
                         self.pin(DAEMON, key);
+                        promotions -= 1;
                         LoadStep::Promote { dev, disk_slot: d.slot, disk_generation: d.generation, host_slot, host_generation, verify }
                     }
-                    None => LoadStep::Missing,
+                    None => LoadStep::Busy,
                 },
                 _ => LoadStep::Missing,
             };
-            if step != LoadStep::Missing {
+            if !matches!(step, LoadStep::Missing | LoadStep::Busy) {
                 self.pin(session, key);
             }
             steps.push(step);
@@ -386,6 +395,26 @@ impl Index {
         let e = self.entries.get(&key)?;
         let h = e.host?;
         (e.filler == Some(session) && h.state == CopyState::Filling).then_some((h.slot, h.generation))
+    }
+
+    /// Gives a commit exclusive ownership while it scans bytes outside the index lock.
+    /// Closing the submitting session cannot recycle these slots.
+    pub fn begin_commit(&mut self, session: SessionId, commit: SessionId, keys: &[BlockKey]) -> Vec<(BlockKey, BlockKey, u32, u32)> {
+        let mut owned = Vec::new();
+        for &key in keys {
+            let Some((slot, generation)) = self.filling_host_slot(session, key) else { continue };
+            let entry = self.entries.get_mut(&key).expect("reserved entry");
+            owned.push((key, entry.parent, slot, generation));
+            entry.filler = Some(commit);
+            self.pin(commit, key);
+            self.unpin(session, key);
+        }
+        owned
+    }
+
+    /// Number of distinct new stores; existing or filling copies need no new slot.
+    pub fn missing_stores(&self, blocks: &[(BlockKey, BlockKey)]) -> usize {
+        blocks.iter().map(|b| b.0).filter(|k| !self.entries.contains_key(k)).collect::<std::collections::HashSet<_>>().len()
     }
 
     pub fn end_load(&mut self, session: SessionId, keys: &[BlockKey]) {
@@ -713,6 +742,46 @@ mod tests {
         assert!(idx.begin_store(1, &chain(&keys(10..11)))[0].is_none(), "no unpinned slot to free");
         idx.end_load(7, &a);
         assert!(idx.begin_store(1, &chain(&keys(10..11)))[0].is_some());
+    }
+
+    #[test]
+    fn commit_ownership_survives_submitter_disconnect_until_publish_or_abort() {
+        let mut idx = index(1, 4);
+        let key = BlockKey(1);
+        let slot = idx.begin_store(7, &[(key, BlockKey::NONE)])[0].unwrap();
+        assert_eq!(idx.begin_commit(7, 99, &[key, key]), vec![(key, BlockKey::NONE, slot.0, slot.1)]);
+        idx.close_session(7);
+        assert!(idx.begin_store(8, &[(BlockKey(2), BlockKey::NONE)])[0].is_none());
+        assert_eq!(idx.filling_host_slot(99, key), Some(slot));
+        idx.finish_store(99, &[key], true);
+        assert_eq!(idx.host_ready(key), Some(slot));
+        assert!(!idx.session_has_pins(99));
+
+        let mut idx = index(1, 4);
+        idx.begin_store(7, &[(key, BlockKey::NONE)]);
+        idx.begin_commit(7, 99, &[key]);
+        idx.close_session(7);
+        idx.finish_store(99, &[key], false);
+        assert_eq!(idx.stats().host_used, 0);
+        assert!(idx.begin_store(8, &[(BlockKey(2), BlockKey::NONE)])[0].is_some());
+    }
+
+    #[test]
+    fn a_promotion_budget_defers_existing_disk_data_without_pins_or_false_misses() {
+        let mut idx = index(2, 8);
+        let original = keys(1..3);
+        store(&mut idx, &original);
+        write_back_all(&mut idx);
+        store(&mut idx, &keys(10..12));
+        assert_eq!(idx.begin_load_limited(5, &original, 0), vec![LoadStep::Busy; 2]);
+        assert!(!idx.session_has_pins(5));
+        assert_eq!(idx.lookup(&original).hits, 2);
+        let steps = idx.begin_load_limited(5, &original, 1);
+        assert!(matches!(steps[0], LoadStep::Promote { .. }));
+        assert_eq!(steps[1], LoadStep::Busy);
+        idx.finish_promotion(original[0], true);
+        idx.end_load(5, &original[..1]);
+        assert!(matches!(idx.begin_load_limited(5, &original[1..], 1)[0], LoadStep::Promote { .. }));
     }
 
     #[test]

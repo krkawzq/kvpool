@@ -273,9 +273,18 @@ fn dispatch(node: &Arc<Node>, session: u64, req: Request, fds: &mut Vec<RawFd>) 
             anyhow::ensure!(wait_ms <= 10_000, "wait_ms exceeds the 10000 ms limit");
             let keys = decode_keys(&keys)?;
             let (mut slots, mut ready_prefix) = node.acquire(session, &keys);
-            if wait_ms > 0 && (ready_prefix as usize) < keys.len() {
-                node.wait_ready(&keys, Duration::from_millis(wait_ms as u64));
-                (slots, ready_prefix) = node.poll(session, &keys);
+            let deadline = Instant::now() + Duration::from_millis(wait_ms as u64);
+            while wait_ms > 0 && (ready_prefix as usize) < keys.len() && Instant::now() < deadline {
+                if slots.iter().all(|&s| s >= 0 || s == crate::node::SLOT_GONE) { break; }
+                node.wait_ready(&keys, deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(20)));
+                for status in [crate::node::SLOT_BUSY, crate::node::SLOT_PENDING] {
+                    let indices: Vec<_> = slots.iter().enumerate().filter(|(_, s)| **s == status).map(|(i, _)| i).collect();
+                    if indices.is_empty() { continue; }
+                    let retry: Vec<_> = indices.iter().map(|&i| keys[i]).collect();
+                    let (updated, _) = if status == crate::node::SLOT_BUSY { node.acquire(session, &retry) } else { node.poll(session, &retry) };
+                    for (i, value) in indices.into_iter().zip(updated) { slots[i] = value; }
+                }
+                ready_prefix = slots.iter().take_while(|&&s| s >= 0).count() as u32;
             }
             Reply::Slots { slots, ready_prefix }
         }
@@ -342,6 +351,100 @@ mod tests {
     use super::*;
     use crate::telemetry::tests::{replica, report};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn native_ucx_fetch_slices_and_busy_acquire_preserve_every_cached_block() {
+        use kvpool_core::BlockKey;
+        use crate::node::{SLOT_BUSY, SLOT_GONE, SLOT_PENDING};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let make = |path: &Path, name: &str, peers: Vec<String>| {
+            let mut cfg = crate::node::tests::test_config(path);
+            cfg.node_name = name.into();
+            cfg.host_slots = 128;
+            cfg.disks.clear();
+            cfg.rails = vec!["test-transport".into()];
+            cfg.rails_at_start = false;
+            cfg.peers = peers;
+            cfg.concurrency.fetch_chunk_blocks = 2;
+            cfg.concurrency.host_fill_reserved_gib = (8 * cfg.slot_bytes) as f64 / (1u64 << 30) as f64;
+            let node = Node::open(cfg).unwrap();
+            node.use_test_tcp(2);
+            node
+        };
+        let source = make(source_dir.path(), "source-cpu", vec![]);
+        let keys: Vec<_> = (1..=64).map(BlockKey).collect();
+        let (slots, _) = source.store(700, &keys.iter().map(|&k| (k, BlockKey::NONE)).collect::<Vec<_>>());
+        for (&key, &slot) in keys.iter().zip(&slots) {
+            unsafe { source.host.slot_mut(slot as u32).fill(key.0 as u8) };
+        }
+        source.commit(700, &keys, true);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        let server_source = source.clone();
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((connection, _)) => {
+                        let node = server_source.clone();
+                        handlers.push(std::thread::spawn(move || { let _ = handle(&node, node.new_session(), connection, true); }));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("test listener: {error}"),
+                }
+            }
+            for handler in handlers { handler.join().unwrap(); }
+        });
+        let target = make(target_dir.path(), "target-cpu", vec![address]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while target.stats().directory_entries < keys.len() as u64 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::scope(|scope| {
+            for part in keys.chunks(4) {
+                let target = &target;
+                scope.spawn(move || {
+                    let session = target.new_session();
+                    assert_eq!(target.lookup(part).0, part.len() as u32);
+                    let (mut slots, _) = target.acquire(session, part);
+                    while slots.iter().any(|&s| s < 0) {
+                        assert!(!slots.contains(&SLOT_GONE));
+                        assert!(Instant::now() < deadline);
+                        for state in [SLOT_BUSY, SLOT_PENDING] {
+                            let ids: Vec<_> = slots.iter().enumerate().filter(|(_, s)| **s == state).map(|(i, _)| i).collect();
+                            let retry: Vec<_> = ids.iter().map(|&i| part[i]).collect();
+                            if retry.is_empty() { continue; }
+                            let (updated, _) = if state == SLOT_BUSY { target.acquire(session, &retry) } else { target.poll(session, &retry) };
+                            for (i, slot) in ids.into_iter().zip(updated) { slots[i] = slot; }
+                        }
+                        std::thread::sleep(Duration::from_micros(100));
+                    }
+                    for (&key, &slot) in part.iter().zip(&slots) {
+                        assert!(unsafe { target.host.slot(slot as u32) }[..target.cfg.data_len].iter().all(|&b| b == key.0 as u8));
+                    }
+                    target.release(session, part);
+                });
+            }
+        });
+        while target.stats().host_fill_reserved_bytes != 0 || target.stats().fetch_active != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let stats = target.stats();
+        assert_eq!(stats.fetched_blocks, 64);
+        assert_eq!(stats.fetch_failures, 0);
+        assert!(stats.fetch_chunks >= 32);
+        assert!(stats.host_fill_peak_bytes <= stats.host_fill_limit_bytes);
+        drop(target);
+        stopped.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
 
     #[test]
     fn session_unwind_releases_writes_and_read_pins() {

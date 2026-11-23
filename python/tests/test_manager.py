@@ -357,3 +357,48 @@ def test_a_failing_load_report_never_fails_the_step(start_daemon):
         assert manager._client.lookup(bytes(16)) == (0, 0)
     finally:
         manager.shutdown()
+
+
+def test_busy_disk_hit_retries_acquire_and_shared_waiter_cancellation_keeps_it_live(setup):
+    _, manager, raw, pool, sched = setup(host_slots=2, disk_slots=8)
+    tokens = tokens_of(64, 901)
+    seed, seed_keys = sched.add(manager, "seed", tokens)
+    output = manager.prepare_store(seed_keys[FULL], seed)
+    daemon_key = daemon_keys(tokens, FULL)[0]
+    write_slot(pool, int(output.store_spec.block_ids[0]), pattern(daemon_key))
+    manager.complete_store(output.keys_to_store, seed)
+    manager.on_request_finished(seed)
+    wait_written_back(raw, 1)
+    others = keys_of(2, "busy-pinned-host")
+    slots, _ = raw.store(b"".join(others), bytes(32))
+    assert all(s >= 0 for s in slots)
+    raw.commit(b"".join(others))
+    wait_written_back(raw, 3)
+    assert all(s >= 0 for s in raw.acquire(b"".join(others))[0])
+
+    first, first_keys = sched.add(manager, "first", tokens)
+    other, other_keys = sched.add(manager, "other", tokens)
+    assert manager.lookup(first_keys[FULL][0], first) is LookupResult.HIT_PENDING
+    assert manager.lookup(other_keys[FULL][0], other) is LookupResult.HIT_PENDING
+    assert manager.has_pending_work()
+    assert raw.stats()["acquire_busy"] > 0
+    manager.on_request_finished(other)
+    assert manager.has_pending_work(), "the shared waiter still needs admission"
+    raw.release(b"".join(others))
+
+    deadline = time.monotonic() + 5
+    while True:
+        manager.on_schedule_end(STEP_END)
+        answer = manager.lookup(first_keys[FULL][0], first)
+        assert answer is not LookupResult.MISS
+        if answer is LookupResult.HIT:
+            break
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    spec = manager.prepare_load(first_keys[FULL], first)
+    assert read_slot(pool, int(spec.block_ids[0])) == pattern(daemon_key)
+    manager.complete_load(set(first_keys[FULL]), first)
+    manager.on_request_finished(first)
+    manager.on_schedule_end(STEP_END)
+    assert not manager.has_pending_work()
+    assert manager._held == {}

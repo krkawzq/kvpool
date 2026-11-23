@@ -9,6 +9,7 @@ use kvpool_core::slotfile::{SlotFile, SlotIo};
 
 pub type Done = Box<dyn FnOnce(kvpool_core::Result<()>) + Send>;
 
+#[cfg(test)]
 const READ_BURST: usize = 8;
 
 pub struct Job {
@@ -23,13 +24,13 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn start(file: SlotFile, dev: usize) -> Device {
+    pub fn start(file: SlotFile, dev: usize, read_burst: usize) -> Device {
         let file = Arc::new(file);
         let (reads, read_rx) = unbounded::<Job>();
         let (writes, write_rx) = unbounded::<Job>();
         for ring in 0..file.rings() {
             let (f, r, w) = (file.clone(), read_rx.clone(), write_rx.clone());
-            std::thread::Builder::new().name(format!("io-d{dev}-r{ring}")).spawn(move || serve(f, ring, r, w)).expect("spawn io thread");
+            std::thread::Builder::new().name(format!("io-d{dev}-r{ring}")).spawn(move || serve(f, ring, r, w, read_burst)).expect("spawn io thread");
         }
         Device { file, reads, writes }
     }
@@ -77,11 +78,11 @@ impl Device {
     }
 }
 
-fn serve(file: Arc<SlotFile>, ring: usize, mut reads: Receiver<Job>, mut writes: Receiver<Job>) {
+fn serve(file: Arc<SlotFile>, ring: usize, mut reads: Receiver<Job>, mut writes: Receiver<Job>, read_burst: usize) {
     let (mut reads_open, mut writes_open) = (true, true);
     let mut consecutive_reads = 0;
     while reads_open || writes_open {
-        let pending_write = if consecutive_reads >= READ_BURST { writes.try_recv().ok() } else { None };
+        let pending_write = if consecutive_reads >= read_burst { writes.try_recv().ok() } else { None };
         let (job, write) = if let Some(job) = pending_write {
             (job, true)
         } else {
@@ -96,7 +97,7 @@ fn serve(file: Arc<SlotFile>, ring: usize, mut reads: Receiver<Job>, mut writes:
                 },
             }
         };
-        consecutive_reads = if write { 0 } else { (consecutive_reads + 1).min(READ_BURST) };
+        consecutive_reads = if write { 0 } else { (consecutive_reads + 1).min(read_burst) };
         let res = if job.ios.is_empty() {
             Ok(())
         } else if write {
@@ -117,7 +118,7 @@ mod tests {
     fn done_runs_once_for_any_batch_size() {
         let dir = tempfile::tempdir().unwrap();
         let file = SlotFile::open(&dir.path().join("slots.bin"), 4096, 64, 4, 8, false).unwrap();
-        let dev = Device::start(file, 0);
+        let dev = Device::start(file, 0, READ_BURST);
         let buf = AlignedBuf::new(64 * 4096);
         for n in [0usize, 1, 3, 5, 6, 64] {
             let ios = (0..n).map(|i| SlotIo::whole(i as u32, unsafe { buf.as_ptr().add(i * 4096) }, 4096)).collect();
@@ -142,7 +143,7 @@ mod tests {
         drop(writes);
         // Start only after both senders have closed, making the queue order deterministic.
         let f = file.clone();
-        std::thread::spawn(move || serve(f, 0, read_rx, write_rx)).join().unwrap();
+        std::thread::spawn(move || serve(f, 0, read_rx, write_rx, READ_BURST)).join().unwrap();
         rx.recv().unwrap().unwrap();
         buf.as_mut_slice().fill(0);
         unsafe { file.read(0, &[SlotIo::whole(0, buf.as_ptr(), 4096)]) }.unwrap();
@@ -185,7 +186,7 @@ mod tests {
         drop(reads);
         drop(writes);
         drop(tx);
-        serve(file, 0, read_rx, write_rx);
+        serve(file, 0, read_rx, write_rx, READ_BURST);
         let events: Vec<_> = rx.iter().collect();
         assert_eq!(events.iter().filter(|&&write| write).count(), 1);
         assert_eq!(events.last(), Some(&false), "reads still queued when write-back runs");

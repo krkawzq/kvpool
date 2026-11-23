@@ -168,7 +168,8 @@ pub enum Reply {
     /// Host slot of each block and the count of leading blocks that are
     /// available. For `store`, -1 means no slot was reserved. For `acquire`
     /// and `poll`, -1 means pinned but still being filled and -2 means the
-    /// block has no usable copy (not pinned; recompute it).
+    /// block has no usable copy (not pinned; recompute it). -3 means a copy
+    /// is known but admission is busy: no pin was taken; retry acquire.
     Slots {
         slots: Vec<i64>,
         ready_prefix: u32,
@@ -234,6 +235,7 @@ pub enum Reply {
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Stats {
     pub blocks: u64,
     pub host_used: u32,
@@ -253,6 +255,19 @@ pub struct Stats {
     pub auto_fetches: u64,
     pub rdma_rx_bytes: u64,
     pub rdma_tx_bytes: u64,
+    pub fetch_active: u64,
+    pub fetch_queue_jobs: u64,
+    pub fetch_jobs_peak: u64,
+    pub fetch_queue_full: u64,
+    pub fetch_chunks: u64,
+    pub fetch_queue_wait_ns: u64,
+    pub host_fill_reserved_bytes: u64,
+    pub host_fill_limit_bytes: u64,
+    pub host_fill_peak_bytes: u64,
+    pub fill_budget_stalls: u64,
+    pub acquire_busy: u64,
+    pub writeback_inflight_batches: u64,
+    pub writeback_batches_peak: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

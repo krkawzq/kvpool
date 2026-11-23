@@ -198,7 +198,8 @@ class KvPoolClient:
 
     def acquire(self, keys: bytes, wait_ms: int = 0) -> tuple[list[int], int]:
         """Pins the blocks for this session and starts promoting disk-only
-        ones. Returns each block's host slot (-1 when not ready yet) and the
+        ones. Returns each block's host slot (-1 while filling, -2 when gone,
+        -3 when admission is busy and acquire must be retried) and the
         count of leading ready blocks."""
         r = self._call({"op": "acquire", "keys": keys, "wait_ms": wait_ms}, "slots")
         return r["slots"], r["ready_prefix"]
