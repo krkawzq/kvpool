@@ -1,6 +1,6 @@
 # kvpool v2 指标注册表
 
-覆盖 design §8。daemon 与 router 各自监听独立端口提供 Prometheus `/metrics`；SDK 与传输引擎的指标由 `CacheSession.stats()`、`TransferEngine.stats()`、`RouterClient` 暴露，由适配层并入引擎自身的 metrics（如 vLLM 的 Prometheus）。`stats` RPC（`StatsReply.counters`）使用同样的名字（不含标签时取总和，含标签时键名为 `name{label="v",...}`）。
+覆盖 design §8。daemon 与 router 各自监听独立端口提供 Prometheus `/metrics`；SDK 与传输引擎的指标由 `CacheSession.stats()`、`TransferEngine.stats()`、`RouterClient` 暴露，由适配层并入引擎自身的 metrics（如 vLLM 的 Prometheus）。`stats` RPC（`StatsReply.counters`）使用同样的名字（不含标签时取总和，含标签时键名为 `name{label="v",...}`，标签按名字的字母序排列，不含公共标签 `node`；直方图只给 `_count` 与 `_sum`）。
 
 约定：
 
@@ -10,6 +10,7 @@
 - 标签基数受控：`replica` ≤ 256，`peer`、`rail`、`dev` 为配置项数量；不使用请求 id 或 key 作标签。
 - 直方图桶：延迟类默认 `[50us, 100us, 250us, 500us, 1ms, 2.5ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 1s, 5s]`；带宽类 `[0.5, 1, 2, 5, 10, 20, 40, 60, 80, 120] GB/s`。
 - 本表为冻结的名字集合；实现包可新增指标（同前缀、同约定），新增项在其报告中列出，由集成者补入本表。
+- daemon 的 C2 指标由 `NetPlane::metrics()` 以“名字{标签}”给出，C1 原样并入 `/metrics` 与 stats 回复（以 `_total` 结尾为 counter，`_seconds` 的 `_bucket/_sum/_count` 归入直方图，其余为 gauge）。
 
 ## daemon（C1 本地面 / C2 网络面）
 
@@ -22,11 +23,13 @@
 | `kvpool_daemon_host_pinned_slots` | gauge | `class` | 被 lease pin 的 host 槽位 | C1 |
 | `kvpool_daemon_host_protected_slots` | gauge | `class` | SLRU protected 段 | C1 |
 | `kvpool_daemon_disk_slots` | gauge | `class`, `dev` | 磁盘槽位容量 | C1 |
-| `kvpool_daemon_disk_used_slots` | gauge | `class`, `dev` | 已用磁盘槽位 | C1 |
+| `kvpool_daemon_disk_used_slots` | gauge | `class`, `dev` | 已用磁盘槽位（读 `ClassStats.disks`；离线设备为 0） | C1 |
 | `kvpool_daemon_disk_device_up` | gauge | `dev` | 设备在线（0/1） | C1 |
 | `kvpool_daemon_disk_io_errors_total` | counter | `dev`, `op`(`read`/`write`) | I/O 错误 | C1 |
 | `kvpool_daemon_blocks_held` | gauge | | 被持有的块 | C1 |
-| `kvpool_daemon_evictions_total` | counter | `tier`(`host`/`disk`), `kind`(`copy`/`last_copy`/`subtree`) | 驱逐速率 | C1 |
+| `kvpool_daemon_evictions_total` | counter | `class`, `tier`(`host`/`disk`), `kind`(`copy`/`last_copy`) | 驱逐的副本（`copy`：块仍有另一副本；`last_copy`：块不再被持有） | C1（读 `ClassStats.evicted_host/evicted_disk`） |
+| `kvpool_daemon_subtree_reclaimed_total` | counter | | 随损坏或丢失的块一起回收的后代块 | C1（读 `IndexStats.subtree_reclaimed`） |
+| `kvpool_daemon_retired_slots` | gauge | `class` | 因 RDMA release 失败退役、永不再分配的 host 槽位（`retired_slots`，计入 `host_used_slots`） | C1（读 `ClassStats.retired_slots`） |
 | `kvpool_daemon_writeback_candidates_total` | counter | | 提供给准入的候选 | C1 |
 | `kvpool_daemon_writeback_admitted_total` | counter | `reason`(`hit`/`chain`/`pressure`) | 写回准入（准入率 = admitted / candidates） | C1 |
 | `kvpool_daemon_writeback_blocks_total` | counter | `result`(`ok`/`error`) | 写回完成 | C1 |
@@ -42,7 +45,10 @@
 | `kvpool_daemon_rdma_read_bytes_total` | counter | | peer 回执的实际读取字节（源端，B11） | C2 |
 | `kvpool_daemon_rdma_pull_failures_total` | counter | `scope`(`key`/`run`/`rail`/`peer`) | 按粒度的失败（B2） | C2 |
 | `kvpool_daemon_rail_up` | gauge | `rail` | rail 在线（0/1） | C2 |
+| `kvpool_daemon_rails_up` | gauge | | 在线 rail 数（`NodeStats.rails_up`） | C1（读 `RemotePlane::net_stats`） |
 | `kvpool_daemon_peer_up` | gauge | `peer` | peer 可用（0/1） | C2 |
+| `kvpool_daemon_peers_up` | gauge | | 可用 peer 数 | C1（读 `RemotePlane::net_stats`） |
+| `kvpool_daemon_peer_read_leases` | gauge | | 本节点作为源端授予 peer、尚未释放的读 lease | C2 |
 | `kvpool_daemon_peer_backoff_seconds` | gauge | `peer` | 当前退避 | C2 |
 | `kvpool_daemon_shard_lock_wait_seconds_total` | counter | | 分片锁等待总时间 | C1（读 `IndexStats.lock_wait_ns`） |
 | `kvpool_daemon_dir_snapshot_lock_seconds` | histogram | | 单分片快照持锁时间 | C2 |
@@ -134,7 +140,7 @@
 
 ## 采样 trace
 
-替代 v1 每次 pull 一条 INFO 日志的做法。tracing target `kvpool::trace`，JSON 行，默认采样率 1%（`--trace-sample`），按请求记录：
+替代 v1 每次 pull 一条 INFO 日志的做法。tracing target `kvpool::trace`，每条记录的消息是一个 JSON 对象，默认采样率 1%（`--trace-sample`，0 关闭；daemon 的采样记录不受 `KVPOOL_LOG` 级别影响），按请求记录：
 
 | 字段 | 来源 |
 |---|---|
@@ -145,4 +151,4 @@
 | `transfer: {h2d_bytes, h2d_ms, rdma_bytes, rdma_ms}` | daemon / 引擎（按 `id` 关联，各自以同一 target 输出） |
 | `actual_ttft_ms` | router（`started` 时） |
 
-daemon 的 pull 也按 1% 采样输出 `kvpool::trace` 记录（peer、块数、acquire/rdma/release 分段耗时），其余情况只更新指标。
+daemon 的 pull 也按采样率输出 `kvpool::trace` 记录（`event: "pull"`，`node`、`peer`、`origin`、`blocks`、`ok`、`rdma_bytes`、`acquire_ms`/`rdma_ms`/`release_ms` 分段耗时），磁盘提升同样（`event: "promote"`，`node`、`dev`、`blocks`、`ok`、`ms`），其余情况只更新指标。

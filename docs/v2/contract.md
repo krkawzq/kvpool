@@ -13,7 +13,7 @@
 | C ABI | `include/kvpool.h` + `crates/kvpool-sdk/src/capi.rs` |
 | Python API | `python/kvpool/_native.pyi` + `python/kvpool/*.py` |
 | 传输引擎 | `crates/kvpool-cuda/src/lib.rs` |
-| daemon 内部 C1/C2 边界 | `crates/kvpool-node/src/iface.rs`、`crates/kvpool-node/src/net/mod.rs::start` |
+| daemon 内部 C1/C2 边界 | `crates/kvpool-node/src/iface.rs`、`crates/kvpool-node/src/net/mod.rs::{start, start_plane, NetPlane::metrics}` |
 
 ## 0. 冻结规则
 
@@ -55,7 +55,7 @@ v1 源码移到各 crate 的 `v1-ref/`（**不参与编译**，仅供参考）�
 | `kvpool-node/v1-ref/{hostpool,slotfile,io}.rs` | C1 | `hostpool.rs`、`disk.rs` |
 | `kvpool-node/v1-ref/{net,nixl,dir}.rs` | C2 | `net/`、`dir.rs`、`publish.rs` |
 | `kvpool-node/v1-ref/build.rs` | C2 | 仅在 `nixl` feature 下链接 NIXL；未开 feature 时 `cargo check` 不需要 `NIXL_LIB_DIR` |
-| `kvpool-node/v1-ref/bin/kvpool-bench.rs` | B | 移到 `kvpool-cuda`（`kvpool-bench h2d/d2h`）；RDMA 吞吐部分归 C2 |
+| `kvpool-node/v1-ref/bin/kvpool-bench.rs` | B | 移到 `kvpool-cuda`（`kvpool-bench h2d/d2h`）；RDMA 吞吐部分归 C2（`kvpool-rdma-bench`）；v1 文件已删除 |
 | `kvpool-router/v1-ref/*` | D | `kvpool-router/src/*`（`wire.rs`、`keys.rs` 已由 proto/core 取代，删除） |
 | `python/kvpool_vllm/*`、`python/tests/*`、`kvpool-py`（kvpool_native） | — | 已删除；由 `python/kvpool` + `adapters/kvpool-vllm` 取代 |
 | `docs/*.md`（v1 文档） | L | B4 全部重写 |
@@ -148,20 +148,24 @@ SDK 本地码（不上线）：`Timeout = 100`、`Detached = 101`、`Closed = 10
 | 查询 | `scan` | 前导 key 的 `HostReady(slot)`/`HostFilling`/`Disk{dev}`，第一个不存在即停；纯读 |
 | | `held_prefix` | 前导被持有的 key 数 |
 | 提升 | `begin_promotions` / `finish_promotion` | 为前导仅磁盘的 key 分配 host 槽（优先 `numa`），最多 `max` 个；失败丢弃两份副本并回收子树 |
-| 远端填充 | `begin_fills` / `finish_fill` | `DAEMON` 拥有的填充槽；`finish_fill` 带槽位头里的规范 parent |
+| 远端填充 | `begin_fills` / `finish_fill` / `retire_fill` | `DAEMON` 拥有的填充槽；`finish_fill` 带槽位头里的规范 parent；`retire_fill` 用于“传输可能仍在写该槽位”（RDMA release 失败）：对读者等同失败的填充（不发布、返回 waiters 且其 lease 在此截断），但槽位**退役**：保持已分配、永不再分配，计入 `ClassStats.retired_slots` |
 | lease | `acquire` / `lease` / `extend_lease` / `release` | pin 前导 host-ready 或填充中的 key，**不发起填充**（B4）；仅磁盘的 key 截止前缀；空 grant 不建 lease；`release(from)`；过期未回收的 lease 释放时返回 `Expired` |
-| reservation | `reserve` / `take_reservation` / `publish` / `abort_reservation` | 写入槽对读者不可见；`take_reservation` 把所有权交给 `CommitTicket`（会话关闭也不回收），C1 在锁外写头算 CRC，再 `publish(ticket, ok)`；ticket 必须恰好 publish 一次 |
+| reservation | `reserve` / `take_reservation` / `publish` / `abort_reservation` | 写入槽对读者不可见；`take_reservation` 把所有权交给 `CommitTicket`（会话关闭也不回收），C1 在锁外写头算 CRC，再 `publish(ticket, ok)`；ticket 必须恰好 publish 一次；返回 `PublishOutcome {published, waiters}`：成为持有的 key，以及 pin 住票据中任一块（写入期间）的 lease（排序去重），C1 据此推送 `lease_update` |
 | 热度 | `touch` / `pin_prefix` | touch 尾部最旧、计命中（B8）；soft pin 只延长不缩短，无永久 pin |
 | 写回 | `take_writebacks(max, admit)` / `finish_writeback` | 由最旧到新提供候选（含 hits、depth、host_usage），`admit` 决定（C1 的选择性写回策略，B23）；拒绝的候选以后再次提供 |
-| 维护 | `drop_copy` / `recover` / `close_session` / `tick` | 损坏副本回收；启动恢复；会话关闭释放全部；TTL 回收与水位驱逐 |
-| 目录 | `take_flips` / `shard_snapshot` / `set_flip_notifier` | 每分片 seq 每翻转加 1；快照在 seq 处精确（含 `<= seq` 的全部翻转）；缓冲溢出报告 `overflowed`，消费者需用快照重同步并丢弃 `seq <= 快照 seq` 的旧翻转；notifier 在无锁时调用，不得回调索引 |
-| 统计 | `stats` | 含分片锁等待 `lock_wait_ns`、驱逐计数、每 NUMA 用量 |
+| 维护 | `drop_copy` / `set_device_online` / `recover` / `close_session` / `tick` | 损坏副本回收；设备上下线（见下）；启动恢复；会话关闭释放全部；TTL 回收与水位驱逐 |
+| 目录 | `take_flips` / `shard_snapshot` / `set_flip_notifier` | 每分片 seq 每翻转加 1；快照在 seq 处精确（含 `<= seq` 的全部翻转）；缓冲溢出报告 `overflowed`，消费者需用快照重同步并丢弃 `seq <= 快照 seq` 的旧翻转；返回的 `FlipBatch.seq` 绝不包含仍在缓冲中的翻转：取到翻转时为最后一个的 seq，未取到时为缓冲中首个翻转之前的 seq（缓冲为空时为当前 seq），因此 `max = 0` 只读出这个安全位置；notifier 在无锁时调用，不得回调索引 |
+| 统计 | `stats` | 含分片锁等待 `lock_wait_ns`、驱逐计数、每 NUMA 用量；`ClassStats` 另有按设备用量 `disks: [DiskUsage {dev, capacity, used, online}]`、`retired_slots`（计入 `host_used`）、按 tier 的驱逐 `evicted_host`/`evicted_disk: Evictions {copies, last_copies}` |
 
-`FillOutcome.waiters` 返回 pin 住该块的 lease，C1 据此推送 `lease_update`。
+`set_device_online(class, dev, online, now) -> Result<usize>`：离线设备不再分配磁盘槽（新副本按权重写到该 class 的其他在线设备；无在线设备的 class 不提供写回候选），其上所有副本按不可读处理——如同 `drop_copy(Disk)` 丢弃：仍有 host 副本的块保留并重新成为写回候选，以它为最后副本的块连同持有子树回收（产生翻转），`scan` 不会再返回 `Disk{dev}`。在途的提升/写回可照常 finish（失败或无效果）。重新上线后其（已全部空闲的）槽位重新参与分配。返回被移除的块数。C1 在设备 I/O 出错下线（及启动扫描失败）时对每个 class 调用一次。
+
+`FillOutcome.waiters`（`finish_promotion`/`finish_fill`/`retire_fill`）与 `PublishOutcome.waiters`（`publish`）返回 pin 住该块的 lease，C1 据此推送 `lease_update`。
+
+一个被 pin 的“死”条目（已被回收或填充失败、只因读者的 pin 而保留）在同一 key 再次被 `reserve`/`begin_fills` 时**复用**：保留旧 pin 与延迟释放的槽位，旧 lease 保持截断，旧读者 release 时只释放旧槽位。写回进行中其未就绪的磁盘副本被丢弃（`drop_copy(Disk)`、设备下线）时，`finish_writeback` 仍释放写回的 pin 与槽位。两实现都由 conformance 覆盖。
 
 ### 3.2 参考实现与一致性测试
 
-- `kvpool_core::reference::ReferenceIndex`：单锁、线性扫描，**仅测试用**（feature `reference`，或本 crate 测试）。C1/C2 在 A 完成前用它开发：`[dev-dependencies] kvpool-core = { workspace = true, features = ["reference"] }`（已配置）。
+- `kvpool_core::reference::ReferenceIndex`：单锁、线性扫描，**仅测试用**（feature `reference`，或本 crate 测试）。daemon 运行 `ShardedIndex`（`node::default_index`）；`kvpool-node` 只在 dev-dependencies 打开 `reference`（conformance 与对照测试）。
 - `kvpool_core::conformance::run_all(&|cfg| Box::new(Impl::new(cfg)))`：可执行的行为契约，A 必须让分片索引通过（同一 feature）。A 可增加更严格的测试（proptest 不变量、并发压力），但不得放宽现有断言。
 - 参考实现不执行 `protected_fraction`；同样旧的候选之间的驱逐顺序不作约束。
 
@@ -225,7 +229,7 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 
 1. `hello(role = peer, node)` → `net_hello {node, rails}` → `net_hello {node, epoch, rails: [{device, metadata}], classes: [PeerClass {class, slot_bytes, data_bytes, nslots, segments: [{numa, first_slot, nslots, addr, len}]}]}`。
 2. `peer_acquire {lease, keys, ttl_ms}` → `peer_grant {lease, epoch, slots: [PeerSlot {class, slot, generation}], ttl_ms}`：源端以 peer 会话为持有者 pin 前导 host-ready 的 key（带 TTL），计 `granted_bytes`。
-3. 拉取方按 rail 条带 RDMA 读，校验槽位头（key、crc32c）。
+3. 拉取方按 rail 条带 RDMA 读，校验槽位头（key、crc32c）。某 rail 的 RDMA 请求 release 失败时，DMA 状态未知：该请求的目的槽位经 `retire_fill` 退役（等待者立即得到截断通知），该 rail 永久停用，其他 rail 照常。
 4. `peer_release {lease, read_bytes}` → `peer_released {intact}`：`intact = false` 表示 lease 已过期，槽位可能已被复用，**丢弃该 lease 下读到的一切**；`read_bytes` 计入源端 `read_bytes`（B11）。
 - 源端死亡：其 lease 随之消失，拉取方传输失败按 rail/peer 处理；拉取方死亡：源端 TTL 到期自动释放。
 - 失败粒度（B2）：块级（`gone`、代次变化、CRC 不符）只影响该 key/run；rail 级错误只停用该 rail；只有 peer 不可达才对整个 peer 指数退避（有上限）。
@@ -236,8 +240,8 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 
 - 每个请求的分片：`dir_snapshot {shard, seq, keys, last}` 分块（同一 seq），然后 `dir_delta {shard, base_seq, seq, present, absent}`，覆盖 `(base_seq, seq]` 的翻转，同一 key 在一帧中最多出现一次（取最终状态）。
 - 订阅方规则：`base_seq == 当前 seq` 则应用；`seq <= 当前 seq` 为陈旧帧，跳过；否则为缺口 → 在同一连接发 `resync {shard}`（回 `ok`，快照从订阅流到达），其他分片照常。
-- 订阅方积压超过 `subscriber_backlog`：daemon 发 `dir_reset {shard, reason: backlog}` 并重发该分片快照，**不断开连接**；daemon 自身翻转缓冲溢出时 `reason: overflow`。
-- 全部初始快照发完后发 `snapshots_done`；`heartbeat {node, epoch, at_ms, seqs}` 每秒一次，带所有订阅分片的当前 seq，用于发现静默缺口。
+- 订阅方积压超过 `subscriber_backlog`：积压按**连接**计（该连接已排队未写出的帧数，含其上所有流与回复）。超过时 daemon 停发 delta；积压回落后对错过 delta 的每个分片发 `dir_reset {shard, reason: backlog}` 并重发快照，**不断开连接**；daemon 自身翻转缓冲溢出时 `reason: overflow`，订阅方 `resync` 时 `reason: requested`。
+- 全部初始快照发完后发 `snapshots_done`；`heartbeat {node, epoch, at_ms, seqs}` 每秒一次，`seqs` 为每个订阅分片**已发给该订阅者**的 seq（落后被停发期间小于节点当前 seq），订阅方本地 seq 更小即说明丢帧，据此发现静默缺口。
 - `telemetry = true` 时另有：`replicas {node, replicas: [ReplicaState {spec, generation, attached, since_ms}]}`（首发及每次变化）；`replica_load(LoadReport)`；`gpu_events {replica, generation, seq, events}`（seq 每帧加 1，缺口表示丢失事件）；`node_stats(NodeStats)` 每秒一次（含 promote/writeback/rdma_pull 的 `XferStat {bytes, ops, busy_us, failures}`、`rdma_granted_bytes`、`rdma_read_bytes`、rail/设备健康）。
 - `attached = false`：副本的 scheduler 会话断开期间；router 按无池成本计价（`pool_detached`，B6）。
 - epoch 变化（daemon 重启）表现为连接断开；重连后的快照即新 epoch 的完整状态。
@@ -326,13 +330,19 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 - `TelemetrySource`（C1 实现）：`replicas()`、`watch()`（遥测帧接收端，落后时丢最旧并补发 `replicas`）、`node_stats()`（本地部分）。
 - `RemotePlane`（C2 实现，C1 使用）：`locate`（目录查询远端前导 run）、`start_pull`（准入 + `begin_fills` + 排队，立即返回 `PullStarted {started, eta_ms}`）、`handle_peer`、`subscribe`/`resync`/`unsubscribe`（订阅发布）、`close_session`、`net_stats`、`shutdown`。
 - `StreamSink`（C1 的 server 提供）：绑定连接与 `req_id`，`send` 不阻塞，`backlog()` 供发布方判断积压。
-- 启动：C1 的 `Node` 构造索引、host 池、磁盘，然后 `net::start(Arc<dyn LocalPool>, NetConfig) -> Arc<dyn RemotePlane>`。
+- 启动：C1 的 `Node` 构造索引（`ShardedIndex`）、host 池、磁盘，然后 `net::start_plane(Arc<dyn LocalPool>, NetConfig) -> Arc<NetPlane>`，以 `Arc<dyn RemotePlane>` 使用；`net::start` 是同一平面只暴露接口的版本。`RemotePlane` 不含指标接口：按 peer/rail 打标签的网络面指标来自 `NetPlane::metrics()`（registry 名字带标签，如 `kvpool_daemon_rail_up{rail="mlx5_0"}`），由 C1 并入 `/metrics` 与 stats 回复（`node::OpenOptions.remote` 工厂返回 `Remote {plane, metrics}`，测试用的假平面不提供 metrics）。
+- rail 后端按名字选择（`NetConfig.rails`）：`loopback*` 为进程内后端（仅测试）；其余为 NIXL/UCX 设备，需 `nixl` feature：`ucx` 由 UCX 自选传输（无 RDMA 网卡的主机上走 TCP/共享内存，CPU pod 的跨进程测试即用它），`mlx5_N` 等设备名把该 rail 固定到一块网卡。
+- 设备故障：磁盘 I/O 出错使该设备下线（`disk`），C1 随即对每个 class 调 `BlockIndex::set_device_online(class, dev, false)`；写回不再落到该设备，无需失败重试与退避。
+- 优雅退出：SIGTERM/SIGINT → 停止 accept 并关闭全部连接（会话的 pin/reservation 随之释放）→ `Node::drain`（不再发起写回，等待在途写回、提升与远端填充，上限 `--shutdown-timeout-ms`）→ `RemotePlane::shutdown`（关闭 rail）。第二个信号立即退出。
+- 采样 trace：`--trace-sample`（默认 0.01）控制 pull（C2）与提升（C1）的 `kvpool::trace` 记录，每条记录的消息体是一个 JSON 对象。
 
 请求分发（C1 server）：`batch`/`stats`/`ping` → C1；`net_hello`/`peer_*` → `RemotePlane::handle_peer`；`subscribe`/`resync` → `RemotePlane`；`gather` → C1 自行提升，拉取部分调 `start_pull`。连接关闭 → `BlockIndex::close_session` + `RemotePlane::close_session`。
 
 `query(prefetch)` 的执行顺序（C1）：`scan` 得本地前缀 → 仅磁盘部分 `begin_promotions`（准入控制）→ 本地之后的部分 `RemotePlane::locate` + `start_pull` → 汇总 `ready/pending/tiers/eta`。
 
-C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RDMA → `peer_release` → `verify_slot` → `index.finish_fill(ok)` → `LocalPool::fills_done`。
+C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RDMA → `peer_release` → `verify_slot` → `index.finish_fill(ok)`（release 失败的槽位为 `index.retire_fill`）→ `LocalPool::fills_done`。
+
+全部数据 CRC 与槽位头 CRC 只用 `kvpool_core::header::{checksum, checksum_append}`（crc32c）。
 
 锁规则：iface 调用期间双方都不持有自己的锁；索引 notifier 只做唤醒（C2 的发布线程再调 `take_flips`）。
 
@@ -404,3 +414,14 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RD
 11. **stats 回复为名字到数值的映射**，名字即指标注册表，便于工具与新增计数而无需改协议。
 12. **SessionEvent 用 `event` 作标签**，避免与外层 `kind` 冲突（内部标签枚举嵌套）。
 13. **GPU 视图可精确恢复**（集成者补充）：`GpuEvent::Snapshot` + `gpu_resync` 请求链路，事件缺口后不再只能靠 TTL 老化。
+
+### 集成决定（B1 集成）
+
+14. **`publish` 返回 waiters**：`BlockIndex::publish(ticket, ok, now) -> PublishOutcome {published, waiters}`。acquire 会 pin 写入中的块，提交完成时 C1 需要这些 lease 推送 `lease_update`，与 `FillOutcome.waiters` 对称。
+15. **槽位退役 `retire_fill(key, now) -> FillOutcome`**：只作用于进行中的远端填充；对读者等同失败，槽位不回到分配器，按 class 计入 `retired_slots`（也计入 `host_used`，水位因此把它算作占用）。替代“填充永不 finish、等待者挂到 TTL”。
+16. **设备上下线 `set_device_online(class, dev, online, now) -> Result<usize>`**：离线即不分配、不提供写回候选（class 无在线设备时）、副本按损坏丢弃（最后副本连子树回收，产生翻转），而不是“隐藏”副本——隐藏会留下目录与链中的洞。设备故障在 daemon 内不会自行恢复，上线只用于运维与测试。
+17. **统计**：`ClassStats` 增加 `disks`（按设备用量与在线状态）、`retired_slots`、`evicted_host`/`evicted_disk`（`copies` / `last_copies`）。指标 `kvpool_daemon_evictions_total` 因此带 `class`、`tier`(`host`/`disk`)、`kind`(`copy`/`last_copy`)；子树回收改为单独的 `kvpool_daemon_subtree_reclaimed_total`。
+18. **CRC 统一**：daemon 不再自带 crc32c 实现，全部使用 `kvpool_core::header::checksum`。
+19. **参考实现修正**：`ReferenceIndex` 复用被 pin 的死条目（不再覆盖导致 pin 下溢与槽位泄漏），写回期间磁盘副本被丢弃时 `finish_writeback` 仍释放 pin；`take_flips` 的 seq 采用分片实现的安全定义（§3.1）。conformance 新增 `publish_reports_waiters`、`retired_slots_are_never_reused`、`offline_devices_hold_and_receive_nothing`、`dead_entries_are_reused_with_their_pins`、`a_dropped_disk_copy_ends_its_write_back`、`flip_sequence_never_claims_buffered_flips`，两实现都须通过。
+20. **网络面事实**：`subscriber_backlog` 按连接计；心跳 `seqs` 为已发给该订阅者的 seq；rail 后端按名字约定；网络面指标经 `start_plane` + `NetPlane::metrics()`（不进 `RemotePlane`）。`NetConfig` 增加 `trace_sample`。
+21. **stats 键的标签按字母序**（`name{a="..",b=".."}`），与注册顺序无关；Prometheus 文本中公共标签 `node` 在前。
