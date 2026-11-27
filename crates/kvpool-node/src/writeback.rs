@@ -155,7 +155,7 @@ impl Node {
                 let now = self.now_ms();
                 warn!(blocks = bad.len(), "host copies with damaged headers dropped instead of written back");
                 for s in &bad {
-                    self.index.finish_writeback(s.wb.key, false, now);
+                    self.index.finish_writeback(&s.wb, false, now);
                     self.index.drop_copy(s.wb.key, CopyTier::Host, now);
                 }
                 self.metrics.writeback_blocks.add("error", bad.len() as u64);
@@ -182,7 +182,7 @@ impl Node {
                 let ok = res.is_ok();
                 let now = node.now_ms();
                 for s in &good {
-                    node.index.finish_writeback(s.wb.key, ok, now);
+                    node.index.finish_writeback(&s.wb, ok, now);
                 }
                 let bytes = if ok { n * slot_bytes as u64 } else { 0 };
                 node.xfer_writeback.end(n, bytes, if ok { 0 } else { n });

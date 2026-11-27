@@ -504,7 +504,7 @@ impl Node {
                 self.waiters.remove(WaitId::Query(q), &w.keys);
             }
         }
-        self.index.close_session(s.id);
+        self.index.close_session(s.id, self.now_ms());
         if let Some(r) = self.remote() {
             for sub in subs {
                 r.unsubscribe(sub);
@@ -1138,6 +1138,7 @@ impl Node {
             s.gauge("kvpool_daemon_host_pinned_slots", "Host slots pinned by leases", &[l("class", class.clone())], c.host_pinned as f64);
             s.gauge("kvpool_daemon_host_protected_slots", "Host slots in the protected LRU segment", &[l("class", class.clone())], c.host_protected as f64);
             s.gauge("kvpool_daemon_retired_slots", "Host slots retired after a failed RDMA release", &[l("class", class.clone())], c.retired_slots as f64);
+            s.gauge("kvpool_daemon_quarantined_slots", "Host slots of abandoned reservations in quarantine", &[l("class", class.clone())], c.quarantined_slots as f64);
             for d in &c.disks {
                 s.gauge("kvpool_daemon_disk_used_slots", "Disk slots in use", &[l("class", class.clone()), l("dev", d.dev.to_string())], d.used as f64);
             }

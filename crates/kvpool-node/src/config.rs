@@ -387,6 +387,11 @@ pub struct Args {
     pub max_ttl_ms: u32,
     #[arg(long, default_value_t = 65536)]
     pub flip_backlog: usize,
+    /// How long the slots of a reservation abandoned without a commit (TTL
+    /// expiry, session close) stay out of use, since a worker may still be
+    /// copying into them; must exceed the longest store a worker may take.
+    #[arg(long, default_value_t = 30_000)]
+    pub quarantine_ms: u32,
     #[arg(long, default_value_t = 256)]
     pub max_inflight: u32,
     #[arg(long, default_value_t = 10_000)]
@@ -511,6 +516,7 @@ impl Args {
             protected_fraction: self.protected_fraction,
             max_ttl_ms: self.max_ttl_ms,
             flip_backlog: self.flip_backlog,
+            quarantine_ms: self.quarantine_ms,
         };
         cfg.limits.max_ttl_ms = self.max_ttl_ms;
         cfg.limits.max_inflight = self.max_inflight;

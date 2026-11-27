@@ -60,6 +60,25 @@
 //! entry stays until its last pin is gone), so incarnations are stable for
 //! the lifetime of a pin.
 //!
+//! # Fills, revived entries and quarantine
+//!
+//! `Entry::fill` holds the token of the fill in progress: a reservation's
+//! token (also its commit ticket number) or a daemon token (promotions and
+//! remote pulls, [`DAEMON_BIT`] set); every fill gets its own. A filling
+//! entry stays while its fill is outstanding even when it is doomed, so the
+//! filler's slot is never freed behind its back. Reviving a dead entry moves
+//! whatever an earlier life still has outstanding to `Extra::stale`: a fill's
+//! slot (still owned by its filler), or the pin of a promotion or write-back
+//! (their slots are deferred). Completions identify their operation by the
+//! slot they were handed and settle a stale operation without touching the
+//! entry's current life; an entry is not removed while it has one.
+//!
+//! The slots of a reservation abandoned without a commit (TTL expiry,
+//! session close) are quarantined: kept allocated until
+//! `IndexConfig::quarantine_ms` has passed, then freed by `tick`. A
+//! quarantined slot that is also deferred (pinned by a reader) enters the
+//! quarantine when the last pin goes.
+//!
 //! # Retired slots and offline devices
 //!
 //! A retired fill's host slot is detached from its entry without being
@@ -85,8 +104,15 @@ const NSHARDS: usize = SHARDS as usize;
 const STRIPES: usize = 16;
 /// `Entry::fill` of an entry nobody is filling.
 const NO_FILL: u64 = 0;
-/// `Entry::fill` of daemon-owned fills (promotions, remote pulls).
-const DAEMON_FILL: u64 = 1;
+/// Set in the tokens of daemon-owned fills (promotions, remote pulls).
+const DAEMON_BIT: u64 = 1 << 63;
+/// `Stale::Writeback::slot` of a write-back whose disk copy was dropped
+/// before its entry was revived.
+const UNKNOWN_SLOT: u32 = u32::MAX;
+
+fn is_daemon(token: u64) -> bool {
+    token & DAEMON_BIT != 0
+}
 /// Hint bit set when a shard's oldest candidate is protected.
 const PROTECTED_HINT: u64 = 1 << 63;
 const EMPTY: u64 = u64::MAX;
@@ -149,6 +175,20 @@ struct Deferred {
     class: u16,
     disk: Option<u8>,
     slot: u32,
+    /// Non-zero: the slot is quarantined until then once it is released.
+    until: NowMs,
+}
+
+/// An operation an earlier life of an entry started and has not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stale {
+    /// A fill's host slot, owned by its filler until it reports back.
+    Fill { token: u64, class: u16, slot: u32, generation: u32 },
+    /// A promotion's pin; its slots are deferred.
+    Promotion { slot: u32, generation: u32 },
+    /// A write-back's pin; its slots are deferred. `slot` is `UNKNOWN_SLOT`
+    /// when the disk copy was dropped before the entry was revived.
+    Writeback { dev: u8, slot: u32, generation: u32 },
 }
 
 /// Rarely present parts of an entry, boxed to keep entries small.
@@ -157,6 +197,7 @@ struct Extra {
     /// One item per lease pin.
     pinners: Vec<(SessionId, LeaseId)>,
     deferred: Vec<Deferred>,
+    stale: Vec<Stale>,
 }
 
 #[derive(Debug)]
@@ -166,13 +207,14 @@ struct Entry {
     tick: u64,
     /// Soft pin deadline, 0 for none.
     soft_until: NowMs,
-    /// Owner of the host fill in progress: `NO_FILL`, `DAEMON_FILL` or a
-    /// reservation token (which is also its commit ticket number).
+    /// Token of the host fill in progress, `NO_FILL` for none (see the
+    /// module documentation on fills).
     fill: u64,
     host: Option<HostCopy>,
     disk: Option<DiskCopy>,
     extra: Option<Box<Extra>>,
-    /// Lease pins plus the daemon's own pins (promotion, write-back).
+    /// Lease pins plus the daemon's own pins (promotion, write-back, and
+    /// stale ones of earlier lives).
     pins: u32,
     hits: u32,
     depth: u32,
@@ -236,9 +278,22 @@ impl Entry {
     }
 
     fn tidy(&mut self) {
-        if self.extra.as_ref().is_some_and(|x| x.pinners.is_empty() && x.deferred.is_empty()) {
+        if self.extra.as_ref().is_some_and(|x| x.pinners.is_empty() && x.deferred.is_empty() && x.stale.is_empty()) {
             self.extra = None;
         }
+    }
+
+    fn has_stale(&self) -> bool {
+        self.extra.as_ref().is_some_and(|x| !x.stale.is_empty())
+    }
+
+    /// Removes and returns the first stale operation `pick` selects.
+    fn take_stale(&mut self, pick: impl Fn(&Stale) -> bool) -> Option<Stale> {
+        let x = self.extra.as_mut()?;
+        let i = x.stale.iter().position(pick)?;
+        let op = x.stale.swap_remove(i);
+        self.tidy();
+        Some(op)
     }
 
     fn pinners(&self) -> &[(SessionId, LeaseId)] {
@@ -246,8 +301,12 @@ impl Entry {
     }
 
     fn defer(&mut self, disk: Option<u8>, slot: u32) {
+        self.defer_until(disk, slot, 0);
+    }
+
+    fn defer_until(&mut self, disk: Option<u8>, slot: u32, until: NowMs) {
         let class = self.class;
-        self.extra().deferred.push(Deferred { class, disk, slot });
+        self.extra().deferred.push(Deferred { class, disk, slot, until });
     }
 
     /// Counts a read; returns true when it promoted the block to protected.
@@ -408,6 +467,15 @@ struct ClassMeta {
     /// Evictions: host copies, host last copies, disk copies, disk last copies.
     evicted: [AtomicU64; 4],
     retired: AtomicU32,
+    quarantined: AtomicU32,
+}
+
+/// A host slot in quarantine until `until`.
+#[derive(Clone, Copy, Debug)]
+struct Quarantined {
+    until: NowMs,
+    class: u16,
+    slot: u32,
 }
 
 #[derive(Debug)]
@@ -481,6 +549,8 @@ pub struct ShardedIndex {
     reservations: AtomicU64,
     /// Last write-back candidate offered; the next call continues after it.
     wb_cursor: Mutex<(u64, BlockKey)>,
+    /// Quarantined host slots (a leaf lock).
+    quarantine: Mutex<Vec<Quarantined>>,
 }
 
 fn by_shard(n: usize, key: impl Fn(usize) -> BlockKey) -> Vec<(u16, u32)> {
@@ -534,6 +604,7 @@ impl ShardedIndex {
                     },
                     evicted: Default::default(),
                     retired: AtomicU32::new(0),
+                    quarantined: AtomicU32::new(0),
                 };
                 hint += 1 + c.disks.len();
                 m
@@ -570,7 +641,7 @@ impl ShardedIndex {
             shards,
             sessions: (0..STRIPES).map(|_| Mutex::new(HashMap::new())).collect(),
             clock: AtomicU64::new(1),
-            next_token: AtomicU64::new(DAEMON_FILL + 1),
+            next_token: AtomicU64::new(NO_FILL + 1),
             notify: RwLock::new(None),
             lock_wait_ns: AtomicU64::new(0),
             evicted_last: AtomicU64::new(0),
@@ -580,6 +651,7 @@ impl ShardedIndex {
             leases: AtomicU64::new(0),
             reservations: AtomicU64::new(0),
             wb_cursor: Mutex::new((0, BlockKey::NONE)),
+            quarantine: Mutex::new(Vec::new()),
         })
     }
 
@@ -663,7 +735,7 @@ impl ShardedIndex {
             host_seg: if free && host_ready && e.fill == NO_FILL && (disk_ready || leaf) { seg } else { 0 },
             disk_seg: if free && disk_ready && (host_ready || leaf) { seg } else { 0 },
             disk_dev: e.disk.map_or(0, |d| d.dev_idx),
-            wb: self.classes[e.class as usize].has_disks && host_ready && e.disk.is_none() && e.fill == NO_FILL && !e.doomed,
+            wb: self.classes[e.class as usize].has_disks && host_ready && e.disk.is_none() && e.fill == NO_FILL && !e.doomed && !e.writing,
             filling: e.host.is_some_and(|h| !h.ready),
             pinned: e.host.is_some() && e.pins > 0,
             protected: e.protected && host_ready && !e.doomed,
@@ -870,14 +942,15 @@ impl ShardedIndex {
         let before = self.facets_of(st, key);
         let Some(e) = st.entries.remove(&key) else { return };
         debug_assert_eq!(e.pins, 0);
+        debug_assert!(e.fill == NO_FILL && !e.has_stale(), "entries are removed only when no writer owns their slots");
         if e.soft_until != 0 {
             st.soft.remove(&(e.soft_until, key));
         }
         if let Some(h) = e.host {
-            self.free(Deferred { class: e.class, disk: None, slot: h.slot });
+            self.free(Deferred { class: e.class, disk: None, slot: h.slot, until: 0 });
         }
         if let Some(d) = e.disk {
-            self.free(Deferred { class: e.class, disk: Some(d.dev_idx), slot: d.slot });
+            self.free(Deferred { class: e.class, disk: Some(d.dev_idx), slot: d.slot, until: 0 });
         }
         for d in e.extra.map(|x| x.deferred).unwrap_or_default() {
             self.free(d);
@@ -885,14 +958,15 @@ impl ShardedIndex {
         self.sync(st, s, key, before, ctx);
     }
 
-    /// Removes a dead entry without pins, or frees an unpinned entry's
-    /// deferred slots.
+    /// Removes a dead entry without pins whose slots no writer owns, or frees
+    /// an unpinned entry's deferred slots.
     fn maybe_remove(&self, st: &mut ShardState, s: usize, key: BlockKey, ctx: &mut Ctx) {
         let Some(e) = st.entries.get_mut(&key) else { return };
         if e.pins > 0 {
             return;
         }
-        if e.doomed || (e.host.is_none() && e.disk.is_none() && e.fill == NO_FILL) {
+        let owned = e.fill != NO_FILL || e.has_stale();
+        if !owned && (e.doomed || (e.host.is_none() && e.disk.is_none())) {
             self.remove_entry(st, s, key, ctx);
         } else if let Some(x) = e.extra.as_mut() {
             let deferred = std::mem::take(&mut x.deferred);
@@ -906,9 +980,42 @@ impl ShardedIndex {
     fn free(&self, d: Deferred) {
         let c = &self.slots.classes[d.class as usize];
         match d.disk {
+            None if d.until != 0 => {
+                self.classes[d.class as usize].quarantined.fetch_add(1, Ordering::Relaxed);
+                self.quarantine.lock().push(Quarantined { until: d.until, class: d.class, slot: d.slot });
+            }
             None => c.host.release(d.slot),
             Some(i) => c.disks[i as usize].slots.release(d.slot),
         }
+    }
+
+    /// When the slots of a reservation abandoned at `now` leave quarantine.
+    fn quarantine_until(&self, now: NowMs) -> NowMs {
+        match self.cfg.quarantine_ms {
+            0 => 0,
+            q => now.saturating_add(q as u64).max(1),
+        }
+    }
+
+    /// Frees quarantined slots whose quarantine ended by `now`.
+    fn release_quarantine(&self, now: NowMs) {
+        let due: Vec<Quarantined> = {
+            let mut q = self.quarantine.lock();
+            if q.iter().all(|x| x.until > now) {
+                return;
+            }
+            let (due, keep): (Vec<_>, Vec<_>) = q.drain(..).partition(|x| x.until <= now);
+            *q = keep;
+            due
+        };
+        for x in due {
+            self.classes[x.class as usize].quarantined.fetch_sub(1, Ordering::Relaxed);
+            self.slots.classes[x.class as usize].host.release(x.slot);
+        }
+    }
+
+    fn daemon_token(&self) -> u64 {
+        self.next_token.fetch_add(1, Ordering::Relaxed) | DAEMON_BIT
     }
 
     fn unpin(&self, st: &mut ShardState, s: usize, key: BlockKey, lease: Option<(SessionId, LeaseId)>, ctx: &mut Ctx) {
@@ -950,9 +1057,15 @@ impl ShardedIndex {
     // ---- fills ---------------------------------------------------------
 
     /// Ends the fill `token` owns: the host copy is freed (or deferred while
-    /// pinned) and leases that pinned it are cut.
-    fn abandon_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, token: u64, ctx: &mut Ctx) {
-        if st.entries.get(&key).is_none_or(|e| e.fill != token) {
+    /// pinned), quarantined until `until` when non-zero, and leases that
+    /// pinned it are cut. A stale fill of `token` only gives its slot back.
+    fn abandon_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, token: u64, until: NowMs, ctx: &mut Ctx) {
+        let Some(e) = st.entries.get_mut(&key) else { return };
+        if e.fill != token {
+            if let Some(Stale::Fill { class, slot, .. }) = e.take_stale(|x| matches!(*x, Stale::Fill { token: t, .. } if t == token)) {
+                self.free(Deferred { class, disk: None, slot, until });
+                self.maybe_remove(st, s, key, ctx);
+            }
             return;
         }
         let freed = self.modify(st, s, key, ctx, |e| {
@@ -960,9 +1073,9 @@ impl ShardedIndex {
             e.host_inc = e.host_inc.wrapping_add(1);
             let h = e.host.take()?;
             if e.pins == 0 {
-                Some(Deferred { class: e.class, disk: None, slot: h.slot })
+                Some(Deferred { class: e.class, disk: None, slot: h.slot, until })
             } else {
-                e.defer(None, h.slot);
+                e.defer_until(None, h.slot, until);
                 None
             }
         });
@@ -974,11 +1087,9 @@ impl ShardedIndex {
 
     fn publish_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, token: u64, ctx: &mut Ctx) -> FillOutcome {
         let Some(e) = st.entries.get(&key) else { return FillOutcome::default() };
-        if e.fill != token {
-            return FillOutcome::default();
-        }
-        if e.doomed {
-            self.abandon_fill(st, s, key, token, ctx);
+        if e.fill != token || e.doomed {
+            // The filler is done with the slot either way.
+            self.abandon_fill(st, s, key, token, 0, ctx);
             return FillOutcome::default();
         }
         let waiters = waiters(e);
@@ -995,9 +1106,9 @@ impl ShardedIndex {
         FillOutcome { published: has_host, waiters }
     }
 
-    fn abandon_keys(&self, keys: &[(BlockKey, u64)], ctx: &mut Ctx) {
+    fn abandon_keys(&self, keys: &[(BlockKey, u64)], until: NowMs, ctx: &mut Ctx) {
         let order = by_shard(keys.len(), |i| keys[i].0);
-        self.visit(&order, ctx, |st, s, i, ctx| self.abandon_fill(st, s, keys[i].0, keys[i].1, ctx));
+        self.visit(&order, ctx, |st, s, i, ctx| self.abandon_fill(st, s, keys[i].0, keys[i].1, until, ctx));
     }
 
     fn unpin_keys(&self, keys: &[(BlockKey, (SessionId, LeaseId))], ctx: &mut Ctx) {
@@ -1013,17 +1124,33 @@ impl ShardedIndex {
             st.soft.remove(&(soft, key));
         }
         self.modify(st, s, key, ctx, |e| {
+            let old = std::mem::replace(&mut e.fill, token);
+            let class0 = e.class;
             if let Some(h) = e.host.take() {
-                e.defer(None, h.slot);
+                if old != NO_FILL && !e.promoting {
+                    // The earlier filler still owns its slot.
+                    e.extra().stale.push(Stale::Fill { token: old, class: class0, slot: h.slot, generation: h.generation });
+                } else {
+                    e.defer(None, h.slot);
+                }
+                if e.promoting {
+                    e.extra().stale.push(Stale::Promotion { slot: h.slot, generation: h.generation });
+                }
+            }
+            debug_assert!(!e.promoting || e.has_stale(), "a promotion keeps its host slot");
+            if e.writing {
+                let (dev, slot, generation) = e.disk.filter(|d| !d.ready).map_or((0, UNKNOWN_SLOT, 0), |d| (d.dev, d.slot, d.generation));
+                e.extra().stale.push(Stale::Writeback { dev, slot, generation });
             }
             if let Some(d) = e.disk.take() {
                 e.defer(Some(d.dev_idx), d.slot);
             }
+            e.promoting = false;
+            e.writing = false;
             e.parent = parent;
             e.class = class;
             e.tick = tick;
             e.soft_until = 0;
-            e.fill = token;
             e.hits = 0;
             e.depth = 1;
             e.doomed = false;
@@ -1031,6 +1158,35 @@ impl ShardedIndex {
             e.host_inc = e.host_inc.wrapping_add(1);
         });
         self.maybe_remove(st, s, key, ctx);
+    }
+
+    /// The remote fill of `key` into `slot` if it is the key's current
+    /// fill: its recorded parent and token.
+    fn current_fill(&self, st: &ShardState, key: BlockKey, slot: SlotRef) -> Option<(BlockKey, u64)> {
+        let e = st.entries.get(&key)?;
+        let ours = is_daemon(e.fill)
+            && !e.promoting
+            && self.slots.classes[e.class as usize].id == slot.class
+            && e.host.is_some_and(|h| !h.ready && h.slot == slot.slot && h.generation == slot.generation);
+        ours.then_some((e.parent, e.fill))
+    }
+
+    /// Settles a stale remote fill of `key` into `slot`: the slot is freed,
+    /// or retired. False when there is none.
+    fn end_stale_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, slot: SlotRef, retire: bool, ctx: &mut Ctx) -> bool {
+        let Some(cls) = self.class_index(slot.class) else { return false };
+        let Some(e) = st.entries.get_mut(&key) else { return false };
+        let pick = |x: &Stale| matches!(*x, Stale::Fill { token, class, slot: sl, generation } if is_daemon(token) && class == cls && sl == slot.slot && generation == slot.generation);
+        if e.take_stale(pick).is_none() {
+            return false;
+        }
+        if retire {
+            self.classes[cls as usize].retired.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.free(Deferred { class: cls, disk: None, slot: slot.slot, until: 0 });
+        }
+        self.maybe_remove(st, s, key, ctx);
+        true
     }
 
     fn depth_of(&self, key: BlockKey) -> u32 {
@@ -1129,7 +1285,7 @@ impl ShardedIndex {
                 }
                 (false, slot) => {
                     if let Some(r) = slot {
-                        self.free(Deferred { class, disk: None, slot: r.slot });
+                        self.free(Deferred { class, disk: None, slot: r.slot, until: 0 });
                     }
                     Placed::Full
                 }
@@ -1226,8 +1382,8 @@ impl ShardedIndex {
             return;
         }
         let freed = self.modify(st, s, key, ctx, |e| match tier {
-            Tier::Host => e.host.take().map(|h| Deferred { class: e.class, disk: None, slot: h.slot }),
-            Tier::Disk(_) => e.disk.take().map(|d| Deferred { class: e.class, disk: Some(d.dev_idx), slot: d.slot }),
+            Tier::Host => e.host.take().map(|h| Deferred { class: e.class, disk: None, slot: h.slot, until: 0 }),
+            Tier::Disk(_) => e.disk.take().map(|d| Deferred { class: e.class, disk: Some(d.dev_idx), slot: d.slot, until: 0 }),
         });
         if let Some(d) = freed.flatten() {
             self.free(d);
@@ -1431,12 +1587,13 @@ impl BlockIndex for ShardedIndex {
             let host = slots[j];
             let ok = st.entries.get(&key).is_some_and(|e| !e.doomed && e.host.is_none() && e.disk_ready() && e.fill == NO_FILL && e.class == c);
             if !ok {
-                self.free(Deferred { class: c, disk: None, slot: host.slot });
+                self.free(Deferred { class: c, disk: None, slot: host.slot, until: 0 });
                 return;
             }
+            let token = self.daemon_token();
             out[j] = self.modify(st, s, key, ctx, |e| {
                 e.host = Some(HostCopy { slot: host.slot, generation: host.generation, ready: false });
-                e.fill = DAEMON_FILL;
+                e.fill = token;
                 e.pins += 1;
                 e.promoting = true;
                 let d = e.disk.expect("disk copy");
@@ -1447,16 +1604,30 @@ impl BlockIndex for ShardedIndex {
         out.into_iter().flatten().collect()
     }
 
-    fn finish_promotion(&self, key: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+    fn finish_promotion(&self, p: &Promotion, ok: bool, now: NowMs) -> FillOutcome {
         let _ = now;
+        let key = p.key;
+        let host = (p.host.slot, p.host.generation);
         let s = key.shard() as usize;
         let mut ctx = Ctx::default();
         let mut st = self.lock(s);
-        if !st.entries.get(&key).is_some_and(|e| e.promoting) {
+        let stale = st
+            .entries
+            .get_mut(&key)
+            .and_then(|e| e.take_stale(|x| matches!(*x, Stale::Promotion { slot, generation } if (slot, generation) == host)))
+            .is_some();
+        if stale {
+            self.unpin(&mut st, s, key, None, &mut ctx);
             drop(st);
             self.finish(ctx);
             return FillOutcome::default();
         }
+        let current = st.entries.get(&key).filter(|e| e.promoting && e.host.is_some_and(|h| (h.slot, h.generation) == host)).map(|e| e.fill);
+        let Some(token) = current else {
+            drop(st);
+            self.finish(ctx);
+            return FillOutcome::default();
+        };
         let (out, kids) = if ok {
             self.modify(&mut st, s, key, &mut ctx, |e| {
                 e.promoting = false;
@@ -1464,12 +1635,12 @@ impl BlockIndex for ShardedIndex {
                     d.trusted = true;
                 }
             });
-            let out = self.publish_fill(&mut st, s, key, DAEMON_FILL, &mut ctx);
+            let out = self.publish_fill(&mut st, s, key, token, &mut ctx);
             self.unpin(&mut st, s, key, None, &mut ctx);
             (out, None)
         } else {
             let waiters = waiters(&st.entries[&key]);
-            self.abandon_fill(&mut st, s, key, DAEMON_FILL, &mut ctx);
+            self.abandon_fill(&mut st, s, key, token, 0, &mut ctx);
             self.modify(&mut st, s, key, &mut ctx, |e| {
                 e.promoting = false;
                 if let Some(d) = e.disk.take() {
@@ -1491,57 +1662,54 @@ impl BlockIndex for ShardedIndex {
     fn begin_fills(&self, class: ClassId, blocks: &[(BlockKey, BlockKey)], numa: Option<u16>, now: NowMs) -> Result<Vec<Option<SlotRef>>, IndexError> {
         let c = self.class_index(class).ok_or(IndexError::UnknownClass(class))?;
         let mut ctx = Ctx::default();
-        let placed = self.insert_fills(c, blocks, numa, DAEMON_FILL, now, &mut ctx);
+        let placed = self.insert_fills(c, blocks, numa, self.daemon_token(), now, &mut ctx);
         self.finish(ctx);
         Ok(placed.into_iter().map(|p| if let Placed::Slot(r) = p { Some(r) } else { None }).collect())
     }
 
-    fn finish_fill(&self, key: BlockKey, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+    fn finish_fill(&self, key: BlockKey, slot: SlotRef, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
         let _ = now;
         let s = key.shard() as usize;
         let mut ctx = Ctx::default();
-        let filling = |st: &ShardState| st.entries.get(&key).filter(|e| e.fill == DAEMON_FILL && !e.promoting && e.host.is_some()).map(|e| e.parent);
-        let mut st = self.lock(s);
-        let out = match filling(&st) {
-            None => FillOutcome::default(),
-            Some(_) if !ok => {
+        let mut depth = None;
+        let out = loop {
+            let mut st = self.lock(s);
+            if self.end_stale_fill(&mut st, s, key, slot, false, &mut ctx) {
+                break FillOutcome::default();
+            }
+            let Some((old, token)) = self.current_fill(&st, key, slot) else { break FillOutcome::default() };
+            if !ok {
                 let waiters = waiters(&st.entries[&key]);
-                self.abandon_fill(&mut st, s, key, DAEMON_FILL, &mut ctx);
-                FillOutcome { published: false, waiters }
+                self.abandon_fill(&mut st, s, key, token, 0, &mut ctx);
+                break FillOutcome { published: false, waiters };
             }
-            Some(old) => {
-                let mut current = Some(old);
-                if old != parent {
+            if old != parent {
+                let Some(d) = depth else {
+                    // The parent's depth is read without this shard locked,
+                    // then the fill is looked up again.
                     drop(st);
-                    let d = self.depth_of(parent) + 1;
-                    st = self.lock(s);
-                    current = filling(&st);
-                    if current.is_some() {
-                        self.modify(&mut st, s, key, &mut ctx, |e| {
-                            e.parent = parent;
-                            e.depth = d;
-                        });
-                    }
-                }
-                if current.is_some() {
-                    self.publish_fill(&mut st, s, key, DAEMON_FILL, &mut ctx)
-                } else {
-                    FillOutcome::default()
-                }
+                    depth = Some(self.depth_of(parent) + 1);
+                    continue;
+                };
+                self.modify(&mut st, s, key, &mut ctx, |e| {
+                    e.parent = parent;
+                    e.depth = d;
+                });
             }
+            break self.publish_fill(&mut st, s, key, token, &mut ctx);
         };
-        drop(st);
         self.finish(ctx);
         out
     }
 
-    fn retire_fill(&self, key: BlockKey, now: NowMs) -> FillOutcome {
+    fn retire_fill(&self, key: BlockKey, slot: SlotRef, now: NowMs) -> FillOutcome {
         let _ = now;
         let s = key.shard() as usize;
         let mut ctx = Ctx::default();
         let mut st = self.lock(s);
-        let filling = st.entries.get(&key).is_some_and(|e| e.fill == DAEMON_FILL && !e.promoting && e.host.is_some_and(|h| !h.ready));
-        let out = if filling {
+        let out = if self.end_stale_fill(&mut st, s, key, slot, true, &mut ctx) {
+            FillOutcome::default()
+        } else if self.current_fill(&st, key, slot).is_some() {
             let waiters = waiters(&st.entries[&key]);
             let class = self.modify(&mut st, s, key, &mut ctx, |e| {
                 e.fill = NO_FILL;
@@ -1577,6 +1745,8 @@ impl BlockIndex for ShardedIndex {
         let id = (holder, lease);
         let n = keys.len();
         let mut got = vec![(Got::No, 0u32); n];
+        // Class of each key whose hit entered the protected segment.
+        let mut promoted: Vec<Option<u16>> = vec![None; n];
         let mut ctx = Ctx::default();
         let order = by_shard(n, |i| keys[i]);
         self.visit(&order, &mut ctx, |st, s, i, ctx| {
@@ -1585,23 +1755,28 @@ impl BlockIndex for ShardedIndex {
             if e.doomed || e.host.is_none() {
                 return;
             }
-            let class = e.class;
-            let (g, promoted) = self
+            let (g, p) = self
                 .modify(st, s, key, ctx, |e| {
                     e.pins += 1;
                     e.extra().pinners.push(id);
-                    let promoted = e.hit();
+                    let p = e.hit().then_some(e.class);
                     let h = e.host.expect("host copy");
                     let g = if h.ready { Got::Ready(self.host_ref(e.class, h)) } else { Got::Filling };
-                    ((g, e.host_inc), promoted)
+                    ((g, e.host_inc), p)
                 })
                 .expect("entry");
             got[i] = g;
-            if promoted {
-                self.enforce_protected(st, s, class, ctx);
-            }
+            promoted[i] = p;
         });
         let prefix = got.iter().position(|g| matches!(g.0, Got::No)).unwrap_or(n);
+        // The protected segment is bounded only for hits that count, so the
+        // hits beyond the prefix (undone below) never demote anything.
+        let enforce: Vec<(u16, u16)> = {
+            let mut v: Vec<(u16, u16)> = (0..prefix).filter_map(|i| promoted[i].map(|c| (keys[i].shard(), c))).collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
         // Keys pinned beyond a gap are not part of the lease.
         let beyond: Vec<usize> = (prefix..n).filter(|&i| !matches!(got[i].0, Got::No)).collect();
         let order = by_shard(beyond.len(), |j| keys[beyond[j]]);
@@ -1615,6 +1790,11 @@ impl BlockIndex for ShardedIndex {
             });
             self.unpin(st, s, key, Some(id), ctx);
         });
+        for &(s, class) in &enforce {
+            let s = s as usize;
+            let mut st = self.lock(s);
+            self.enforce_protected(&mut st, s, class, &mut ctx);
+        }
         let expires_at = now + ttl;
         if prefix == 0 {
             self.finish(ctx);
@@ -1767,8 +1947,9 @@ impl BlockIndex for ShardedIndex {
             }
         };
         if let Some(keys) = orphaned {
+            // Never handed to the writer: freed at once.
             let owned: Vec<_> = keys.into_iter().map(|k| (k, token)).collect();
-            self.abandon_keys(&owned, &mut ctx);
+            self.abandon_keys(&owned, 0, &mut ctx);
         }
         self.finish(ctx);
         Ok(placed
@@ -1793,16 +1974,24 @@ impl BlockIndex for ShardedIndex {
         };
         self.reservations.fetch_sub(1, Ordering::Relaxed);
         let mut ctx = Ctx::default();
+        // The writer is committing, so it is done with the slots: whatever is
+        // not published is freed at once.
         if r.expires_at <= now {
             let owned: Vec<_> = r.keys.iter().map(|&k| (k, r.token)).collect();
-            self.abandon_keys(&owned, &mut ctx);
+            self.abandon_keys(&owned, 0, &mut ctx);
             self.finish(ctx);
             return Err(IndexError::Expired);
         }
         let mut items = vec![None; r.keys.len()];
         let order = by_shard(r.keys.len(), |i| r.keys[i]);
-        self.visit(&order, &mut ctx, |st, _, i, _| {
+        self.visit(&order, &mut ctx, |st, s, i, ctx| {
             let key = r.keys[i];
+            if st.entries.get(&key).is_some_and(|e| e.fill != r.token) {
+                // A key that has been filled again since: its old slot is
+                // settled here and is not part of the ticket.
+                self.abandon_fill(st, s, key, r.token, 0, ctx);
+                return;
+            }
             items[i] = st.entries.get(&key).filter(|e| e.fill == r.token).and_then(|e| e.host.map(|h| CommitItem { key, parent: e.parent, slot: self.host_ref(e.class, h) }));
         });
         self.finish(ctx);
@@ -1824,7 +2013,7 @@ impl BlockIndex for ShardedIndex {
             if ok.get(i).copied().unwrap_or(false) {
                 done[i] = self.publish_fill(st, s, key, ticket.ticket, ctx).published;
             } else {
-                self.abandon_fill(st, s, key, ticket.ticket, ctx);
+                self.abandon_fill(st, s, key, ticket.ticket, 0, ctx);
             }
         });
         self.finish(ctx);
@@ -1846,7 +2035,7 @@ impl BlockIndex for ShardedIndex {
         self.reservations.fetch_sub(1, Ordering::Relaxed);
         let mut ctx = Ctx::default();
         let owned: Vec<_> = r.keys.iter().map(|&k| (k, r.token)).collect();
-        self.abandon_keys(&owned, &mut ctx);
+        self.abandon_keys(&owned, 0, &mut ctx);
         self.finish(ctx);
         Ok(())
     }
@@ -1953,10 +2142,10 @@ impl BlockIndex for ShardedIndex {
             // Checked under the shard lock: a device taken offline after the
             // allocation has swept, or will sweep, this shard.
             let online = self.slots.classes[cls as usize].disks[d as usize].is_online();
-            let ok = online && st.entries.get(&c.key).is_some_and(|e| e.host_ready() && e.disk.is_none() && e.fill == NO_FILL && !e.doomed && e.class == cls);
+            let ok = online && st.entries.get(&c.key).is_some_and(|e| e.host_ready() && e.disk.is_none() && e.fill == NO_FILL && !e.doomed && !e.writing && e.class == cls);
             if !ok {
                 drop(st);
-                self.free(Deferred { class: cls, disk: Some(d), slot: disk.slot });
+                self.free(Deferred { class: cls, disk: Some(d), slot: disk.slot, until: 0 });
                 continue;
             }
             let dev = self.slots.classes[cls as usize].disks[d as usize].dev;
@@ -1972,25 +2161,54 @@ impl BlockIndex for ShardedIndex {
         out
     }
 
-    fn finish_writeback(&self, key: BlockKey, ok: bool, now: NowMs) {
+    fn finish_writeback(&self, wb: &WriteBack, ok: bool, now: NowMs) {
         let _ = now;
+        let key = wb.key;
         let s = key.shard() as usize;
         let mut ctx = Ctx::default();
         let mut st = self.lock(s);
-        if st.entries.get(&key).is_some_and(|e| e.writing) {
-            self.modify(&mut st, s, key, &mut ctx, |e| {
-                e.writing = false;
-                // The disk copy may have been dropped as damaged meanwhile.
-                if let Some(d) = e.disk.filter(|d| !d.ready) {
-                    if ok {
-                        e.disk = Some(DiskCopy { ready: true, ..d });
-                    } else {
-                        e.disk = None;
-                        e.defer(Some(d.dev_idx), d.slot);
-                    }
+        let mine = |d: &DiskCopy| d.dev == wb.dev && d.slot == wb.disk.slot && d.generation == wb.disk.generation;
+        let exact = |x: &Stale| matches!(*x, Stale::Writeback { dev, slot, generation } if (dev, slot, generation) == (wb.dev, wb.disk.slot, wb.disk.generation));
+        let unknown = |x: &Stale| matches!(*x, Stale::Writeback { slot: UNKNOWN_SLOT, .. });
+        enum Found {
+            Stale,
+            Current,
+            None,
+        }
+        let found = match st.entries.get_mut(&key) {
+            None => Found::None,
+            Some(e) => {
+                if e.take_stale(exact).is_some() {
+                    Found::Stale
+                } else if e.writing && e.disk.is_none_or(|d| mine(&d)) {
+                    // While a write-back runs, the entry's disk copy is its
+                    // own or was dropped.
+                    Found::Current
+                } else if e.take_stale(unknown).is_some() {
+                    Found::Stale
+                } else {
+                    Found::None
                 }
-            });
-            self.unpin(&mut st, s, key, None, &mut ctx);
+            }
+        };
+        match found {
+            Found::Stale => self.unpin(&mut st, s, key, None, &mut ctx),
+            Found::Current => {
+                self.modify(&mut st, s, key, &mut ctx, |e| {
+                    e.writing = false;
+                    // The disk copy may have been dropped as damaged meanwhile.
+                    if let Some(d) = e.disk.filter(|d| !d.ready && mine(d)) {
+                        if ok {
+                            e.disk = Some(DiskCopy { ready: true, ..d });
+                        } else {
+                            e.disk = None;
+                            e.defer(Some(d.dev_idx), d.slot);
+                        }
+                    }
+                });
+                self.unpin(&mut st, s, key, None, &mut ctx);
+            }
+            Found::None => {}
         }
         drop(st);
         self.finish(ctx);
@@ -2012,9 +2230,12 @@ impl BlockIndex for ShardedIndex {
         };
         let n = if other {
             self.modify(&mut st, s, key, &mut ctx, |e| match tier {
+                // A copy being filled belongs to its filler, which reports
+                // its failure itself.
                 CopyTier::Host => {
-                    e.host_inc = e.host_inc.wrapping_add(1);
-                    if let Some(h) = e.host.take() {
+                    if let Some(h) = e.host.filter(|h| h.ready) {
+                        e.host = None;
+                        e.host_inc = e.host_inc.wrapping_add(1);
                         e.defer(None, h.slot);
                     }
                 }
@@ -2114,7 +2335,7 @@ impl BlockIndex for ShardedIndex {
         self.visit(&order, &mut ctx, |st, s, i, ctx| {
             let b = kept[i];
             if st.entries.contains_key(&b.key) {
-                self.free(Deferred { class: c, disk: Some(devix), slot: b.slot });
+                self.free(Deferred { class: c, disk: Some(devix), slot: b.slot, until: 0 });
                 return;
             }
             let mut e = Entry::new(b.parent, c, base + i as u64, NO_FILL);
@@ -2126,7 +2347,7 @@ impl BlockIndex for ShardedIndex {
         Ok(())
     }
 
-    fn close_session(&self, holder: SessionId) {
+    fn close_session(&self, holder: SessionId, now: NowMs) {
         let Some(sess) = self.stripe(holder).remove(&holder) else { return };
         self.leases.fetch_sub(sess.leases.len() as u64, Ordering::Relaxed);
         self.reservations.fetch_sub(sess.res.len() as u64, Ordering::Relaxed);
@@ -2134,7 +2355,7 @@ impl BlockIndex for ShardedIndex {
         let owned: Vec<_> = sess.res.into_values().flat_map(|r| r.keys.into_iter().map(move |k| (k, r.token))).collect();
         let mut ctx = Ctx::default();
         self.unpin_keys(&pins, &mut ctx);
-        self.abandon_keys(&owned, &mut ctx);
+        self.abandon_keys(&owned, self.quarantine_until(now), &mut ctx);
         self.finish(ctx);
     }
 
@@ -2166,7 +2387,8 @@ impl BlockIndex for ShardedIndex {
         r.expired_reservations.sort_unstable();
         let mut ctx = Ctx::default();
         self.unpin_keys(&pins, &mut ctx);
-        self.abandon_keys(&owned, &mut ctx);
+        self.abandon_keys(&owned, self.quarantine_until(now), &mut ctx);
+        self.release_quarantine(now);
         let reaped = self.reap_due_soft_pins(now, &mut ctx);
 
         let (hi, lo) = (self.cfg.high_watermark as f64, self.cfg.low_watermark as f64);
@@ -2254,6 +2476,7 @@ impl BlockIndex for ShardedIndex {
                     disk_used: c.disks.iter().map(|d| d.slots.used()).sum(),
                     disks: c.disks.iter().map(|d| DiskUsage { dev: d.dev, capacity: d.slots.capacity(), used: d.slots.used(), online: d.is_online() }).collect(),
                     retired_slots: m.retired.load(Ordering::Relaxed),
+                    quarantined_slots: m.quarantined.load(Ordering::Relaxed),
                     evicted_host: Evictions { copies: ev(0), last_copies: ev(1) },
                     evicted_disk: Evictions { copies: ev(2), last_copies: ev(3) },
                 }

@@ -69,6 +69,13 @@ fn store_prefix(idx: &dyn BlockIndex, holder: SessionId, rid: u64, blocks: &[(Bl
     slots
 }
 
+impl Stale {
+    /// Pins the operation holds on its entry.
+    fn pins(&self) -> u32 {
+        !matches!(self, Stale::Fill { .. }) as u32
+    }
+}
+
 impl ShardedIndex {
     /// Checks every derived structure against the entries. Call while no
     /// other thread uses the index.
@@ -148,13 +155,22 @@ impl ShardedIndex {
                     };
                     assert!(fresh, "deferred slot used twice");
                 }
-                assert_eq!(e.pins, e.pinners().len() as u32 + e.promoting as u32 + e.writing as u32, "pin count of {k:?}");
+                let stale = e.extra.as_ref().map_or(&[][..], |x| &x.stale[..]);
+                for x in stale {
+                    if let Stale::Fill { class, slot, generation, .. } = *x {
+                        assert!(host_slots[class as usize].insert(slot), "stale fill slot used twice");
+                        assert_eq!(generation, self.slots.classes[class as usize].host.generation(slot), "a stale fill's slot is not reallocated");
+                    }
+                }
+                let stale_pins: u32 = stale.iter().map(Stale::pins).sum();
+                assert_eq!(e.pins, e.pinners().len() as u32 + e.promoting as u32 + e.writing as u32 + stale_pins, "pin count of {k:?}");
                 for &(sid, id) in e.pinners() {
                     *pinned_seen.entry((k, sid, id)).or_default() += 1;
                 }
                 if e.promoting {
-                    assert_eq!(e.fill, DAEMON_FILL);
+                    assert!(is_daemon(e.fill));
                     assert!(e.disk.is_some());
+                    assert!(e.host.is_some_and(|h| !h.ready), "a promotion keeps its host slot");
                 }
                 if e.writing {
                     assert!(e.disk.is_none_or(|d| !d.ready));
@@ -163,10 +179,10 @@ impl ShardedIndex {
                     assert_eq!(e.fill, NO_FILL);
                 }
                 if !e.live() {
-                    assert!(e.pins > 0, "dead entry {k:?} kept without pins");
+                    assert!(e.pins > 0 || e.fill != NO_FILL || e.has_stale(), "dead entry {k:?} kept without pins or writers");
                 }
                 if let Some(x) = &e.extra {
-                    assert!(!(x.pinners.is_empty() && x.deferred.is_empty()));
+                    assert!(!(x.pinners.is_empty() && x.deferred.is_empty() && x.stale.is_empty()));
                     assert!(e.pins > 0 || x.deferred.is_empty(), "deferred slots outlive pins");
                 }
                 all.insert(k, (e.parent, e.live()));
@@ -215,8 +231,13 @@ impl ShardedIndex {
             }
             assert_eq!(*live, n, "live children of {p:?}");
         }
+        for q in self.quarantine.lock().iter() {
+            assert!(host_slots[q.class as usize].insert(q.slot), "quarantined slot in use");
+        }
         for (c, cs) in self.slots.classes.iter().enumerate() {
             let retired = self.classes[c].retired.load(Ordering::Relaxed) as usize;
+            let quarantined = self.quarantine.lock().iter().filter(|q| q.class as usize == c).count();
+            assert_eq!(self.classes[c].quarantined.load(Ordering::Relaxed) as usize, quarantined);
             assert_eq!(cs.host.used() as usize, host_slots[c].len() + retired, "host slots leaked or shared");
             for (d, ds) in cs.disks.iter().enumerate() {
                 assert_eq!(ds.slots.used() as usize, disk_slots[c][d].len(), "disk slots leaked or shared");
@@ -396,7 +417,7 @@ fn writeback_offers_newer_candidates_past_rejected_old_ones() {
     }
     assert_eq!(taken.iter().map(|w| w.key).collect::<Vec<_>>(), vec![hot]);
     assert_eq!(calls, 2);
-    idx.finish_writeback(hot, true, 3);
+    idx.finish_writeback(&taken[0], true, 3);
     idx.check();
 }
 
@@ -404,10 +425,10 @@ fn writeback_offers_newer_candidates_past_rejected_old_ones() {
 fn dead_entries_are_reused_and_old_leases_stay_cut() {
     let idx = ShardedIndex::new(cfg(8, &[]));
     let k = key(1);
-    idx.begin_fills(C, &[(k, BlockKey::NONE)], None, 0).unwrap();
+    let slot = idx.begin_fills(C, &[(k, BlockKey::NONE)], None, 0).unwrap()[0].unwrap();
     let g = idx.acquire(SessionId(2), LeaseId(1), &[k], 1000, 0).unwrap();
     assert_eq!(g.pending, 1);
-    let out = idx.finish_fill(k, BlockKey::NONE, false, 1);
+    let out = idx.finish_fill(k, slot, BlockKey::NONE, false, 1);
     assert_eq!(out.waiters, vec![(SessionId(2), LeaseId(1))]);
     let r = idx.reserve(SessionId(1), ReservationId(1), C, &[(k, BlockKey::NONE)], None, 1000, 2).unwrap();
     assert!(matches!(r[0], ReserveSlot::Reserved(_)), "a dead block can be stored again while a reader holds its old pin");
@@ -430,7 +451,8 @@ fn dropping_a_disk_copy_during_writeback_keeps_pins_balanced() {
     let wb = idx.take_writebacks(4, &mut |_| true, 1);
     assert_eq!(wb.len(), 1);
     assert_eq!(idx.drop_copy(k, CopyTier::Disk, 2), 0, "the host copy keeps the block");
-    idx.finish_writeback(k, true, 3);
+    assert!(idx.take_writebacks(4, &mut |_| true, 2).is_empty(), "not offered again while its write-back runs");
+    idx.finish_writeback(&wb[0], true, 3);
     assert_eq!(idx.total_pins(), 0);
     let s = idx.stats();
     assert_eq!((s.classes[0].disk_used, s.classes[0].host_pinned), (0, 0));
@@ -495,7 +517,7 @@ fn recovery_derives_chain_depths() {
     assert_eq!(idx.held_prefix(&[key(9)]), 0, "a second block claiming the same slot is ignored");
     let p = idx.begin_promotions(&[key(1), key(2), key(3)], None, 8, 0);
     for x in &p {
-        assert!(idx.finish_promotion(x.key, true, 0).published);
+        assert!(idx.finish_promotion(x, true, 0).published);
     }
     let mut depths = Vec::new();
     idx.take_writebacks(8, &mut |c| {
@@ -553,6 +575,10 @@ enum Op {
     StartFill { c: usize, from: usize, len: usize },
     FinishFill { pick: usize, ok: bool },
     Retire { pick: usize },
+    StartPromote { c: usize, len: usize, max: usize },
+    FinishPromote { pick: usize, ok: bool },
+    StartWriteback { max: usize },
+    FinishWriteback { pick: usize, ok: bool },
     Device { dev: u8, online: bool },
     Acquire { c: usize, len: usize, sess: u64, ttl: u32 },
     Release { pick: usize, from: u32 },
@@ -587,6 +613,10 @@ fn ops(full: bool) -> impl Strategy<Value = Vec<Op>> {
         (2, (0u64..800).prop_map(|dt| Op::Tick { dt }).boxed()),
         (1, sess.clone().prop_map(|sess| Op::Close { sess }).boxed()),
         (1, (0..2u8, any::<bool>()).prop_map(|(dev, online)| Op::Device { dev, online }).boxed()),
+        (1, (c.clone(), len.clone(), 1..4usize).prop_map(|(c, len, max)| Op::StartPromote { c, len, max }).boxed()),
+        (1, (0..8usize, any::<bool>()).prop_map(|(pick, ok)| Op::FinishPromote { pick, ok }).boxed()),
+        (1, (1..4usize).prop_map(|max| Op::StartWriteback { max }).boxed()),
+        (1, (0..8usize, any::<bool>()).prop_map(|(pick, ok)| Op::FinishWriteback { pick, ok }).boxed()),
     ];
     if full {
         arms.extend([
@@ -606,7 +636,9 @@ struct Run {
     now: NowMs,
     next: u64,
     pending: Vec<(SessionId, ReservationId)>,
-    fills: Vec<(BlockKey, BlockKey)>,
+    fills: Vec<(BlockKey, BlockKey, SlotRef)>,
+    promotions: Vec<Promotion>,
+    writebacks: Vec<WriteBack>,
     leases: Vec<(SessionId, LeaseId)>,
     /// Latest generation handed out per (tier, device, slot).
     gens: HashMap<(u8, u8, u32), u32>,
@@ -617,7 +649,18 @@ impl Run {
     fn new() -> Self {
         let mut c = cfg(12, &[(0, 10, 1), (1, 10, 2)]);
         c.protected_fraction = 0.3;
-        Run { idx: ShardedIndex::new(c), now: 0, next: 1, pending: Vec::new(), fills: Vec::new(), leases: Vec::new(), gens: HashMap::new(), dir: Directory::new() }
+        Run {
+            idx: ShardedIndex::new(c),
+            now: 0,
+            next: 1,
+            pending: Vec::new(),
+            fills: Vec::new(),
+            promotions: Vec::new(),
+            writebacks: Vec::new(),
+            leases: Vec::new(),
+            gens: HashMap::new(),
+            dir: Directory::new(),
+        }
     }
 
     fn id(&mut self) -> u64 {
@@ -690,7 +733,7 @@ impl Run {
                             self.handed_out(0, 0, *r);
                             let ok = !broken && fail != Some(i);
                             broken |= !ok;
-                            self.idx.finish_fill(b.0, b.1, ok, now);
+                            self.idx.finish_fill(b.0, *r, b.1, ok, now);
                         }
                         None => broken |= self.idx.held_prefix(&[b.0]) == 0,
                     }
@@ -702,7 +745,7 @@ impl Run {
                 for (s, b) in slots.iter().zip(&blocks) {
                     if let Some(r) = s {
                         self.handed_out(0, 0, *r);
-                        self.fills.push(*b);
+                        self.fills.push((b.0, b.1, *r));
                     }
                 }
             }
@@ -710,15 +753,15 @@ impl Run {
                 if self.fills.is_empty() {
                     return;
                 }
-                let (k, p) = self.fills.remove(pick % self.fills.len());
-                self.idx.finish_fill(k, p, ok, now);
+                let (k, p, r) = self.fills.remove(pick % self.fills.len());
+                self.idx.finish_fill(k, r, p, ok, now);
             }
             Op::Retire { pick } => {
                 if self.fills.is_empty() {
                     return;
                 }
-                let (k, _) = self.fills.remove(pick % self.fills.len());
-                assert!(!self.idx.retire_fill(k, now).published);
+                let (k, _, r) = self.fills.remove(pick % self.fills.len());
+                assert!(!self.idx.retire_fill(k, r, now).published);
                 assert!(self.idx.scan(&[k]).is_empty() || self.idx.held_prefix(&[k]) == 1, "a retired fill is never readable");
             }
             Op::Device { dev, online } => {
@@ -772,14 +815,14 @@ impl Run {
                 let p = self.idx.begin_promotions(&keys, numa, max, now);
                 for (j, pr) in p.iter().enumerate() {
                     self.handed_out(0, 0, pr.host);
-                    self.idx.finish_promotion(pr.key, fail != Some(j), now);
+                    self.idx.finish_promotion(pr, fail != Some(j), now);
                 }
             }
             Op::Writeback { max, all, fail } => {
                 let wb = self.idx.take_writebacks(max, &mut |c| all || c.hits >= 1, now);
                 for (j, w) in wb.iter().enumerate() {
                     self.handed_out(1, w.dev, w.disk);
-                    self.idx.finish_writeback(w.key, fail >> (j % 16) & 1 == 0, now);
+                    self.idx.finish_writeback(w, fail >> (j % 16) & 1 == 0, now);
                 }
             }
             Op::Drop { c, i, disk } => {
@@ -790,8 +833,35 @@ impl Run {
                 let r = self.idx.tick(self.now);
                 self.leases.retain(|l| !r.expired_leases.contains(l));
             }
+            Op::StartPromote { c, len, max } => {
+                let p = self.idx.begin_promotions(&Self::chain_keys(c, len), numa, max, now);
+                for pr in p {
+                    self.handed_out(0, 0, pr.host);
+                    self.promotions.push(pr);
+                }
+            }
+            Op::FinishPromote { pick, ok } => {
+                if self.promotions.is_empty() {
+                    return;
+                }
+                let pr = self.promotions.remove(pick % self.promotions.len());
+                self.idx.finish_promotion(&pr, ok, now);
+            }
+            Op::StartWriteback { max } => {
+                for w in self.idx.take_writebacks(max, &mut |_| true, now) {
+                    self.handed_out(1, w.dev, w.disk);
+                    self.writebacks.push(w);
+                }
+            }
+            Op::FinishWriteback { pick, ok } => {
+                if self.writebacks.is_empty() {
+                    return;
+                }
+                let w = self.writebacks.remove(pick % self.writebacks.len());
+                self.idx.finish_writeback(&w, ok, now);
+            }
             Op::Close { sess } => {
-                self.idx.close_session(SessionId(sess));
+                self.idx.close_session(SessionId(sess), now);
                 self.leases.retain(|l| l.0 != SessionId(sess));
                 self.pending.retain(|r| r.0 != SessionId(sess));
             }
@@ -816,11 +886,17 @@ impl Run {
         for (sess, rid) in std::mem::take(&mut self.pending) {
             let _ = self.idx.abort_reservation(sess, rid);
         }
-        for (k, p) in std::mem::take(&mut self.fills) {
-            self.idx.finish_fill(k, p, false, now);
+        for (k, p, r) in std::mem::take(&mut self.fills) {
+            self.idx.finish_fill(k, r, p, false, now);
+        }
+        for pr in std::mem::take(&mut self.promotions) {
+            self.idx.finish_promotion(&pr, false, now);
+        }
+        for w in std::mem::take(&mut self.writebacks) {
+            self.idx.finish_writeback(&w, true, now);
         }
         for s in 1..4 {
-            self.idx.close_session(SessionId(s));
+            self.idx.close_session(SessionId(s), now);
         }
         self.idx.check();
         assert_eq!(self.idx.total_pins(), 0, "pins leaked");
@@ -908,12 +984,12 @@ fn worker(idx: &ShardedIndex, t: u64, iters: usize, clock: &AtomicU64, chains: u
             10..=11 => idx.touch(&keys, now),
             12 => {
                 for p in idx.begin_promotions(&keys, numa, 4, now) {
-                    idx.finish_promotion(p.key, rng.below(10) != 0, now);
+                    idx.finish_promotion(&p, rng.below(10) != 0, now);
                 }
             }
             13..=14 => {
                 for w in idx.take_writebacks(4, &mut |_| true, now) {
-                    idx.finish_writeback(w.key, rng.below(10) != 0, now);
+                    idx.finish_writeback(&w, rng.below(10) != 0, now);
                 }
             }
             15 => {
@@ -921,8 +997,8 @@ fn worker(idx: &ShardedIndex, t: u64, iters: usize, clock: &AtomicU64, chains: u
                 let run = &blocks[from..];
                 if let Ok(slots) = idx.begin_fills(C, run, numa, now) {
                     for (s, b) in slots.iter().zip(run) {
-                        if s.is_some() {
-                            idx.finish_fill(b.0, b.1, rng.below(10) != 0, now);
+                        if let Some(s) = s {
+                            idx.finish_fill(b.0, *s, b.1, rng.below(10) != 0, now);
                         }
                     }
                 }
@@ -979,7 +1055,7 @@ fn concurrent_operations_keep_the_index_consistent() {
     dir.matches_snapshots(&*idx);
     idx.check();
     for t in 0..8 {
-        idx.close_session(SessionId(t + 1));
+        idx.close_session(SessionId(t + 1), u64::MAX / 4);
     }
     idx.tick(u64::MAX / 2);
     idx.check();
@@ -1180,7 +1256,8 @@ fn a_fill_lost_to_a_concurrent_caller_scans_as_filling() {
         let owned: usize = results.iter().map(|(got, _)| got.iter().filter(|s| s.is_some()).count()).sum();
         assert_eq!(owned, keys.len(), "round {round}: every key is filled by exactly one caller");
         for (i, k) in keys.iter().enumerate() {
-            idx.finish_fill(*k, blocks[i].1, false, 2);
+            let slot = results.iter().find_map(|(got, _)| got[i]).expect("filled by one caller");
+            idx.finish_fill(*k, slot, blocks[i].1, false, 2);
         }
     }
 }

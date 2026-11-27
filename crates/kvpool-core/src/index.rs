@@ -45,12 +45,28 @@
 //! damaged copy), its whole held subtree becomes unreachable and is reclaimed
 //! with it, so chains never have holes.
 //!
+//! # Slots owned by writers
+//!
+//! A slot handed to a writer (a reservation, a remote fill, the host slot of
+//! a promotion, the disk slot of a write-back) stays allocated until that
+//! writer reports back, whatever happens to the block meanwhile: a block
+//! doomed while it is being filled stays (invisible) until its filler
+//! finishes, and a dead entry revived by a new fill keeps the old filler's
+//! slot aside for it. Every completion names the slot it was handed
+//! ([`SlotRef`]: slot and generation), so a late completion of an earlier
+//! fill, promotion or write-back of the same key only ends that operation and
+//! never publishes, frees or retires the current one.
+//!
 //! # Lost slots and devices
 //!
 //! A remote fill whose destination may still be written by the transport
 //! (an RDMA request whose release failed) is ended with
 //! [`BlockIndex::retire_fill`]: readers see a failed fill, and the slot is
-//! retired, never handed out again. A disk device taken out of service with
+//! retired, never handed out again. A reservation abandoned without a commit
+//! (its TTL expired, or its session closed) may still be written by a worker
+//! the daemon cannot see (a GPU copy in flight), so its slots are
+//! *quarantined*: kept allocated for [`IndexConfig::quarantine_ms`] and only
+//! then freed (by `tick`). A disk device taken out of service with
 //! [`BlockIndex::set_device_online`] receives no new copies and its copies
 //! are treated as damaged.
 
@@ -89,6 +105,15 @@ pub struct IndexConfig {
     pub max_ttl_ms: u32,
     /// Flips buffered per shard before the shard reports overflow.
     pub flip_backlog: usize,
+    /// How long the slots of a reservation abandoned without a commit stay
+    /// allocated before they are freed; longer than any worker store may
+    /// take.
+    #[serde(default = "default_quarantine_ms")]
+    pub quarantine_ms: u32,
+}
+
+fn default_quarantine_ms() -> u32 {
+    30_000
 }
 
 impl Default for IndexConfig {
@@ -100,6 +125,7 @@ impl Default for IndexConfig {
             protected_fraction: 0.8,
             max_ttl_ms: 600_000,
             flip_backlog: 1 << 16,
+            quarantine_ms: default_quarantine_ms(),
         }
     }
 }
@@ -337,6 +363,9 @@ pub struct ClassStats {
     pub disks: Vec<DiskUsage>,
     /// Host slots permanently out of service ([`BlockIndex::retire_fill`]).
     pub retired_slots: u32,
+    /// Host slots of abandoned reservations waiting out the quarantine
+    /// (counted in `host_used`).
+    pub quarantined_slots: u32,
     /// Copies evicted from each tier (on demand and by `tick`).
     pub evicted_host: Evictions,
     pub evicted_disk: Evictions,
@@ -394,9 +423,11 @@ pub trait BlockIndex: Send + Sync {
     /// promotion is a `DAEMON` fill; leases may pin it while it runs.
     fn begin_promotions(&self, keys: &[BlockKey], numa: Option<u16>, max: usize, now: NowMs) -> Vec<Promotion>;
 
-    /// Completes a promotion. A failed read means the disk copy is unusable:
-    /// both copies are dropped (and the block's subtree reclaimed).
-    fn finish_promotion(&self, key: BlockKey, ok: bool, now: NowMs) -> FillOutcome;
+    /// Completes a promotion `begin_promotions` returned. A failed read
+    /// means the disk copy is unusable: both copies are dropped (and the
+    /// block's subtree reclaimed). A promotion overtaken by a new life of its
+    /// key (the block was doomed and stored again) only releases its pin.
+    fn finish_promotion(&self, promotion: &Promotion, ok: bool, now: NowMs) -> FillOutcome;
 
     // ---- remote fills --------------------------------------------------
 
@@ -405,18 +436,21 @@ pub trait BlockIndex: Send + Sync {
     /// pull from a peer. Present blocks and blocks without space get `None`.
     fn begin_fills(&self, class: ClassId, blocks: &[(BlockKey, BlockKey)], numa: Option<u16>, now: NowMs) -> Result<Vec<Option<SlotRef>>, IndexError>;
 
-    /// Completes a remote fill. `parent` is the canonical parent read from
-    /// the verified slot header (a pull may start mid-chain).
-    fn finish_fill(&self, key: BlockKey, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome;
+    /// Completes the remote fill of `key` into `slot` (as returned by
+    /// `begin_fills`). `parent` is the canonical parent read from the
+    /// verified slot header (a pull may start mid-chain). A fill that is not
+    /// the key's current one (it was doomed and the key filled again) is
+    /// never published; its slot is freed.
+    fn finish_fill(&self, key: BlockKey, slot: SlotRef, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome;
 
     /// Ends a remote fill whose host slot may still be written behind the
     /// index's back (an RDMA request whose release failed). Readers see a
     /// failed fill: the block is not published and the returned waiters'
     /// leases are cut at it. The slot is retired instead of freed: it stays
     /// allocated (and counted in `host_used`) for the rest of the process
-    /// and is never handed out again. Keys that are not a remote fill in
-    /// progress are left alone (empty outcome).
-    fn retire_fill(&self, key: BlockKey, now: NowMs) -> FillOutcome;
+    /// and is never handed out again. Only the remote fill of `key` into
+    /// `slot` is retired; anything else is left alone (empty outcome).
+    fn retire_fill(&self, key: BlockKey, slot: SlotRef, now: NowMs) -> FillOutcome;
 
     // ---- read leases ---------------------------------------------------
 
@@ -461,7 +495,8 @@ pub trait BlockIndex: Send + Sync {
     /// waiting on any of the ticket's blocks.
     fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> PublishOutcome;
 
-    /// Frees every slot of a reservation.
+    /// Frees every slot of a reservation (the writer reports it is done with
+    /// them: a commit without `ok`).
     fn abort_reservation(&self, holder: SessionId, reservation: ReservationId) -> Result<(), IndexError>;
 
     // ---- recency and soft pins -----------------------------------------
@@ -481,9 +516,11 @@ pub trait BlockIndex: Send + Sync {
     /// and are offered again by later calls.
     fn take_writebacks(&self, max: usize, admit: &mut dyn FnMut(&WritebackCandidate) -> bool, now: NowMs) -> Vec<WriteBack>;
 
-    /// Completes a write-back; on failure the disk slot is freed and the
-    /// block stays a candidate.
-    fn finish_writeback(&self, key: BlockKey, ok: bool, now: NowMs);
+    /// Completes a write-back `take_writebacks` returned; on failure the
+    /// disk slot is freed and the block stays a candidate. A block is not
+    /// offered again while its write-back runs. A write-back overtaken by a
+    /// new life of its key only releases its pin and slots.
+    fn finish_writeback(&self, writeback: &WriteBack, ok: bool, now: NowMs);
 
     // ---- damage, recovery, sessions, maintenance -----------------------
 
@@ -508,11 +545,14 @@ pub trait BlockIndex: Send + Sync {
     /// serving; `generations` is the generation of every slot of the file.
     fn recover(&self, class: ClassId, dev: u8, blocks: Vec<RecoveredBlock>, generations: Vec<u32>) -> Result<(), IndexError>;
 
-    /// Drops every pin, lease and reservation of `holder`.
-    fn close_session(&self, holder: SessionId);
+    /// Drops every pin, lease and reservation of `holder`; the slots of its
+    /// reservations are quarantined.
+    fn close_session(&self, holder: SessionId, now: NowMs);
 
-    /// Reaps expired leases, reservations and soft pins, and evicts down to
-    /// the low watermark where usage exceeds the high watermark.
+    /// Reaps expired leases, reservations (quarantining their slots) and
+    /// soft pins, frees quarantined slots whose quarantine is over, and
+    /// evicts down to the low watermark where usage exceeds the high
+    /// watermark.
     fn tick(&self, now: NowMs) -> TickReport;
 
     // ---- directory -----------------------------------------------------

@@ -461,7 +461,7 @@ fn serve_conn(mut s: TcpStream, pool: Arc<FakePool>, plane: Arc<NetPlane>, sinks
             break;
         }
     }
-    pool.index.close_session(session);
+    pool.index.close_session(session, pool.now_ms());
     plane.close_session(session);
     for id in subs {
         plane.unsubscribe(id);
@@ -882,7 +882,7 @@ fn source_leases_pin_ready_keys_until_release_or_ttl() {
     // Closing the session forgets its leases.
     let _ = a.plane.handle_peer(s, DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(4), keys, ttl_ms: 1_000 }));
     assert_eq!(a.plane.source.live_leases(), 1);
-    a.pool.index.close_session(s);
+    a.pool.index.close_session(s, a.pool.now_ms());
     a.plane.close_session(s);
     assert_eq!(a.plane.source.live_leases(), 0);
     assert_eq!(a.pool.index.stats().leases, 0);

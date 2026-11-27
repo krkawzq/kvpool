@@ -16,11 +16,25 @@ use crate::index::*;
 use crate::key::{BlockKey, SHARDS};
 use crate::types::{ClassId, LeaseId, ReservationId, SessionId};
 
+/// Who owns a host copy being filled. A daemon fill (promotion or remote
+/// pull) is named by the host slot it was handed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Filler {
-    Daemon,
+    Daemon(SlotRef),
     Writer(SessionId, ReservationId),
     Ticket(u64),
+}
+
+/// An operation an earlier life of a revived entry has not finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stale {
+    /// A fill and its host slot, which the filler owns until it reports.
+    Fill(Filler, SlotRef),
+    /// A promotion's pin (its host slot is deferred).
+    Promotion(SlotRef),
+    /// A write-back's pin on device `dev` (its slots are deferred); `None`
+    /// when its disk copy had been dropped before the revival.
+    Writeback(u8, Option<SlotRef>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -54,8 +68,10 @@ struct Entry {
     promoting: bool,
     /// A write-back holds a pin until `finish_writeback`.
     writing: bool,
-    /// Slots of dropped copies that readers may still be reading.
-    deferred: Vec<(Option<u8>, SlotRef)>,
+    /// Slots of dropped copies that readers may still be reading, with the
+    /// end of their quarantine (0 for none) once released.
+    deferred: Vec<(Option<u8>, SlotRef, NowMs)>,
+    stale: Vec<Stale>,
 }
 
 impl Entry {
@@ -67,6 +83,16 @@ impl Entry {
     /// are reused by the next fill of their key.
     fn live(&self) -> bool {
         !self.doomed && (self.host.is_some() || self.disk.is_some() || self.filler.is_some())
+    }
+
+    /// A writer still owns one of the entry's slots.
+    fn owned(&self) -> bool {
+        self.filler.is_some() || self.stale.iter().any(|x| matches!(x, Stale::Fill(..)))
+    }
+
+    fn take_stale(&mut self, pick: impl Fn(&Stale) -> bool) -> Option<Stale> {
+        let i = self.stale.iter().position(pick)?;
+        Some(self.stale.remove(i))
     }
 }
 
@@ -133,6 +159,7 @@ struct Class {
     online: Vec<bool>,
     credit: Vec<i64>,
     retired: u32,
+    quarantined: u32,
     /// Host copies, host last copies, disk copies, disk last copies.
     evicted: [u64; 4],
 }
@@ -168,6 +195,8 @@ struct Inner {
     evicted_last: u64,
     evicted_host: u64,
     reclaimed: u64,
+    /// Quarantined host slots and when they are freed.
+    quarantine: Vec<(NowMs, SlotRef)>,
 }
 
 pub struct ReferenceIndex {
@@ -185,7 +214,7 @@ impl ReferenceIndex {
                 let disks = c.disks.iter().map(|d| (*d, Slots::new(&[(0, 0, d.nslots)]))).collect::<Vec<_>>();
                 let credit = vec![0; disks.len()];
                 let online = vec![true; disks.len()];
-                (c.id, Class { host, disks, online, credit, retired: 0, evicted: [0; 4] })
+                (c.id, Class { host, disks, online, credit, retired: 0, quarantined: 0, evicted: [0; 4] })
             })
             .collect();
         let n = SHARDS as usize;
@@ -206,6 +235,7 @@ impl ReferenceIndex {
                 evicted_last: 0,
                 evicted_host: 0,
                 reclaimed: 0,
+                quarantine: Vec::new(),
             }),
             notify: Mutex::new(None),
         }
@@ -294,6 +324,7 @@ impl Inner {
                 promoting: false,
                 writing: false,
                 deferred: Vec::new(),
+                stale: Vec::new(),
             },
         );
         if parent != BlockKey::NONE {
@@ -321,12 +352,25 @@ impl Inner {
         }
         let depth = self.entries.get(&parent).map_or(1, |p| p.depth + 1);
         self.mutate(key, |e| {
+            let old = e.filler.take();
             if let Some(h) = e.host.take() {
-                e.deferred.push((None, h.slot));
+                match old {
+                    Some(f) if !e.promoting => e.stale.push(Stale::Fill(f, h.slot)),
+                    _ => e.deferred.push((None, h.slot, 0)),
+                }
+                if e.promoting {
+                    e.stale.push(Stale::Promotion(h.slot));
+                }
+            }
+            if e.writing {
+                let disk = e.disk.filter(|d| !d.ready);
+                e.stale.push(Stale::Writeback(disk.map_or(0, |d| d.dev), disk.map(|d| d.slot)));
             }
             if let Some(d) = e.disk.take() {
-                e.deferred.push((Some(d.dev), d.slot));
+                e.deferred.push((Some(d.dev), d.slot, 0));
             }
+            e.promoting = false;
+            e.writing = false;
             e.parent = parent;
             e.class = class;
             e.tick = tick;
@@ -342,9 +386,14 @@ impl Inner {
         self.entries.get(key).is_some_and(Entry::live)
     }
 
-    fn free_slot(&mut self, dev: Option<u8>, slot: SlotRef) {
+    /// Frees a slot, or quarantines a host slot until `until` when non-zero.
+    fn free_slot(&mut self, dev: Option<u8>, slot: SlotRef, until: NowMs) {
         let c = self.classes.get_mut(&slot.class).expect("class");
         match dev {
+            None if until != 0 => {
+                c.quarantined += 1;
+                self.quarantine.push((until, slot));
+            }
             None => c.host.release(slot.slot),
             Some(d) => {
                 let i = c.disks.iter().position(|(cfg, _)| cfg.dev == d).expect("device");
@@ -362,14 +411,15 @@ impl Inner {
         if was_held {
             self.flip(key, e.parent, false);
         }
+        debug_assert!(!e.owned());
         if let Some(h) = e.host {
-            self.free_slot(None, h.slot);
+            self.free_slot(None, h.slot, 0);
         }
         if let Some(d) = e.disk {
-            self.free_slot(Some(d.dev), d.slot);
+            self.free_slot(Some(d.dev), d.slot, 0);
         }
-        for (dev, s) in e.deferred {
-            self.free_slot(dev, s);
+        for (dev, s, until) in e.deferred {
+            self.free_slot(dev, s, until);
         }
         if let Some(set) = self.children.get_mut(&e.parent) {
             set.remove(&key);
@@ -382,12 +432,12 @@ impl Inner {
     fn maybe_remove(&mut self, key: BlockKey) {
         if let Some(e) = self.entries.get(&key) {
             let empty = e.host.is_none() && e.disk.is_none();
-            if e.pins == 0 && (e.doomed || empty) {
+            if e.pins == 0 && !e.owned() && (e.doomed || empty) {
                 self.remove(key);
             } else if e.pins == 0 && !e.deferred.is_empty() {
                 let deferred = std::mem::take(&mut self.entries.get_mut(&key).unwrap().deferred);
-                for (dev, s) in deferred {
-                    self.free_slot(dev, s);
+                for (dev, s, until) in deferred {
+                    self.free_slot(dev, s, until);
                 }
             }
         }
@@ -470,7 +520,7 @@ impl Inner {
         } else {
             self.evicted_host += 1;
             let h = self.entries.get_mut(&key).unwrap().host.take().unwrap();
-            self.free_slot(None, h.slot);
+            self.free_slot(None, h.slot, 0);
         }
         true
     }
@@ -485,7 +535,7 @@ impl Inner {
             self.remove(key);
         } else {
             let d = self.entries.get_mut(&key).unwrap().disk.take().unwrap();
-            self.free_slot(Some(d.dev), d.slot);
+            self.free_slot(Some(d.dev), d.slot, 0);
         }
         true
     }
@@ -551,18 +601,32 @@ impl Inner {
         }
     }
 
-    fn end_reservation(&mut self, id: (SessionId, ReservationId)) -> bool {
+    /// Ends a reservation; its slots are quarantined until `until` when
+    /// non-zero.
+    fn end_reservation(&mut self, id: (SessionId, ReservationId), until: NowMs) -> bool {
         let Some(r) = self.reservations.remove(&id) else { return false };
         for k in r.keys {
-            self.abandon_fill(k, Filler::Writer(id.0, id.1));
+            self.abandon_fill(k, Filler::Writer(id.0, id.1), until);
         }
         true
     }
 
-    /// Frees a host copy that `filler` was filling.
-    fn abandon_fill(&mut self, key: BlockKey, filler: Filler) {
-        let Some(e) = self.entries.get(&key) else { return };
+    fn quarantine_until(&self, now: NowMs) -> NowMs {
+        match self.cfg.quarantine_ms {
+            0 => 0,
+            q => now.saturating_add(q as u64).max(1),
+        }
+    }
+
+    /// Frees a host copy that `filler` was filling (quarantined until
+    /// `until` when non-zero), or the slot of a stale fill of `filler`.
+    fn abandon_fill(&mut self, key: BlockKey, filler: Filler, until: NowMs) {
+        let Some(e) = self.entries.get_mut(&key) else { return };
         if e.filler != Some(filler) {
+            if let Some(Stale::Fill(_, slot)) = e.take_stale(|x| matches!(x, Stale::Fill(f, _) if *f == filler)) {
+                self.free_slot(None, slot, until);
+                self.maybe_remove(key);
+            }
             return;
         }
         self.cut_leases(key);
@@ -570,9 +634,9 @@ impl Inner {
         e.filler = None;
         if let Some(h) = e.host.take() {
             if e.pins == 0 {
-                self.free_slot(None, h.slot);
+                self.free_slot(None, h.slot, until);
             } else {
-                e.deferred.push((None, h.slot));
+                e.deferred.push((None, h.slot, until));
             }
         }
         self.maybe_remove(key);
@@ -580,11 +644,8 @@ impl Inner {
 
     fn publish_fill(&mut self, key: BlockKey, filler: Filler, now: NowMs) -> FillOutcome {
         let Some(e) = self.entries.get(&key) else { return FillOutcome::default() };
-        if e.filler != Some(filler) {
-            return FillOutcome::default();
-        }
-        if e.doomed {
-            self.abandon_fill(key, filler);
+        if e.filler != Some(filler) || e.doomed {
+            self.abandon_fill(key, filler, 0);
             return FillOutcome::default();
         }
         let _ = now;
@@ -636,7 +697,7 @@ impl BlockIndex for ReferenceIndex {
                 let Some(host) = g.alloc_host(class, numa, now) else { break };
                 let e = g.entries.get_mut(&key).unwrap();
                 e.host = Some(HostCopy { slot: host, ready: false });
-                e.filler = Some(Filler::Daemon);
+                e.filler = Some(Filler::Daemon(host));
                 e.pins += 1;
                 e.promoting = true;
                 out.push(Promotion { key, dev: d.dev, disk: d.slot, host, verify });
@@ -645,23 +706,30 @@ impl BlockIndex for ReferenceIndex {
         })
     }
 
-    fn finish_promotion(&self, key: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+    fn finish_promotion(&self, p: &Promotion, ok: bool, now: NowMs) -> FillOutcome {
+        let key = p.key;
         self.with(|g| {
-            match g.entries.get_mut(&key) {
-                Some(e) if e.promoting => e.promoting = false,
-                _ => return FillOutcome::default(),
+            let Some(e) = g.entries.get_mut(&key) else { return FillOutcome::default() };
+            if e.take_stale(|x| *x == Stale::Promotion(p.host)).is_some() {
+                g.unpin(key);
+                return FillOutcome::default();
             }
+            if !(e.promoting && e.host.is_some_and(|h| h.slot == p.host)) {
+                return FillOutcome::default();
+            }
+            e.promoting = false;
+            let filler = Filler::Daemon(p.host);
             let out = if ok {
                 if let Some(d) = g.entries.get_mut(&key).unwrap().disk.as_mut() {
                     d.trusted = true;
                 }
-                g.publish_fill(key, Filler::Daemon, now)
+                g.publish_fill(key, filler, now)
             } else {
                 let waiters = g.waiters(key);
-                g.abandon_fill(key, Filler::Daemon);
+                g.abandon_fill(key, filler, 0);
                 g.mutate(key, |e| {
                     if let Some(d) = e.disk.take() {
-                        e.deferred.push((Some(d.dev), d.slot));
+                        e.deferred.push((Some(d.dev), d.slot, 0));
                     }
                 });
                 g.doom(key);
@@ -691,17 +759,23 @@ impl BlockIndex for ReferenceIndex {
                 g.place(key, parent, class, base + (blocks.len() - 1 - i) as u64);
                 let e = g.entries.get_mut(&key).unwrap();
                 e.host = Some(HostCopy { slot, ready: false });
-                e.filler = Some(Filler::Daemon);
+                e.filler = Some(Filler::Daemon(slot));
                 out.push(Some(slot));
             }
             Ok(out)
         })
     }
 
-    fn retire_fill(&self, key: BlockKey, now: NowMs) -> FillOutcome {
+    fn retire_fill(&self, key: BlockKey, slot: SlotRef, now: NowMs) -> FillOutcome {
         let _ = now;
         self.with(|g| {
-            let fill = g.entries.get(&key).is_some_and(|e| e.filler == Some(Filler::Daemon) && !e.promoting && e.host.is_some_and(|h| !h.ready));
+            let Some(e) = g.entries.get_mut(&key) else { return FillOutcome::default() };
+            if e.take_stale(|x| *x == Stale::Fill(Filler::Daemon(slot), slot)).is_some() {
+                g.classes.get_mut(&slot.class).expect("class").retired += 1;
+                g.maybe_remove(key);
+                return FillOutcome::default();
+            }
+            let fill = e.filler == Some(Filler::Daemon(slot)) && !e.promoting && e.host.is_some_and(|h| !h.ready);
             if !fill {
                 return FillOutcome::default();
             }
@@ -717,15 +791,21 @@ impl BlockIndex for ReferenceIndex {
         })
     }
 
-    fn finish_fill(&self, key: BlockKey, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+    fn finish_fill(&self, key: BlockKey, slot: SlotRef, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
         self.with(|g| {
-            let fill = g.entries.get(&key).is_some_and(|e| e.filler == Some(Filler::Daemon) && !e.promoting);
-            if !fill {
+            let Some(e) = g.entries.get_mut(&key) else { return FillOutcome::default() };
+            if e.take_stale(|x| *x == Stale::Fill(Filler::Daemon(slot), slot)).is_some() {
+                g.free_slot(None, slot, 0);
+                g.maybe_remove(key);
+                return FillOutcome::default();
+            }
+            let filler = Filler::Daemon(slot);
+            if !(e.filler == Some(filler) && !e.promoting) {
                 return FillOutcome::default();
             }
             if !ok {
                 let waiters = g.waiters(key);
-                g.abandon_fill(key, Filler::Daemon);
+                g.abandon_fill(key, filler, 0);
                 return FillOutcome { published: false, waiters };
             }
             let old = g.entries[&key].parent;
@@ -741,7 +821,7 @@ impl BlockIndex for ReferenceIndex {
                 e.parent = parent;
                 e.depth = depth;
             }
-            g.publish_fill(key, Filler::Daemon, now)
+            g.publish_fill(key, filler, now)
         })
     }
 
@@ -865,8 +945,9 @@ impl BlockIndex for ReferenceIndex {
         self.with(|g| {
             let id = (holder, reservation);
             let r = g.reservations.get(&id).ok_or(IndexError::Gone)?;
+            // The writer is committing: it is done with the slots.
             if r.expires_at <= now {
-                g.end_reservation(id);
+                g.end_reservation(id, 0);
                 return Err(IndexError::Expired);
             }
             let r = g.reservations.remove(&id).unwrap();
@@ -876,6 +957,8 @@ impl BlockIndex for ReferenceIndex {
             for key in r.keys {
                 let Some(e) = g.entries.get_mut(&key) else { continue };
                 if e.filler != Some(Filler::Writer(holder, reservation)) {
+                    // Filled again since: the old slot is settled here.
+                    g.abandon_fill(key, Filler::Writer(holder, reservation), 0);
                     continue;
                 }
                 e.filler = Some(Filler::Ticket(ticket));
@@ -899,7 +982,7 @@ impl BlockIndex for ReferenceIndex {
                         published.push(item.key);
                     }
                 } else {
-                    g.abandon_fill(item.key, filler);
+                    g.abandon_fill(item.key, filler, 0);
                 }
             }
             waiters.sort();
@@ -909,7 +992,7 @@ impl BlockIndex for ReferenceIndex {
     }
 
     fn abort_reservation(&self, holder: SessionId, reservation: ReservationId) -> Result<(), IndexError> {
-        self.with(|g| if g.end_reservation((holder, reservation)) { Ok(()) } else { Err(IndexError::Gone) })
+        self.with(|g| if g.end_reservation((holder, reservation), 0) { Ok(()) } else { Err(IndexError::Gone) })
     }
 
     fn touch(&self, keys: &[BlockKey], _now: NowMs) {
@@ -949,7 +1032,7 @@ impl BlockIndex for ReferenceIndex {
                 .entries
                 .iter()
                 .filter(|(_, e)| {
-                    e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed && g.classes[&e.class].online.contains(&true)
+                    e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed && !e.writing && g.classes[&e.class].online.contains(&true)
                 })
                 .map(|(k, e)| {
                     let c = &g.classes[&e.class].host;
@@ -978,13 +1061,13 @@ impl BlockIndex for ReferenceIndex {
         self.with(|g| {
             let mut out = Vec::new();
             for c in admitted {
-                let ok = g.entries.get(&c.key).is_some_and(|e| e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed);
+                let ok = g.entries.get(&c.key).is_some_and(|e| e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed && !e.writing);
                 if !ok {
                     continue;
                 }
                 let Some((dev, disk)) = g.alloc_disk(c.class, now) else { break };
                 let Some(e) = g.entries.get_mut(&c.key) else {
-                    g.free_slot(Some(dev), disk);
+                    g.free_slot(Some(dev), disk, 0);
                     continue;
                 };
                 e.disk = Some(DiskCopy { dev, slot: disk, ready: false, trusted: true });
@@ -996,10 +1079,22 @@ impl BlockIndex for ReferenceIndex {
         })
     }
 
-    fn finish_writeback(&self, key: BlockKey, ok: bool, now: NowMs) {
+    fn finish_writeback(&self, wb: &WriteBack, ok: bool, now: NowMs) {
         let _ = now;
+        let key = wb.key;
         self.with(|g| {
-            if !g.entries.get(&key).is_some_and(|e| e.writing) {
+            let Some(e) = g.entries.get_mut(&key) else { return };
+            let mine = |d: &DiskCopy| d.dev == wb.dev && d.slot == wb.disk;
+            if e.take_stale(|x| *x == Stale::Writeback(wb.dev, Some(wb.disk))).is_some() {
+                g.unpin(key);
+                return;
+            }
+            // While a write-back runs, the entry's disk copy is its own or
+            // was dropped.
+            if !(e.writing && e.disk.is_none_or(|d| mine(&d))) {
+                if e.take_stale(|x| matches!(x, Stale::Writeback(_, None))).is_some() {
+                    g.unpin(key);
+                }
                 return;
             }
             g.mutate(key, |e| {
@@ -1010,7 +1105,7 @@ impl BlockIndex for ReferenceIndex {
                         e.disk = Some(DiskCopy { ready: true, ..d });
                     } else {
                         e.disk = None;
-                        e.deferred.push((Some(d.dev), d.slot));
+                        e.deferred.push((Some(d.dev), d.slot, 0));
                     }
                 }
             });
@@ -1030,16 +1125,21 @@ impl BlockIndex for ReferenceIndex {
                 CopyTier::Disk => e.host.is_some_and(|h| h.ready),
             };
             if other_ready {
-                if tier == CopyTier::Host {
+                if tier == CopyTier::Host && e.host.is_some_and(|h| h.ready) {
                     g.cut_leases(key);
                 }
                 let e = g.entries.get_mut(&key).unwrap();
+                // A copy being filled belongs to its filler.
                 let dropped = match tier {
-                    CopyTier::Host => e.host.take().map(|h| (None, h.slot)),
-                    CopyTier::Disk => e.disk.take().map(|d| (Some(d.dev), d.slot)),
+                    CopyTier::Host => e.host.filter(|h| h.ready).map(|h| (None, h.slot)),
+                    CopyTier::Disk => e.disk.map(|d| (Some(d.dev), d.slot)),
                 };
-                if let Some(d) = dropped {
-                    e.deferred.push(d);
+                if let Some((dev, slot)) = dropped {
+                    match tier {
+                        CopyTier::Host => e.host = None,
+                        CopyTier::Disk => e.disk = None,
+                    }
+                    e.deferred.push((dev, slot, 0));
                 }
                 g.maybe_remove(key);
                 return 0;
@@ -1068,7 +1168,7 @@ impl BlockIndex for ReferenceIndex {
                 if e.host.is_some_and(|h| h.ready) {
                     let e = g.entries.get_mut(&k).unwrap();
                     if let Some(d) = e.disk.take() {
-                        e.deferred.push((Some(d.dev), d.slot));
+                        e.deferred.push((Some(d.dev), d.slot, 0));
                     }
                     g.maybe_remove(k);
                 } else {
@@ -1106,15 +1206,16 @@ impl BlockIndex for ReferenceIndex {
         })
     }
 
-    fn close_session(&self, holder: SessionId) {
+    fn close_session(&self, holder: SessionId, now: NowMs) {
         self.with(|g| {
+            let until = g.quarantine_until(now);
             let leases: Vec<_> = g.leases.keys().filter(|(s, _)| *s == holder).copied().collect();
             for id in leases {
                 g.end_lease(id);
             }
             let res: Vec<_> = g.reservations.keys().filter(|(s, _)| *s == holder).copied().collect();
             for id in res {
-                g.end_reservation(id);
+                g.end_reservation(id, until);
             }
         })
     }
@@ -1130,10 +1231,18 @@ impl BlockIndex for ReferenceIndex {
             r.expired_leases = expired;
             let mut expired: Vec<_> = g.reservations.iter().filter(|(_, x)| x.expires_at <= now).map(|(id, _)| *id).collect();
             expired.sort();
+            let until = g.quarantine_until(now);
             for id in &expired {
-                g.end_reservation(*id);
+                g.end_reservation(*id, until);
             }
             r.expired_reservations = expired;
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut g.quarantine).into_iter().partition(|q| q.0 <= now);
+            g.quarantine = keep;
+            for (_, slot) in due {
+                let c = g.classes.get_mut(&slot.class).expect("class");
+                c.quarantined -= 1;
+                c.host.release(slot.slot);
+            }
             for e in g.entries.values_mut() {
                 if e.soft_until != 0 && e.soft_until <= now {
                     e.soft_until = 0;
@@ -1228,6 +1337,7 @@ impl BlockIndex for ReferenceIndex {
                         disk_used: c.disks.iter().map(|(_, s)| s.used).sum(),
                         disks: c.disks.iter().zip(&c.online).map(|((d, s), &online)| DiskUsage { dev: d.dev, capacity: s.capacity, used: s.used, online }).collect(),
                         retired_slots: c.retired,
+                        quarantined_slots: c.quarantined,
                         evicted_host: Evictions { copies: c.evicted[0], last_copies: c.evicted[1] },
                         evicted_disk: Evictions { copies: c.evicted[2], last_copies: c.evicted[3] },
                     }

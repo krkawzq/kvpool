@@ -31,6 +31,7 @@
 | `kvpool_daemon_evictions_total` | counter | `class`, `tier`(`host`/`disk`), `kind`(`copy`/`last_copy`) | 驱逐的副本（`copy`：块仍有另一副本；`last_copy`：块不再被持有） | C1（读 `ClassStats.evicted_host/evicted_disk`） |
 | `kvpool_daemon_subtree_reclaimed_total` | counter | | 随损坏或丢失的块一起回收的后代块 | C1（读 `IndexStats.subtree_reclaimed`） |
 | `kvpool_daemon_retired_slots` | gauge | `class` | 因 RDMA release 失败退役、永不再分配的 host 槽位（`retired_slots`，计入 `host_used_slots`） | C1（读 `ClassStats.retired_slots`） |
+| `kvpool_daemon_quarantined_slots` | gauge | `class` | 未提交即被放弃（reservation TTL 到期、会话关闭）而在隔离期内的 host 槽位：worker 的 D2H 可能仍在写，经 `--quarantine-ms`（默认 30 s）后才回收（`quarantined_slots`，计入 `host_used_slots`） | C1（读 `ClassStats.quarantined_slots`） |
 | `kvpool_daemon_writeback_candidates_total` | counter | | 提供给准入的候选 | C1 |
 | `kvpool_daemon_writeback_admitted_total` | counter | `reason`(`hit`/`chain`/`pressure`) | 写回准入（准入率 = admitted / candidates） | C1 |
 | `kvpool_daemon_writeback_blocks_total` | counter | `result`(`ok`/`error`) | 写回完成 | C1 |

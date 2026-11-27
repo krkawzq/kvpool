@@ -144,7 +144,7 @@ impl RemotePlane for FakeRemote {
                     seal(buf, local.schema().fingerprint, key, parent, 0, data as usize);
                     local.verify_slot(slot, key) == Some(parent)
                 };
-                outcomes.push((key, local.index().finish_fill(key, parent, ok, local.now_ms())));
+                outcomes.push((key, local.index().finish_fill(key, slot, parent, ok, local.now_ms())));
             }
             local.fills_done(outcomes);
             drop(permit);

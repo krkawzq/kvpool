@@ -390,7 +390,7 @@ impl Puller {
     fn finish_rejected(&self, job: PullJob) {
         let now = self.local.now_ms();
         let index = self.local.index();
-        let outcomes: Vec<(BlockKey, FillOutcome)> = job.fills.iter().map(|f| (f.key, index.finish_fill(f.key, f.parent, false, now))).collect();
+        let outcomes: Vec<(BlockKey, FillOutcome)> = job.fills.iter().map(|f| (f.key, index.finish_fill(f.key, f.slot, f.parent, false, now))).collect();
         self.counters.fill(job.origin, FillResult::Rejected, outcomes.len());
         self.local.fills_done(outcomes);
     }
@@ -431,7 +431,7 @@ impl Puller {
         for (f, b) in job.fills.iter().zip(&blocks) {
             match *b {
                 Block::Done(parent) => {
-                    let o = index.finish_fill(f.key, parent, true, now);
+                    let o = index.finish_fill(f.key, f.slot, parent, true, now);
                     if o.published {
                         ok += 1;
                     } else {
@@ -446,11 +446,11 @@ impl Puller {
                         Scope::Run => run = true,
                         Scope::Rail | Scope::Peer => {}
                     }
-                    outcomes.push((f.key, index.finish_fill(f.key, f.parent, false, now)));
+                    outcomes.push((f.key, index.finish_fill(f.key, f.slot, f.parent, false, now)));
                 }
                 Block::Quarantined => {
                     failed += 1;
-                    outcomes.push((f.key, index.retire_fill(f.key, now)));
+                    outcomes.push((f.key, index.retire_fill(f.key, f.slot, now)));
                 }
             }
         }

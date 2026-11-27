@@ -247,7 +247,7 @@ impl Node {
         let (mut good, mut bytes) = (0u64, 0u64);
         for (i, p) in items.iter().enumerate() {
             let success = ok.get(i).copied().unwrap_or(false);
-            let out = self.index.finish_promotion(p.key, success, now);
+            let out = self.index.finish_promotion(p, success, now);
             waiters.extend(out.waiters);
             if success {
                 good += 1;

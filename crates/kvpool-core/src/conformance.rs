@@ -86,6 +86,11 @@ pub fn run_all(make: Factory<'_>) {
     dead_entries_are_reused_with_their_pins(make);
     a_dropped_disk_copy_ends_its_write_back(make);
     flip_sequence_never_claims_buffered_flips(make);
+    doomed_fills_keep_their_slots_until_the_filler_reports(make);
+    late_fill_completions_never_settle_a_newer_fill(make);
+    write_backs_overtaken_by_a_new_life_settle_only_themselves(make);
+    promotions_overtaken_by_a_new_life_settle_only_themselves(make);
+    abandoned_reservations_are_quarantined(make);
 }
 
 pub fn leases_pin_ready_and_pending_blocks(make: Factory<'_>) {
@@ -102,11 +107,11 @@ pub fn leases_pin_ready_and_pending_blocks(make: Factory<'_>) {
     let g = idx.acquire(S2, LeaseId(1), &all, 1000, 0).unwrap();
     assert_eq!((g.ready.len(), g.pending), (2, 2), "absent keys end the lease, filling keys are pending");
 
-    let out = idx.finish_fill(BlockKey(3), BlockKey(2), true, 1);
+    let out = idx.finish_fill(BlockKey(3), fills[0].unwrap(), BlockKey(2), true, 1);
     assert!(out.published);
     assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
     assert_eq!(idx.lease(S2, LeaseId(1), 1).unwrap().ready.len(), 3);
-    let out = idx.finish_fill(BlockKey(4), BlockKey(3), false, 1);
+    let out = idx.finish_fill(BlockKey(4), fills[1].unwrap(), BlockKey(3), false, 1);
     assert!(!out.published);
     assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
     let g = idx.lease(S2, LeaseId(1), 1).unwrap();
@@ -158,7 +163,7 @@ pub fn reservations_publish_only_on_commit(make: Factory<'_>) {
 
     let t = idx.take_reservation(S1, ReservationId(1), 0).unwrap();
     assert_eq!(t.items.len(), 3);
-    idx.close_session(S1);
+    idx.close_session(S1, 0);
     let published = idx.publish(t, &[true, false, true], 1);
     assert_eq!(published.published, vec![BlockKey(1), BlockKey(3)], "a ticket survives its session closing");
     assert!(published.waiters.is_empty());
@@ -193,7 +198,7 @@ pub fn flips_follow_holding_only(make: Factory<'_>) {
     let wb = idx.take_writebacks(10, &mut |_| true, 1);
     assert_eq!(wb.len(), 2);
     for w in &wb {
-        idx.finish_writeback(w.key, true, 1);
+        idx.finish_writeback(w, true, 1);
     }
     assert!(all_flips(&*idx).is_empty());
     store(&*idx, S1, 2, &chain(4, 100), 2);
@@ -257,8 +262,8 @@ pub fn promotions_and_recovery(make: Factory<'_>) {
     assert!(idx.begin_promotions(&[BlockKey(1)], None, 8, 0).is_empty(), "no second promotion");
     let g = idx.acquire(S2, LeaseId(1), &[BlockKey(1), BlockKey(2)], 1000, 0).unwrap();
     assert_eq!(g.pending, 2);
-    assert!(idx.finish_promotion(BlockKey(1), true, 1).published);
-    let out = idx.finish_promotion(BlockKey(2), false, 1);
+    assert!(idx.finish_promotion(&p[0], true, 1).published);
+    let out = idx.finish_promotion(&p[1], false, 1);
     assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
     assert_eq!(idx.held_prefix(&[BlockKey(1), BlockKey(2)]), 1, "a failed promotion drops the block");
     assert!(matches!(idx.scan(&[BlockKey(1)])[0], Presence::HostReady(_)));
@@ -270,9 +275,13 @@ pub fn sessions_release_everything_on_close(make: Factory<'_>) {
     store(&*idx, S1, 1, &chain(2, 0), 0);
     idx.acquire(S2, LeaseId(1), &[BlockKey(1), BlockKey(2)], 1000, 0).unwrap();
     idx.reserve(S2, ReservationId(1), C, &chain(2, 50), None, 1000, 0).unwrap();
-    idx.close_session(S2);
+    idx.close_session(S2, 0);
     let s = idx.stats();
-    assert_eq!((s.leases, s.reservations, s.classes[0].host_pinned, s.classes[0].host_used), (0, 0, 0, 2));
+    assert_eq!((s.leases, s.reservations, s.classes[0].host_pinned, s.classes[0].host_used), (0, 0, 0, 4));
+    assert_eq!(s.classes[0].quarantined_slots, 2, "an abandoned reservation's slots are quarantined");
+    idx.tick(IndexConfig::default().quarantine_ms as u64);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_used, c.quarantined_slots), (2, 0));
 }
 
 pub fn soft_pins_and_watermarks(make: Factory<'_>) {
@@ -322,7 +331,7 @@ pub fn writeback_admission(make: Factory<'_>) {
     assert_eq!(idx.stats().writeback_backlog, 2);
     let again = idx.take_writebacks(10, &mut |_| true, 3);
     assert_eq!(again.len(), 2, "rejected candidates are offered again");
-    idx.finish_writeback(again[0].key, false, 4);
+    idx.finish_writeback(&again[0], false, 4);
     assert_eq!(idx.stats().classes[0].disk_used, 2, "a failed write frees its disk slot");
 }
 
@@ -346,14 +355,14 @@ pub fn retired_slots_are_never_reused(make: Factory<'_>) {
     let slots = idx.begin_fills(C, &blocks, None, 0).unwrap();
     let retired = slots[0].unwrap().slot;
     idx.acquire(S2, LeaseId(1), &keys(&blocks), 1000, 0).unwrap();
-    let out = idx.retire_fill(BlockKey(1), 1);
+    let out = idx.retire_fill(BlockKey(1), slots[0].unwrap(), 1);
     assert!(!out.published);
     assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
     let g = idx.lease(S2, LeaseId(1), 1).unwrap();
     assert_eq!((g.ready.len(), g.pending), (0, 0), "the lease is cut at the retired block");
     assert!(idx.scan(&[BlockKey(1)]).is_empty());
-    assert_eq!(idx.retire_fill(BlockKey(1), 1), FillOutcome::default(), "only fills in progress retire");
-    assert!(idx.finish_fill(BlockKey(2), BlockKey(1), true, 1).published);
+    assert_eq!(idx.retire_fill(BlockKey(1), slots[0].unwrap(), 1), FillOutcome::default(), "only fills in progress retire");
+    assert!(idx.finish_fill(BlockKey(2), slots[1].unwrap(), BlockKey(1), true, 1).published);
     idx.release(S2, LeaseId(1), 0, 1).unwrap();
     let c = &idx.stats().classes[0];
     assert_eq!((c.retired_slots, c.host_used), (1, 2), "a retired slot stays allocated");
@@ -381,7 +390,7 @@ pub fn offline_devices_hold_and_receive_nothing(make: Factory<'_>) {
     let wb = idx.take_writebacks(10, &mut |_| true, 1);
     assert_eq!(wb.len(), 4);
     for w in &wb {
-        idx.finish_writeback(w.key, true, 1);
+        idx.finish_writeback(w, true, 1);
     }
     let dev_of = |k: BlockKey| wb.iter().find(|w| w.key == k).unwrap().dev;
     let d = dev_of(BlockKey(2));
@@ -406,7 +415,7 @@ pub fn offline_devices_hold_and_receive_nothing(make: Factory<'_>) {
     assert!(wb.iter().any(|w| w.key == kept));
     assert!(wb.len() == 4 && wb.iter().all(|w| w.dev != d), "{wb:?}");
     for w in &wb {
-        idx.finish_writeback(w.key, true, 5);
+        idx.finish_writeback(w, true, 5);
     }
     idx.set_device_online(C, d, true, 6).unwrap();
     store(&*idx, S1, 4, &chain(2, 300), 6);
@@ -438,7 +447,7 @@ pub fn dead_entries_are_reused_with_their_pins(make: Factory<'_>) {
     let c = &idx.stats().classes[0];
     assert_eq!((c.host_pinned, c.host_used), (0, 2), "old pins released, old slots freed");
     idx.acquire(S2, LeaseId(2), &keys(&blocks), 1000, 3).unwrap();
-    idx.close_session(S2);
+    idx.close_session(S2, 3);
     assert_eq!(idx.stats().classes[0].host_pinned, 0);
 }
 
@@ -448,7 +457,8 @@ pub fn a_dropped_disk_copy_ends_its_write_back(make: Factory<'_>) {
     let wb = idx.take_writebacks(10, &mut |_| true, 1);
     assert_eq!(wb.len(), 1);
     assert_eq!(idx.drop_copy(BlockKey(1), CopyTier::Disk, 2), 0, "the host copy remains");
-    idx.finish_writeback(BlockKey(1), true, 3);
+    assert!(idx.take_writebacks(10, &mut |_| true, 2).is_empty(), "not offered again while its write-back runs");
+    idx.finish_writeback(&wb[0], true, 3);
     let c = &idx.stats().classes[0];
     assert_eq!((c.host_pinned, c.disk_used), (0, 0), "the write-back pin and the dropped slot are released");
     assert!(matches!(idx.scan(&[BlockKey(1)]).as_slice(), [Presence::HostReady(_)]));
@@ -467,4 +477,149 @@ pub fn flip_sequence_never_claims_buffered_flips(make: Factory<'_>) {
     assert_eq!(idx.take_flips(0, usize::MAX, &mut out).seq, 3);
     assert_eq!(idx.take_flips(0, 0, &mut out).seq, 3, "an empty buffer reports the current sequence");
     assert_eq!(out.iter().map(|f| f.seq).collect::<Vec<_>>(), vec![1, 2, 3]);
+}
+
+/// A reservation and a remote fill whose parent loses its last copy: the
+/// writers may still be copying into their slots, so the slots stay theirs
+/// until they report back.
+pub fn doomed_fills_keep_their_slots_until_the_filler_reports(make: Factory<'_>) {
+    let idx = make(config(4, 0));
+    store(&*idx, S1, 1, &chain(1, 0), 0);
+    let r = idx.reserve(S2, ReservationId(7), C, &[(BlockKey(2), BlockKey(1))], None, 10_000, 1).unwrap();
+    let ReserveSlot::Reserved(written) = r[0] else { panic!("{r:?}") };
+    let pulled = idx.begin_fills(C, &[(BlockKey(3), BlockKey(1))], None, 1).unwrap()[0].unwrap();
+    assert_eq!(idx.drop_copy(BlockKey(1), CopyTier::Host, 2), 3, "the block and both children being filled");
+    assert!(idx.scan(&[BlockKey(2)]).is_empty() && idx.scan(&[BlockKey(3)]).is_empty(), "doomed fills are invisible");
+    for i in 0..4u64 {
+        let r = idx.reserve(S1, ReservationId(10 + i), C, &[(BlockKey(100 + i as u128), BlockKey::NONE)], None, 10_000, 3).unwrap();
+        if let ReserveSlot::Reserved(s) = r[0] {
+            assert!(s.slot != written.slot && s.slot != pulled.slot, "a slot still being written was handed out again");
+        }
+    }
+    assert_eq!(idx.stats().classes[0].host_used, 4);
+    assert!(!idx.finish_fill(BlockKey(3), pulled, BlockKey(1), true, 4).published, "a doomed fill is not published");
+    let t = idx.take_reservation(S2, ReservationId(7), 4).unwrap();
+    let ok = vec![true; t.items.len()];
+    assert!(idx.publish(t, &ok, 4).published.is_empty(), "a doomed reservation is not published");
+    assert!(idx.scan(&[BlockKey(2), BlockKey(3)]).is_empty());
+    assert_eq!(idx.stats().classes[0].host_used, 2, "the slots come back once their writers are done");
+}
+
+/// A remote fill doomed and begun again: the earlier pull's completion only
+/// returns its own slot, whether it finishes or retires.
+pub fn late_fill_completions_never_settle_a_newer_fill(make: Factory<'_>) {
+    let idx = make(config(8, 0));
+    store(&*idx, S1, 1, &chain(1, 0), 0);
+    let old = idx.begin_fills(C, &[(BlockKey(2), BlockKey(1))], None, 1).unwrap()[0].unwrap();
+    idx.drop_copy(BlockKey(1), CopyTier::Host, 2);
+    let new = idx.begin_fills(C, &[(BlockKey(2), BlockKey::NONE)], None, 3).unwrap()[0].unwrap();
+    assert_ne!(new.slot, old.slot, "the earlier puller still owns its slot");
+    let g = idx.acquire(S2, LeaseId(1), &[BlockKey(2)], 1000, 3).unwrap();
+    assert_eq!(g.pending, 1);
+    assert!(!idx.finish_fill(BlockKey(2), old, BlockKey::NONE, true, 4).published, "a late completion publishes nothing");
+    assert!(matches!(idx.scan(&[BlockKey(2)]).as_slice(), [Presence::HostFilling]), "the newer fill goes on");
+    assert_eq!(idx.retire_fill(BlockKey(2), old, 4), FillOutcome::default(), "nor is the newer fill retired");
+    assert_eq!(idx.stats().classes[0].host_used, 1);
+    let out = idx.finish_fill(BlockKey(2), new, BlockKey::NONE, true, 5);
+    assert!(out.published);
+    assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
+    assert_eq!(idx.lease(S2, LeaseId(1), 5).unwrap().ready, vec![new]);
+
+    store(&*idx, S1, 2, &chain(1, 10), 6);
+    let old = idx.begin_fills(C, &[(BlockKey(12), BlockKey(11))], None, 6).unwrap()[0].unwrap();
+    idx.drop_copy(BlockKey(11), CopyTier::Host, 6);
+    let new = idx.begin_fills(C, &[(BlockKey(12), BlockKey::NONE)], None, 6).unwrap()[0].unwrap();
+    assert_eq!(idx.retire_fill(BlockKey(12), old, 7), FillOutcome::default());
+    assert_eq!(idx.stats().classes[0].retired_slots, 1, "the late puller's slot is retired");
+    assert!(idx.finish_fill(BlockKey(12), new, BlockKey::NONE, true, 7).published, "the newer fill is unaffected");
+}
+
+/// A write-back in flight when its block is doomed and stored again: its
+/// completion releases only its own pin and never makes the new life's
+/// disk copy readable.
+pub fn write_backs_overtaken_by_a_new_life_settle_only_themselves(make: Factory<'_>) {
+    let idx = make(config(8, 8));
+    store(&*idx, S1, 1, &chain(2, 0), 0);
+    let wb1 = idx.take_writebacks(8, &mut |c| c.key == BlockKey(2), 1);
+    assert_eq!(wb1.len(), 1);
+    idx.drop_copy(BlockKey(1), CopyTier::Host, 2);
+    store(&*idx, S1, 2, &[(BlockKey(2), BlockKey::NONE)], 3);
+    assert_eq!(idx.held_prefix(&[BlockKey(2)]), 1);
+    let wb2 = idx.take_writebacks(8, &mut |c| c.key == BlockKey(2), 4);
+    assert_eq!(wb2.len(), 1, "the new life is written back on its own");
+    idx.finish_writeback(&wb1[0], true, 5);
+    assert_eq!(idx.drop_copy(BlockKey(2), CopyTier::Host, 6), 1, "no disk copy is readable before its own write finishes");
+    idx.finish_writeback(&wb2[0], true, 7);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_pinned, c.host_used, c.disk_used), (0, 0, 0));
+
+    store(&*idx, S1, 3, &chain(2, 20), 8);
+    let wb1 = idx.take_writebacks(8, &mut |c| c.key == BlockKey(22), 8);
+    idx.drop_copy(BlockKey(21), CopyTier::Host, 9);
+    store(&*idx, S1, 4, &[(BlockKey(22), BlockKey::NONE)], 9);
+    let wb2 = idx.take_writebacks(8, &mut |c| c.key == BlockKey(22), 9);
+    assert_eq!((wb1.len(), wb2.len()), (1, 1));
+    idx.finish_writeback(&wb1[0], true, 10);
+    idx.finish_writeback(&wb2[0], true, 10);
+    assert_eq!(idx.stats().classes[0].host_pinned, 0, "each write-back releases exactly its own pin");
+    assert_eq!(idx.drop_copy(BlockKey(22), CopyTier::Host, 11), 0);
+    assert!(matches!(idx.scan(&[BlockKey(22)]).as_slice(), [Presence::Disk { dev: 0 }]), "the second write made the copy");
+}
+
+/// A promotion in flight when its block is doomed and stored again: a late
+/// failure dooms nothing of the new life.
+pub fn promotions_overtaken_by_a_new_life_settle_only_themselves(make: Factory<'_>) {
+    let idx = make(config(8, 8));
+    store(&*idx, S1, 1, &chain(2, 0), 0);
+    for w in idx.take_writebacks(8, &mut |_| true, 1) {
+        idx.finish_writeback(&w, true, 1);
+    }
+    assert_eq!(idx.drop_copy(BlockKey(2), CopyTier::Host, 2), 0);
+    let p = idx.begin_promotions(&[BlockKey(1), BlockKey(2)], None, 8, 2);
+    assert_eq!(p.len(), 1);
+    assert_eq!(idx.drop_copy(BlockKey(1), CopyTier::Host, 3), 0);
+    assert_eq!(idx.drop_copy(BlockKey(1), CopyTier::Disk, 3), 2, "the block and its child being promoted");
+    store(&*idx, S1, 2, &[(BlockKey(2), BlockKey::NONE), (BlockKey(3), BlockKey(2))], 4);
+    let out = idx.finish_promotion(&p[0], false, 5);
+    assert!(!out.published);
+    assert_eq!(idx.held_prefix(&[BlockKey(2), BlockKey(3)]), 2, "a late failure dooms nothing of the new life");
+    assert!(matches!(idx.scan(&[BlockKey(2)]).as_slice(), [Presence::HostReady(_)]));
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_pinned, c.host_used, c.disk_used), (0, 2, 0), "the promotion's pin and slots are released");
+}
+
+/// Reservations that end without a commit keep their slots allocated for
+/// the quarantine, so a worker still copying into them writes nothing
+/// another block owns.
+pub fn abandoned_reservations_are_quarantined(make: Factory<'_>) {
+    let mut cfg = config(4, 0);
+    cfg.quarantine_ms = 1000;
+    let idx = make(cfg);
+    idx.reserve(S1, ReservationId(1), C, &chain(2, 0), None, 100, 0).unwrap();
+    idx.reserve(S2, ReservationId(2), C, &chain(1, 10), None, 10_000, 0).unwrap();
+    assert_eq!(idx.tick(100).expired_reservations, vec![(S1, ReservationId(1))]);
+    idx.close_session(S2, 100);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_used, c.quarantined_slots), (3, 3));
+    let r = idx.reserve(S1, ReservationId(3), C, &chain(2, 20), None, 10_000, 200).unwrap();
+    assert!(matches!(r.as_slice(), [ReserveSlot::Reserved(_), ReserveSlot::Full]), "quarantined slots are not handed out: {r:?}");
+    idx.tick(1099);
+    assert_eq!(idx.stats().classes[0].quarantined_slots, 3);
+    idx.tick(1100);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_used, c.quarantined_slots), (1, 0));
+
+    // A slot a reader still pins enters the quarantine when the pin goes.
+    idx.reserve(S1, ReservationId(4), C, &chain(1, 30), None, 100, 1100).unwrap();
+    assert_eq!(idx.acquire(S2, LeaseId(1), &[BlockKey(31)], 10_000, 1100).unwrap().pending, 1);
+    idx.tick(1200);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_used, c.quarantined_slots), (2, 0));
+    idx.release(S2, LeaseId(1), 0, 1300).unwrap();
+    assert_eq!(idx.stats().classes[0].quarantined_slots, 1);
+    idx.tick(2199);
+    assert_eq!(idx.stats().classes[0].quarantined_slots, 1);
+    idx.tick(2200);
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.host_used, c.quarantined_slots), (1, 0));
 }
