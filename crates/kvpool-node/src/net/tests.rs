@@ -633,7 +633,17 @@ fn an_expired_read_lease_discards_the_data() {
 
 #[test]
 fn a_failing_rail_is_skipped_and_its_blocks_reread() {
-    let (a, b) = pair(&["loopback0", "loopback1"]);
+    let (la, lb) = (listener(), listener());
+    let (aa, ab) = (la.local_addr().unwrap().to_string(), lb.local_addr().unwrap().to_string());
+    let a = Node::start(&unique("a"), la, cfg(&["loopback0", "loopback1"], vec![ab]));
+    // The rail's back-off (the peer back-off settings) must outlast the
+    // whole test: what follows checks the rail while it is disabled, and
+    // with the rest of the suite running in this process the re-read alone
+    // (its verify threads starting) can take longer than the 300 ms of
+    // `cfg`.
+    let mut c = cfg(&["loopback0", "loopback1"], vec![aa]);
+    c.peer_backoff_ms = (60_000, 60_000);
+    let b = Node::start(&unique("b"), lb, c);
     let blocks = chain(5, 8);
     a.pool.store(&blocks);
     loopback::faults(&b.pool.name, 1).fail_post.store(true, Ordering::Relaxed);
