@@ -273,6 +273,8 @@ def test_blocks_whose_lease_ended_during_the_load_are_void(daemon: FakeDaemon, s
 
 def test_transfer_counters_sum_bytes_and_take_the_busiest_rank(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
     m = make_manager(daemon, schema, settings, replica="n0/r0")
-    m.on_worker_stats({0: {"h2d_bytes": 100.0, "h2d_busy_us": 10.0, "d2h_bytes": 4.0, "d2h_busy_us": 1.0}})
-    m.on_worker_stats({1: {"h2d_bytes": 300.0, "h2d_busy_us": 30.0}, 0: {"h2d_bytes": 200.0, "h2d_busy_us": 20.0}})
-    assert m._transfer_totals() == {"h2d_bytes": 500, "h2d_busy_us": 30, "d2h_bytes": 0, "d2h_busy_us": 0}
+    m.on_worker_stats({0: {"h2d_bytes": 100.0, "h2d_busy_us": 10.0, "h2d_jobs": 9.0, "d2h_bytes": 4.0, "d2h_busy_us": 1.0}})
+    m.on_worker_stats({1: {"h2d_bytes": 300.0, "h2d_busy_us": 30.0, "h2d_jobs": 3.0, "d2h_jobs": 1.0, "h2d_failures": 2.0}, 0: {"h2d_bytes": 200.0, "h2d_busy_us": 20.0, "h2d_jobs": 4.0, "d2h_failures": 1.0}})
+    totals = m._transfer_totals()
+    assert totals == {"h2d_bytes": 500, "h2d_busy_us": 30, "h2d_jobs": 7, "d2h_bytes": 0, "d2h_busy_us": 0, "d2h_jobs": 1, "h2d_failures": 2, "d2h_failures": 1}
+    assert kvpool.LoadReport("n0/r0", 1, **totals).transfer == totals

@@ -246,16 +246,14 @@ class KvpoolHiCacheStorage:
                 ctypes.memmove(pool.slot_addr(self.group, slot), src, self.page_bytes)
         self.sess.commit(r)
         self.sess.flush()
-        ok = [s is not None for s in r.slots]
-        self.stats["sets"] += sum(ok)
-        if not all(ok):
-            # A key without a slot is already present (or being written), or
-            # the pool had no room: only the former counts as stored.
-            p = self.sess.query(self.group, kb, prefetch=False)
-            for i, s in enumerate(r.slots):
-                if s is None and i < p.ready:
-                    ok[i] = True
-                    self.stats["set_present"] += 1
+        written = [s is not None for s in r.slots]
+        self.stats["sets"] += sum(written)
+        self.stats["set_present"] += r.present
+        # A key without a slot is already present (or being written), which
+        # counts as stored, or found no room. The counts do not say which
+        # key is which, so with both kinds in one batch every slotless key
+        # reports failure and SGLang may write it again.
+        ok = written if r.full else [True] * len(keys)
         self.stats["set_failed"] += ok.count(False)
         return ok
 

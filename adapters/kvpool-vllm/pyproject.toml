@@ -11,3 +11,12 @@ dependencies = ["kvpool==2.0.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["kvpool_vllm"]
+
+[tool.mypy]
+strict = true
+files = ["kvpool_vllm"]
+
+[[tool.mypy.overrides]]
+# Checked against vLLM's sources on MYPYPATH, without reporting their own errors.
+module = ["vllm.*"]
+follow_imports = "silent"

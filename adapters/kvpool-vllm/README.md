@@ -34,7 +34,7 @@
 | TP Replicated 组 | store：rank r 只写 `shard_range`；load：submit 时 stage 本 rank 分片，下一次 `get_finished`/`wait`（各 rank 相同调用点）经 gloo 一致确认后在侧流上 NCCL 原地 `all_gather_into_tensor`，再 `scatter`；任一 rank stage 失败则全体回退整段 load；超过 gather 区一半容量按段切分 |
 | epoch | 每个 spec 带 epoch；worker 发现 session 的新池即 `remap`；旧 epoch 的 job 失败 |
 
-key 规则（与 frontend `kvpool_dynamo.identity` 逐位一致）：tenant = `cache_salt`，adapter = `lora_name\0lora_path`，多模态满块 extra = `combine_extra([mm_hash, i64le(偏移), ...])`。
+key 规则（与 frontend `kvpool_dynamo.identity` 逐位一致）：tenant = `cache_salt`，adapter = `lora_name\0lora_path`，多模态满块 extra = `combine_extra([mm_hash, i64le(偏移), ...])`，由核心 `kvpool.multimodal_block_extras`（请求侧）与 `kvpool.multimodal_extra`（GPU 事件侧，逐块的 `(mm_hash, 偏移)`）计算。
 
 ## 不做
 

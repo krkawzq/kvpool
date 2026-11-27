@@ -132,6 +132,23 @@ def chain_keys(
     (empty to start) which already has ``first_block`` blocks."""
 def combine_extra(parts: Sequence[bytes]) -> bytes:
     """16-byte content hash of several parts, for ``Extras``."""
+def multimodal_extra(items: Sequence[tuple[bytes, int]]) -> bytes:
+    """Extra hash of one block from the multimodal items it overlaps, given
+    in prompt order as ``(content hash, item start - block start)``:
+    ``combine_extra`` of ``[hash, offset as 8-byte LE signed, ...]``."""
+def multimodal_block_extras(
+    items: Sequence[tuple[bytes, int, int]],
+    block_tokens: int,
+    num_tokens: int | None = None,
+) -> list[tuple[int, bytes]]:
+    """``Extras`` of a prompt with multimodal ``items`` = ``(content hash,
+    start token, length)``: every full block overlapping an item gets
+    ``multimodal_extra`` of the items it overlaps, in prompt order (by start,
+    ties in the given order). Only blocks with items are listed, by block.
+    Zero-length items add nothing; with ``num_tokens``, blocks past its last
+    full block are left out. Raises ``ValueError`` for an empty content hash
+    or ``block_tokens == 0``; ``OverflowError`` for a negative start or
+    length."""
 
 @final
 class KeyChain:
@@ -178,11 +195,19 @@ class LoadReport:
         step_prefill_tokens: int = 0,
         h2d_bytes: int = 0,
         h2d_busy_us: int = 0,
+        h2d_jobs: int = 0,
         d2h_bytes: int = 0,
         d2h_busy_us: int = 0,
+        d2h_jobs: int = 0,
+        h2d_failures: int = 0,
+        d2h_failures: int = 0,
     ) -> None:
         """Queue entries are ``(request_id, prompt_tokens, computed_tokens)``;
-        transfer counters are cumulative for the session."""
+        transfer counters are cumulative for the session (failures: failed
+        loads and stages for ``h2d``, failed stores for ``d2h``)."""
+    @property
+    def transfer(self) -> dict[str, int]:
+        """``{h2d,d2h}_{bytes,busy_us,jobs}`` as given."""
 
 @final
 class GpuEvent:
@@ -210,6 +235,13 @@ class Prefix:
     @property
     def tiers(self) -> dict[str, int]:
         """``{"gpu", "host", "disk", "remote"}`` block counts."""
+    @property
+    def busy_retry_ms(self) -> int:
+        """Non-zero (with status ``ok``): the fill of the key after
+        ``ready + pending`` was refused because the daemon's fill budget is
+        exhausted, and for this many ms queries of this group do not ask for
+        that key and the ones after it again (they are cut there). The
+        engine may wait for the back-off or compute the rest."""
     @property
     def status(self) -> Status: ...
     @property
@@ -259,7 +291,16 @@ class Reservation:
     @property
     def epoch(self) -> int | None: ...
     @property
-    def slots(self) -> list[int | None]: ...
+    def slots(self) -> list[int | None]:
+        """Slot to fill per key, ``None`` for keys counted in ``present`` or
+        ``full``."""
+    @property
+    def present(self) -> int:
+        """Keys without a slot because they are already present (or being
+        written by someone else): nothing to store for them."""
+    @property
+    def full(self) -> int:
+        """Keys without a slot because the pool had no room."""
     @property
     def status(self) -> Status: ...
 
@@ -511,7 +552,14 @@ class TransferEngine:
         cpus: Sequence[int] | None = None,
         gpu_staging_mib: int = 256,
         zero_copy: Literal["auto", "off", "force"] = "auto",
-    ) -> None: ...
+        prefault_write: bool = True,
+        prefault_mib_per_s: int = 4096,
+    ) -> None:
+        """``prefault_write``: make the pool's page tables writable in a
+        background thread (contents unchanged), so first stores into a fresh
+        mapping take no write fault per page; restarted on ``remap``.
+        ``prefault_mib_per_s``: its pace while no job is in flight (a
+        sixteenth of it while jobs are); 0: unlimited."""
     @property
     def epoch(self) -> int: ...
     def remap(self, pool: PoolHandle) -> None: ...

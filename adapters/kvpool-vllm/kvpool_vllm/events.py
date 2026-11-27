@@ -8,10 +8,12 @@ vLLM block hash) to pool key holds what is resident; it answers removals and
 is the snapshot sent after registration and on ``gpu_resync_requested``.
 
 Multimodal blocks carry their items as ``(mm hash, offset in block)`` in the
-event's extra keys; they become the block's extra by the rule the frontend
-uses (``keys.block_extras``), so the reported keys match routed keys. Blocks
-whose KV depends on more (LoRA, prompt embeddings), partial blocks and blocks
-of unpooled groups are not reported, nor are their descendants.
+event's extra keys; they become the block's extra by the core rule
+(``kvpool.multimodal_extra``, the per-block step of
+``kvpool.multimodal_block_extras`` that routed keys use), so the reported
+keys match routed keys. Blocks whose KV depends on more (LoRA, prompt
+embeddings), partial blocks and blocks of unpooled groups are not reported,
+nor are their descendants.
 """
 
 from __future__ import annotations
@@ -92,18 +94,18 @@ class GpuEventTranslator:
         name, ``(mm id, offset)`` pairs, cache salt (a chain's first block
         only), prompt embedding digests. Without LoRA the mm id is the item's
         ``mm_hash``."""
-        parts: list[bytes] = []
-        others = []
+        items: list[tuple[bytes, int]] = []
+        others: list[Any] = []
         for item in extra or ():
             if isinstance(item, tuple) and len(item) == 2 and not others:
                 ident, offset = item
-                parts += [str(ident).encode(), int(offset).to_bytes(8, "little", signed=True)]
+                items.append((str(ident).encode(), int(offset)))
             else:
                 others.append(item)
         if others and not (first and len(others) == 1 and isinstance(others[0], str)):
             return None
         salt = others[0].encode() if others else b""
-        return (kvpool.combine_extra(parts) if parts else None), salt
+        return (kvpool.multimodal_extra(items) if items else None), salt
 
     def _stored(self, ev: Any) -> None:
         g = ev.group_idx

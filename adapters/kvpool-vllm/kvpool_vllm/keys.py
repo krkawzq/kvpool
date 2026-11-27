@@ -7,11 +7,12 @@ bit for bit:
 
 - tenant salt: the request's ``cache_salt`` (UTF-8), empty without one;
 - adapter id: ``lora_name \\0 lora_path`` for LoRA, ``None`` otherwise;
-- extras: every full block overlapping a multimodal item's placeholder
-  range gets ``combine_extra(parts)``, ``parts`` holding for each
-  overlapping item in prompt order its ``mm_hash`` and its offset relative
-  to the block start (8-byte little-endian, signed), mirroring vLLM's
-  ``("mm", hash, offset)`` block-hash keys.
+- extras: ``kvpool.multimodal_block_extras`` over the multimodal items'
+  ``(mm_hash, offset, length)``: every full block overlapping an item's
+  placeholder range gets ``combine_extra`` of, for each overlapping item in
+  prompt order, its ``mm_hash`` and its offset relative to the block start
+  (8-byte little-endian, signed), mirroring vLLM's ``("mm", hash, offset)``
+  block-hash keys.
 
 Requests with prompt embeddings, or a multimodal item without a content
 hash, are not pooled: their token ids do not determine their KV.
@@ -34,19 +35,13 @@ def block_extras(block_tokens: int, spans: Sequence[tuple[int, int, Any]], num_t
     content hash."""
     if block_tokens <= 0:
         raise ValueError("block_tokens must be positive")
-    full = num_tokens // block_tokens
-    parts: dict[int, list[bytes]] = {}
-    for offset, length, content in sorted(spans, key=lambda s: s[0]):
+    items: list[tuple[bytes, int, int]] = []
+    for offset, length, content in spans:
         if not content:
             return None
-        data = content.encode() if isinstance(content, str) else bytes(content)
-        if length <= 0 or offset < 0:
-            continue
-        first = offset // block_tokens
-        last = min((offset + length - 1) // block_tokens, full - 1)
-        for block in range(first, last + 1):
-            parts.setdefault(block, []).extend((data, (offset - block * block_tokens).to_bytes(8, "little", signed=True)))
-    return [(block, kvpool.combine_extra(p)) for block, p in sorted(parts.items())]
+        if offset >= 0 and length > 0:
+            items.append((content.encode() if isinstance(content, str) else bytes(content), offset, length))
+    return kvpool.multimodal_block_extras(items, block_tokens, max(num_tokens, 0))
 
 
 def media_spans(request: Any) -> list[tuple[int, int, Any]]:

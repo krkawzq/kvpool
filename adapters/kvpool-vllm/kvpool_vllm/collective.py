@@ -36,7 +36,7 @@ class TpCollective:
         shard_bytes`` of the gather area; the call only enqueues work."""
         area = torch.as_tensor(staged, device=self._device)
         mine = area[staged.shard_offset : staged.shard_offset + staged.shard_bytes]
-        with torch.cuda.stream(torch.cuda.ExternalStream(stream, device=self._device)):
+        with torch.cuda.stream(torch.cuda.ExternalStream(stream, device=self._device)):  # type: ignore[no-untyped-call]
             dist.all_gather_into_tensor(area, mine, group=self._device_group)
 
     def agree(self, oks: Sequence[bool]) -> list[bool]:

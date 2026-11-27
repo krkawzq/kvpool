@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -152,7 +152,7 @@ class Placer:
         self._rng = rng or random.Random()
         self._live: dict[str, Placement] = {}
         self._inflight: Counter[int] = Counter()
-        self._counters: Counter[str] = Counter()
+        self._counters: defaultdict[str, float] = defaultdict(float)
 
     # -- placement -----------------------------------------------------------
 
@@ -221,6 +221,7 @@ class Placer:
         return placement
 
     async def _route(self, id: str, request: kvpool.RouteRequest) -> kvpool.RouteDecision:
+        pending: asyncio.Future[kvpool.RouteDecision]
         if self._executor is None:
             pending = asyncio.ensure_future(kvpool.aio.route(self.client, request))
         else:

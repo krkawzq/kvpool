@@ -20,6 +20,7 @@
 //! This module is the only implementation of the rule; the SDK, the router
 //! and the Python and C bindings call into it.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -181,6 +182,8 @@ pub enum KeyError {
     KeyBytes(usize),
     #[error("extra block hashes must be sorted by strictly increasing block index (at block {0})")]
     UnsortedExtras(u32),
+    #[error("multimodal item {0} has an empty content hash")]
+    EmptyMultimodalHash(usize),
 }
 
 /// Key namespace of one (model/layout fingerprint, KV group, tenant, adapter).
@@ -243,6 +246,61 @@ pub fn combine_extra(parts: &[&[u8]]) -> u128 {
         buf.extend_from_slice(p);
     }
     xxh3_128(&buf)
+}
+
+/// One multimodal item of a prompt: its content hash (vLLM's `mm_hash`) and
+/// the token range `start..start + length` its placeholder tokens occupy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultimodalItem<'a> {
+    pub hash: &'a [u8],
+    pub start: u64,
+    pub length: u64,
+}
+
+/// Extra hash of one block from the multimodal items it overlaps, given in
+/// prompt order as `(content hash, item start - block start)`: the parts
+/// `[hash, offset as i64 LE]` of every item, combined by `combine_extra`.
+/// This mirrors vLLM's block-hash extra keys `("mm", mm_hash, offset)`, so
+/// an engine that only sees per-block pairs derives the same extra.
+pub fn multimodal_extra(items: &[(&[u8], i64)]) -> u128 {
+    let offsets: Vec<[u8; 8]> = items.iter().map(|(_, o)| o.to_le_bytes()).collect();
+    let parts: Vec<&[u8]> = items.iter().zip(&offsets).flat_map(|((h, _), o)| [*h, o.as_slice()]).collect();
+    combine_extra(&parts)
+}
+
+/// Per-block extras of a prompt of `num_tokens` tokens with multimodal
+/// `items`: every full block overlapping an item's range gets
+/// `multimodal_extra` of the items it overlaps.
+///
+/// - Items are taken in prompt order: by `start`, ties in the given order.
+/// - Zero-length items overlap nothing; ranges are clipped to the full
+///   blocks (a trailing partial block has no key, so it has no extra).
+/// - An empty content hash is an error: such an item cannot be identified,
+///   so the prompt must not be keyed.
+///
+/// The result lists only blocks with items, by increasing block index, as
+/// `chain_keys` expects.
+pub fn multimodal_block_extras(items: &[MultimodalItem<'_>], block_tokens: u32, num_tokens: u64) -> Result<Vec<BlockExtra>, KeyError> {
+    if block_tokens == 0 {
+        return Err(KeyError::ZeroBlockTokens);
+    }
+    if let Some(i) = items.iter().position(|it| it.hash.is_empty()) {
+        return Err(KeyError::EmptyMultimodalHash(i));
+    }
+    let bt = u64::from(block_tokens);
+    let full = (num_tokens / bt).min(u64::from(u32::MAX));
+    let mut order: Vec<&MultimodalItem<'_>> = items.iter().filter(|it| it.length > 0 && it.start / bt < full).collect();
+    order.sort_by_key(|it| it.start);
+    let mut per_block: BTreeMap<u32, Vec<(&[u8], i64)>> = BTreeMap::new();
+    for it in order {
+        let first = it.start / bt;
+        let last = (it.start.saturating_add(it.length - 1) / bt).min(full - 1);
+        for block in first..=last {
+            let offset = it.start.wrapping_sub(block * bt) as i64;
+            per_block.entry(block as u32).or_default().push((it.hash, offset));
+        }
+    }
+    Ok(per_block.into_iter().map(|(block, items)| BlockExtra { block, hash: multimodal_extra(&items) }).collect())
 }
 
 /// Key of one block given its parent's key.
@@ -473,5 +531,50 @@ mod tests {
         let mut per = vec![0usize; SHARDS as usize];
         keys.iter().for_each(|k| per[k.shard() as usize] += 1);
         assert!(per.iter().all(|&n| n > 20), "every shard receives keys: {per:?}");
+    }
+
+    fn item(hash: &[u8], start: u64, length: u64) -> MultimodalItem<'_> {
+        MultimodalItem { hash, start, length }
+    }
+
+    fn parts(items: &[(&[u8], i64)]) -> u128 {
+        let off: Vec<[u8; 8]> = items.iter().map(|(_, o)| o.to_le_bytes()).collect();
+        let mut p: Vec<&[u8]> = Vec::new();
+        for ((h, _), o) in items.iter().zip(&off) {
+            p.push(h);
+            p.push(o);
+        }
+        combine_extra(&p)
+    }
+
+    #[test]
+    fn multimodal_items_hash_into_the_full_blocks_they_overlap() {
+        // Tokens 70..170 overlap blocks 1 (64..128) and 2 (128..192).
+        let got = multimodal_block_extras(&[item(b"img-a", 70, 100)], 64, 256).unwrap();
+        assert_eq!(got, [BlockExtra { block: 1, hash: parts(&[(b"img-a", 6)]) }, BlockExtra { block: 2, hash: parts(&[(b"img-a", -58)]) }]);
+        assert_eq!(multimodal_extra(&[(b"img-a", 6)]), got[0].hash);
+
+        // Prompt order by start, ties in the given order.
+        let shared = [item(b"second", 40, 10), item(b"first", 10, 10), item(b"tie", 10, 3)];
+        let got = multimodal_block_extras(&shared, 64, 64).unwrap();
+        assert_eq!(got, [BlockExtra { block: 0, hash: parts(&[(b"first", 10), (b"tie", 10), (b"second", 40)]) }]);
+
+        // Only full blocks; zero-length items and items past them add nothing.
+        assert!(multimodal_block_extras(&[item(b"x", 100, 50)], 64, 127).unwrap().is_empty());
+        assert_eq!(multimodal_block_extras(&[item(b"x", 100, 50)], 64, 128).unwrap().len(), 1);
+        assert!(multimodal_block_extras(&[item(b"x", 3, 0), item(b"y", 640, 9)], 64, 300).unwrap().is_empty());
+        assert!(multimodal_block_extras(&[], 64, 300).unwrap().is_empty());
+        let huge = multimodal_block_extras(&[item(b"z", 60, u64::MAX)], 64, 200).unwrap();
+        assert_eq!(huge.iter().map(|e| e.block).collect::<Vec<_>>(), [0, 1, 2]);
+
+        assert_eq!(multimodal_block_extras(&[item(b"a", 0, 1), item(b"", 5, 1)], 64, 64), Err(KeyError::EmptyMultimodalHash(1)));
+        assert_eq!(multimodal_block_extras(&[item(b"a", 0, 1)], 0, 64), Err(KeyError::ZeroBlockTokens));
+
+        // The output is a valid extras list for the chain.
+        let t = tokens();
+        let ns = namespace(FP, 8, b"", None);
+        let extras = multimodal_block_extras(&[item(b"img-a", 70, 100), item(b"img-b", 0, 2)], 64, t.len() as u64).unwrap();
+        let keys = chain_keys(ns, &t, 64, &extras).unwrap();
+        assert_ne!(keys, chain_keys(ns, &t, 64, &[]).unwrap());
     }
 }

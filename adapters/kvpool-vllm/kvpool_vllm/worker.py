@@ -23,9 +23,11 @@ order and the specs), never on one rank's timing or local errors.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -99,14 +101,23 @@ def group_blocks(ptrs: DevicePointers, bases: Sequence[tuple[int, int]]) -> Iter
         off += count * nrefs
 
 
+_FAILED = re.compile(r'^kvpool_transfer_jobs_failed_total\{(?:.*,)?kind="([a-z]+)"')
+
+
 def transfer_counters(stats: dict[str, float]) -> dict[str, float]:
-    """The engine's per-direction bytes, busy time and jobs, plus failures."""
+    """The engine's per-direction bytes, busy time, jobs and failed jobs
+    (host to GPU: loads and stages; GPU to host: stores)."""
     out: dict[str, float] = {}
     for d in ("h2d", "d2h"):
         out[f"{d}_bytes"] = stats.get(f'kvpool_transfer_bytes_total{{dir="{d}"}}', 0.0)
         out[f"{d}_busy_us"] = stats.get(f'kvpool_transfer_busy_seconds_total{{dir="{d}"}}', 0.0) * 1e6
         out[f"{d}_jobs"] = stats.get(f'kvpool_transfer_jobs_total{{dir="{d}"}}', 0.0)
-    out["failed_jobs"] = sum(v for k, v in stats.items() if k.startswith("kvpool_transfer_jobs_failed_total"))
+    kinds = {"load": "h2d", "stage": "h2d", "store": "d2h"}
+    out["h2d_failures"] = out["d2h_failures"] = 0.0
+    for k, v in stats.items():
+        m = _FAILED.match(k)
+        if m and m.group(1) in kinds:
+            out[f"{kinds[m.group(1)]}_failures"] += v
     return out
 
 
@@ -219,7 +230,7 @@ class KvPoolWorker(OffloadingWorker):
         """The stream sharded loads all-gather on, after the compute stream's
         work so far."""
         if self._side is None:
-            self._side = torch.cuda.Stream(self._device)
+            self._side = torch.cuda.Stream(self._device)  # type: ignore[no-untyped-call]
         self._side.wait_stream(self._compute_stream())
         return self._side
 
@@ -316,10 +327,7 @@ class KvPoolWorker(OffloadingWorker):
             else:
                 eng = self._engine
                 assert eng is not None
-                self._submit(
-                    job,
-                    lambda g=g, s=slots, b=blocks: eng.load(g.group_id, src_spec.epoch, s, b, after_stream=stream, expedited=expedited),
-                )
+                self._submit(job, partial(eng.load, g.group_id, src_spec.epoch, slots, blocks, after_stream=stream, expedited=expedited))
         if expedited:
             self._advance()
         self._maybe_done(job)
@@ -342,7 +350,7 @@ class KvPoolWorker(OffloadingWorker):
                 a, b = kvpool.shard_range(len(slots), self._world, self._rank)
                 slots, blocks = slots[a:b], blocks[a * g.blocks_per_slot : b * g.blocks_per_slot]
             if slots:
-                self._submit(job, lambda g=g, s=slots, b=blocks: eng.store(g.group_id, dst_spec.epoch, b, s, after_stream=stream))
+                self._submit(job, partial(eng.store, g.group_id, dst_spec.epoch, blocks, slots, after_stream=stream))
         self._maybe_done(job)
         return True
 
@@ -466,7 +474,8 @@ class KvPoolWorker(OffloadingWorker):
                 st = s.staged
                 self._submit(
                     s.job,
-                    lambda s=s, st=st: eng.scatter(
+                    partial(
+                        eng.scatter,
                         s.group,
                         st.gather_ptr,
                         st.gather_bytes,
@@ -480,10 +489,7 @@ class KvPoolWorker(OffloadingWorker):
             else:
                 if s.staged is not None:
                     eng.release_staging(s.staged.id)
-                self._submit(
-                    s.job,
-                    lambda s=s, stream=compute_stream: eng.load(s.group, s.epoch, s.slots, s.blocks, after_stream=stream, expedited=s.expedited),
-                )
+                self._submit(s.job, partial(eng.load, s.group, s.epoch, s.slots, s.blocks, after_stream=compute_stream, expedited=s.expedited))
             submitted.extend(s.job.parts - before)
             self._maybe_done(s.job)
         return submitted

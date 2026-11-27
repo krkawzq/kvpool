@@ -26,7 +26,12 @@ def test_items_sharing_a_block_combine_in_prompt_order() -> None:
 
 def test_only_full_blocks_get_extras() -> None:
     assert block_extras(64, [MediaSpan(100, 50, "x")], 127) == []
-    assert [b for b, _ in block_extras(64, [MediaSpan(100, 50, "x")], 128)] == [1]
+    extras = block_extras(64, [MediaSpan(100, 50, "x")], 128)
+    assert extras is not None and [b for b, _ in extras] == [1]
+
+
+def test_empty_or_negative_ranges_overlap_nothing() -> None:
+    assert block_extras(64, [MediaSpan(5, 0, "z"), MediaSpan(-3, 10, "n")], 128) == []
 
 
 def test_an_item_without_a_content_hash_cannot_be_keyed() -> None:

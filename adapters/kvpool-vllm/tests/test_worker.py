@@ -294,5 +294,5 @@ def test_backend_stats_are_the_engine_transfer_counters() -> None:
     w, _ = make_worker(rank=0, world=1)
     stats = w.get_backend_stats()
     assert stats is not None
-    assert (stats["h2d_bytes"], stats["h2d_busy_us"], stats["d2h_jobs"], stats["failed_jobs"]) == (1000.0, 5e5, 3.0, 2.0)
+    assert (stats["h2d_bytes"], stats["h2d_busy_us"], stats["d2h_jobs"], stats["h2d_failures"], stats["d2h_failures"]) == (1000.0, 5e5, 3.0, 2.0, 0.0)
     assert stats["d2h_bytes"] == 0.0

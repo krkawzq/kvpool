@@ -2,8 +2,8 @@
 //! only re-exports it with the schema-level helper callers normally need.
 
 pub use kvpool_core::key::{
-    block_key, chain_keys, combine_extra, decode_keys, encode_keys, extend_keys, namespace, BlockExtra, BlockKey, KeyChain, KeyError, KeyList,
-    Namespace, SHARDS,
+    block_key, chain_keys, combine_extra, decode_keys, encode_keys, extend_keys, multimodal_block_extras, multimodal_extra, namespace, BlockExtra,
+    BlockKey, KeyChain, KeyError, KeyList, MultimodalItem, Namespace, SHARDS,
 };
 
 use kvpool_core::{Schema, SchemaError};

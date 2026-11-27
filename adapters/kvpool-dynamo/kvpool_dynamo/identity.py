@@ -7,13 +7,13 @@ independently, so both follow these rules exactly:
 - ``tenant`` = the engine's cache salt (UTF-8), empty without one.
 - ``adapter`` = ``lora_name ‖ "\\0" ‖ lora_path`` (UTF-8), ``None`` without
   LoRA (``adapter_id`` below).
-- Multimodal extras (``block_extras``): every full block of the route group
-  that overlaps a media item's placeholder range gets
-  ``combine_extra(parts)``, where ``parts`` lists, for each overlapping item
-  in prompt order (by offset, ties in request order), the item's content
-  hash (vLLM ``mm_hash``, UTF-8) followed by the item's offset relative to
-  the block start as 8-byte little-endian signed integer. This mirrors
-  vLLM's own block-hash extra keys ``("mm", mm_hash, offset - block_start)``.
+- Multimodal extras (``block_extras``): the core rule
+  ``kvpool.multimodal_block_extras`` over the items' ``(content hash,
+  offset, length)``, the content hash being vLLM's ``mm_hash`` (UTF-8).
+  Every full block overlapping an item's placeholder range gets
+  ``combine_extra`` of ``[mm_hash, offset - block_start as i64 LE]`` for
+  each overlapping item in prompt order, mirroring vLLM's own block-hash
+  extra keys ``("mm", mm_hash, offset - block_start)``.
 """
 
 from __future__ import annotations
@@ -54,23 +54,15 @@ def block_extras(
     prompt cannot be keyed, see B9)."""
     if block_tokens <= 0:
         raise ValueError("block_tokens must be positive")
-    full = num_tokens // block_tokens
-    parts: dict[int, list[bytes]] = {}
-    for span in sorted(spans, key=lambda s: s.offset):
+    items: list[tuple[bytes, int, int]] = []
+    for span in spans:
         content = span.content
         if not content:
             return None
-        data = content.encode() if isinstance(content, str) else bytes(content)
-        if span.length <= 0 or span.offset < 0:
-            continue
-        first = span.offset // block_tokens
-        last = min((span.offset + span.length - 1) // block_tokens, full - 1)
-        for block in range(first, last + 1):
-            relative = span.offset - block * block_tokens
-            parts.setdefault(block, []).extend(
-                (data, relative.to_bytes(8, "little", signed=True))
-            )
-    return [(block, kvpool.combine_extra(p)) for block, p in sorted(parts.items())]
+        if span.offset >= 0 and span.length > 0:
+            data = content.encode() if isinstance(content, str) else bytes(content)
+            items.append((data, span.offset, span.length))
+    return kvpool.multimodal_block_extras(items, block_tokens, max(num_tokens, 0))
 
 
 __all__ = ["MediaSpan", "adapter_id", "block_extras", "tenant_bytes"]

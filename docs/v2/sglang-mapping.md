@@ -7,7 +7,7 @@ SGLang 侧依据 `sgl-project/sglang` main 分支（2026-11-27）的三个文件
 ## 1. 结论
 
 - `HiCacheStorage` 的全部方法都能只用 kvpool 公共 API（`CacheSession` 的 worker 会话加 `PoolHandle`）实现，**不需要改核心**。mock 一致性测试用纯 Python 实现了这一映射，在真实 daemon 上跑通 `exists / get / set / batch_*`、零拷贝的 `batch_get_v1 / batch_set_v1`、MLA 单 rank 写、TP `all_reduce(MIN)` 对齐命中长度、跨节点 prefetch 的 `best_effort` 与 `wait_complete` 策略，以及 daemon 不可达时按未命中处理。
-- 需要注意的语义差异有四处，下文逐一说明：key 规则（§3）、页大小与布局（§4）、host 池的共享方式与"零拷贝"的含义（§6）、写入时"已存在"与"无空间"在 Python API 中无法区分（§5.3）。
+- 需要注意的语义差异有四处，下文逐一说明：key 规则（§3）、页大小与布局（§4）、host 池的共享方式与"零拷贝"的含义（§6）、写入时"已存在"与"无空间"只有计数、不区分到每个 key（§5.3）。
 - 路由集成（`RouterClient`、GPU 事件）同样可以不改核心完成，前提是 frontend 也用 SGLang 的页哈希作 key，以 `RouteRequest(keys=..., group=...)` 输入（§8）。
 
 ## 2. SGLang 的 L3 调用方式（要点）
@@ -50,7 +50,7 @@ SGLang 侧依据 `sgl-project/sglang` main 分支（2026-11-27）的三个文件
 | `exists(key)` | 同上，单 key | |
 | `batch_get_v1(keys, host_indices)` | 按策略等待 `query_ready{tag}`（`wakeup_fd`）→ `acquire(keys)` → 对前 `lease.ready` 个槽位 `memcpy(slot_addr → host 页)` → 校验 lease 未丢失 → `release` | 返回每页成功与否，从第一个未就绪页起为 False（与 SGLang "失败即停"一致）。拷贝期间 lease 已过期或随会话丢失时（`lease_state().lost`）整批作废 |
 | `batch_get(keys, target_locations)` / `get` | 同上，目标是调用方给的缓冲 | 未命中的位置为 None |
-| `batch_set_v1(keys, host_indices)` | `reserve(keys, parents)` → 对有槽位的 key `memcpy(host 页 → slot)` → `commit` | 返回每页成功与否；commit 由 daemon 写槽位头与 crc32c 后发布 |
+| `batch_set_v1(keys, host_indices)` | `reserve(keys, parents)` → 对有槽位的 key `memcpy(host 页 → slot)` → `commit` | 返回每页成功与否（无槽位的页按 `Reservation.present/full` 判定，§5.3）；commit 由 daemon 写槽位头与 crc32c 后发布 |
 | `batch_set(keys, values)` / `set` | 同上，源是调用方的页 | |
 | `batch_exists_v2 / batch_get_v2 / batch_set_v2` | 每个 sidecar 池（`PoolName.MAMBA/SWA/INDEXER`）一个 kvpool 组：State 组、Sliding 组 | `all_pages` 即逐页同链；`trailing_pages` 只需末尾若干页，对应 `Sliding{window}` 组。`kv_hit_pages` 取各池最小值，与 kvpool 多组查询后取最小一致 |
 | `clear()` | 不提供 | 驱逐由 daemon 统一负责；L3 不能删别人的块 |
@@ -73,7 +73,12 @@ SGLang 侧依据 `sgl-project/sglang` main 分支（2026-11-27）的三个文件
 
 ### 5.3 写入时的"已存在"与"无空间"
 
-`reserve` 的线协议回复带 `present` 与 `full` 计数（contract §4.4），但 Python 的 `Reservation` 只有 `slots: list[int | None]`，`None` 无法区分"已存在/正在写"与"池满"。L3 `set` 需要前者算成功、后者算失败，映射里对含 `None` 的批次多发一次 `query(prefetch=False)` 判断前导已就绪的 key。建议在 `Reservation` 上补 `present`/`full`（或每槽位原因），非必需。
+`Reservation.slots` 中的 `None` 有两种原因：key 已存在（或正被别人写入），或池中没有空间；`Reservation.present` 与 `Reservation.full` 分别给出两者的个数（contract §4.4）。L3 `set` 需要前者算成功、后者算失败，映射直接按计数判定，不再额外查询：
+
+- `full == 0`：所有无槽位的 key 都已存在，整批成功；
+- `full > 0`：无槽位的 key 一律报失败。只有 `present == 0` 时这是精确的；两种原因混在同一批时计数不能对应到具体 key，已存在的页也报失败，SGLang 之后可能重写——重写时 `reserve` 会把它计入 `present`，结果仍正确，只多一次 `reserve`。
+
+需要逐 key 精确区分时，可在 `Reservation` 上补每槽位原因，非必需。
 
 ## 6. host 池的共享方式与零拷贝
 
@@ -103,4 +108,4 @@ SGLang 侧依据 `sgl-project/sglang` main 分支（2026-11-27）的三个文件
 |---|---|
 | 无需改核心 | 全部 `HiCacheStorage` 方法；三种 prefetch 策略；MLA 单 rank 写；TP `MIN` 对齐；跨节点命中（query 自带拉取）；磁盘层命中（query 自带提升）；故障时按未命中处理；router 的 key 输入与 GPU 事件 |
 | 语义差异，需在适配层处理 | key 来自 SGLang 哈希而不是 SDK（§3）；非 MLA 用每 rank 独立 key 而不是 PerRank 组（§3）；page_size 与 block_tokens、页字节与 bytes_per_block 必须一致，布局计入 fingerprint（§4）；L3 读写是一次 host→host 拷贝（§6）；`clear` 不提供 |
-| 建议的小改进（非必需） | `Reservation` 补 `present`/`full`（§5.3） |
+| 建议的小改进（非必需） | `Reservation` 补每槽位的无槽位原因，使混合批次精确（§5.3） |

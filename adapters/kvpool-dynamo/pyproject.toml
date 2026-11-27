@@ -18,3 +18,12 @@ packages = ["kvpool_dynamo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+files = ["kvpool_dynamo", "tests"]
+
+[[tool.mypy.overrides]]
+# msgpack ships no type information; only the fake router uses it.
+module = ["msgpack"]
+ignore_missing_imports = true

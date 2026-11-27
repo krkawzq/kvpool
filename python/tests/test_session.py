@@ -28,7 +28,7 @@ def test_query_acquire_release(daemon: FakeServer, schema: kvpool.Schema) -> Non
     with connect(daemon, schema, client_name="py") as s:
         assert s.epoch == 1 and s.schema == schema
         p = s.query(8, k)
-        assert (p.ready, p.pending, p.status, p.state) == (4, 0, "ok", "ready")
+        assert (p.ready, p.pending, p.status, p.state, p.busy_retry_ms) == (4, 0, "ok", "ready", 0)
         assert p.tiers["host"] == 4
         lease = s.acquire(8, k)
         assert (lease.ready, lease.status, len(lease.slots), lease.epoch) == (4, "ok", 4, 1)
@@ -91,12 +91,23 @@ def test_reserve_commit_and_deferred_ops(daemon: FakeServer, schema: kvpool.Sche
         s.commit(r, failed=[1])
         s.touch(8, k)
         s.pin_prefix(8, k, 1000)
-        s.report(kvpool.LoadReport("n0/r0", 1, decoding=2, waiting=[("a", 100, 0)]), [kvpool.GpuEvent.cleared()])
+        load = kvpool.LoadReport("n0/r0", 1, decoding=2, waiting=[("a", 100, 0)], h2d_bytes=4096, h2d_jobs=3, d2h_jobs=1, h2d_failures=2)
+        assert load.transfer == {"h2d_bytes": 4096, "h2d_busy_us": 0, "h2d_jobs": 3, "d2h_bytes": 0, "d2h_busy_us": 0, "d2h_jobs": 1, "h2d_failures": 2, "d2h_failures": 0}
+        s.report(load, [kvpool.GpuEvent.cleared()])
         s.flush()
         assert wait_for(lambda: daemon.stats()["ops"].get("gpu_events", 0) == 1)
         st = daemon.stats()
         assert st["batches"] == before + 1
         assert st["blocks"] == 2 and st["reports"] == 1
+        again = s.reserve(8, k, parents_of(k))
+        assert (again.present, again.full) == (2, 0)
+        assert again.slots[0] is None and again.slots[1] is not None and again.slots[2] is None
+        s.commit(again, ok=False)
+        big = keys_of(schema, 300, 50)
+        over = s.reserve(8, big, parents_of(big))
+        assert over.status == "ok" and over.present == 0
+        assert over.full == sum(x is None for x in over.slots) == 48, "the fake pool has 256 slots, 4 in use"
+        s.commit(over, ok=False)
         snap = kvpool.GpuEvent.snapshot(8, k)
         s.report(None, [snap, kvpool.GpuEvent.stored(8, b"", k), kvpool.GpuEvent.removed(8, k[:16])])
         s.flush()

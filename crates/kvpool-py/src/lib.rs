@@ -178,6 +178,25 @@ fn combine_extra<'py>(py: Python<'py>, parts: Vec<Vec<u8>>) -> Bound<'py, PyByte
     PyBytes::new(py, &key::combine_extra(&refs).to_le_bytes())
 }
 
+#[pyfunction]
+fn multimodal_extra<'py>(py: Python<'py>, items: Vec<(Vec<u8>, i64)>) -> Bound<'py, PyBytes> {
+    let refs: Vec<(&[u8], i64)> = items.iter().map(|(h, o)| (h.as_slice(), *o)).collect();
+    PyBytes::new(py, &key::multimodal_extra(&refs).to_le_bytes())
+}
+
+#[pyfunction]
+#[pyo3(signature = (items, block_tokens, num_tokens = None))]
+fn multimodal_block_extras<'py>(
+    py: Python<'py>,
+    items: Vec<(Vec<u8>, u64, u64)>,
+    block_tokens: u32,
+    num_tokens: Option<u64>,
+) -> PyResult<Vec<(u32, Bound<'py, PyBytes>)>> {
+    let refs: Vec<key::MultimodalItem<'_>> = items.iter().map(|(hash, start, length)| key::MultimodalItem { hash, start: *start, length: *length }).collect();
+    let extras = key::multimodal_block_extras(&refs, block_tokens, num_tokens.unwrap_or(u64::MAX)).map_err(key_err)?;
+    Ok(extras.iter().map(|e| (e.block, PyBytes::new(py, &e.hash.to_le_bytes()))).collect())
+}
+
 #[pyclass(module = "kvpool._native")]
 struct KeyChain {
     inner: key::KeyChain,
@@ -482,7 +501,10 @@ impl LoadReport {
     #[new]
     #[pyo3(signature = (
         replica, seq, *, waiting = Vec::new(), prefilling = Vec::new(), decoding = 0, decoding_kv_tokens = 0, kv_usage = 0.0,
-        step_tokens = 0, step_ms = 0.0, step_prefill_tokens = 0, h2d_bytes = 0, h2d_busy_us = 0, d2h_bytes = 0, d2h_busy_us = 0
+        step_tokens = 0, step_ms = 0.0, step_prefill_tokens = 0, h2d_bytes = 0, h2d_busy_us = 0, h2d_jobs = 0, d2h_bytes = 0, d2h_busy_us = 0,
+        d2h_jobs = 0,
+        h2d_failures = 0,
+        d2h_failures = 0
     ))]
     fn new(
         replica: &str,
@@ -497,8 +519,12 @@ impl LoadReport {
         step_prefill_tokens: u32,
         h2d_bytes: u64,
         h2d_busy_us: u64,
+        h2d_jobs: u64,
         d2h_bytes: u64,
         d2h_busy_us: u64,
+        d2h_jobs: u64,
+        h2d_failures: u64,
+        d2h_failures: u64,
     ) -> PyResult<Self> {
         let queue = |v: Vec<(String, u32, u32)>| v.into_iter().map(|(id, p, c)| QueuedRequest(id, p, c)).collect();
         Ok(LoadReport {
@@ -514,9 +540,29 @@ impl LoadReport {
                 step_tokens,
                 step_ms,
                 step_prefill_tokens,
-                transfer: TransferCounters { h2d_bytes, h2d_busy_us, d2h_bytes, d2h_busy_us, ..TransferCounters::default() },
+                transfer: TransferCounters { h2d_bytes, h2d_busy_us, h2d_jobs, d2h_bytes, d2h_busy_us, d2h_jobs, h2d_failures, d2h_failures },
             },
         })
+    }
+
+    /// The cumulative transfer counters carried by this report.
+    #[getter]
+    fn transfer<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let t = self.inner.transfer;
+        let d = PyDict::new(py);
+        for (k, v) in [
+            ("h2d_bytes", t.h2d_bytes),
+            ("h2d_busy_us", t.h2d_busy_us),
+            ("h2d_jobs", t.h2d_jobs),
+            ("d2h_bytes", t.d2h_bytes),
+            ("d2h_busy_us", t.d2h_busy_us),
+            ("d2h_jobs", t.d2h_jobs),
+            ("h2d_failures", t.h2d_failures),
+            ("d2h_failures", t.d2h_failures),
+        ] {
+            d.set_item(k, v)?;
+        }
+        Ok(d)
     }
 }
 
@@ -587,6 +633,14 @@ impl Prefix {
         d.set_item("disk", t.disk)?;
         d.set_item("remote", t.remote)?;
         Ok(d)
+    }
+
+    /// Non-zero: the fill of the key after `ready + pending` was refused
+    /// because the daemon's fill budget is exhausted; for this many ms the
+    /// session does not query that key and the ones after it again.
+    #[getter]
+    fn busy_retry_ms(&self) -> u32 {
+        self.inner.busy_retry_ms
     }
 
     #[getter]
@@ -725,13 +779,33 @@ impl Reservation {
         self.inner.slots.clone()
     }
 
+    /// Keys without a slot because they are already present (or being
+    /// written by someone else).
+    #[getter]
+    fn present(&self) -> u32 {
+        self.inner.present
+    }
+
+    /// Keys without a slot because the pool had no room.
+    #[getter]
+    fn full(&self) -> u32 {
+        self.inner.full
+    }
+
     #[getter]
     fn status(&self) -> &'static str {
         status_str(&self.inner.status)
     }
 
     fn __repr__(&self) -> String {
-        format!("Reservation(id={}, slots={:?}, status={:?})", self.inner.id.0, self.inner.slots, self.status())
+        format!(
+            "Reservation(id={}, slots={:?}, present={}, full={}, status={:?})",
+            self.inner.id.0,
+            self.inner.slots,
+            self.inner.present,
+            self.inner.full,
+            self.status()
+        )
     }
 }
 
@@ -1558,7 +1632,7 @@ impl TransferEngine {
     #[new]
     #[pyo3(signature = (
         pool, layout, *, rank = 0, ranks = 1, staging_mib = 128, chunk_mib = 8, copy_threads = 3, numa = None,
-        cpus = None, gpu_staging_mib = 256, zero_copy = "auto"
+        cpus = None, gpu_staging_mib = 256, zero_copy = "auto", prefault_write = true, prefault_mib_per_s = 4096
     ))]
     fn new(
         py: Python<'_>,
@@ -1573,6 +1647,8 @@ impl TransferEngine {
         cpus: Option<Vec<usize>>,
         gpu_staging_mib: u64,
         zero_copy: &str,
+        prefault_write: bool,
+        prefault_mib_per_s: u64,
     ) -> PyResult<Self> {
         let zero_copy = match zero_copy {
             "auto" => kvpool_cuda::ZeroCopy::Auto,
@@ -1591,6 +1667,8 @@ impl TransferEngine {
             cpus: cpus.unwrap_or_default(),
             gpu_staging_bytes: gpu_staging_mib << 20,
             zero_copy,
+            prefault_write,
+            prefault_bytes_per_sec: prefault_mib_per_s << 20,
         };
         let view = pool.get().inner.view();
         let inner = py.detach(|| kvpool_cuda::TransferEngine::new(view, layout, cfg)).map_err(cuda_err)?;
@@ -1698,6 +1776,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(namespace, m)?)?;
     m.add_function(wrap_pyfunction!(chain_keys, m)?)?;
     m.add_function(wrap_pyfunction!(combine_extra, m)?)?;
+    m.add_function(wrap_pyfunction!(multimodal_extra, m)?)?;
+    m.add_function(wrap_pyfunction!(multimodal_block_extras, m)?)?;
     m.add_function(wrap_pyfunction!(shard_range, m)?)?;
     m.add_function(wrap_pyfunction!(padded_shard_slots, m)?)?;
     m.add_class::<KeyChain>()?;

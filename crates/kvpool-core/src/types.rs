@@ -135,6 +135,10 @@ pub struct TransferCounters {
     pub d2h_bytes: u64,
     pub d2h_busy_us: u64,
     pub d2h_jobs: u64,
+    /// Jobs that failed (host to GPU: loads and stages; GPU to host:
+    /// stores), not counted in the bytes, busy time and jobs above.
+    pub h2d_failures: u64,
+    pub d2h_failures: u64,
 }
 
 /// One scheduling step's load of a replica.

@@ -42,7 +42,7 @@ held 的 route 会占用一个线程直到 router 回答，因此 frontend 应�
 
 - 给出 `kvpool.Schema` 时，`RouterClient(schemas=[schema])` 在 frontend 本地计算 route group 的 key，router 不再哈希；`Placement.keys` 返回这些 key。只给 schema 名时，router 计算并在决定中返回 key。
 - `tenant` = 引擎 cache salt（含 Dynamo worker 加的 `dynamo-cache-salt:` 前缀）；`adapter` = `lora_name ‖ "\0" ‖ lora_path`（与 v1 逐字节相同，contract §2.1）。
-- 多模态：route group 的每个满块，若与某个多模态条目的占位区间重叠，就附加 `combine_extra(parts)`。`parts` 按条目在 prompt 中的顺序（offset 升序，相同时按请求顺序）依次放入该条目的内容哈希（vLLM `mm_hash`，UTF-8）和条目相对块起点的偏移（8 字节小端有符号整数）。这对应 vLLM 自己的块哈希附加键 `("mm", mm_hash, offset - block_start)`。
+- 多模态：route group 的每个满块，若与某个多模态条目的占位区间重叠，就附加 `combine_extra(parts)`。`parts` 按条目在 prompt 中的顺序（offset 升序，相同时按请求顺序）依次放入该条目的内容哈希（vLLM `mm_hash`，UTF-8）和条目相对块起点的偏移（8 字节小端有符号整数）。这对应 vLLM 自己的块哈希附加键 `("mm", mm_hash, offset - block_start)`。规则本身由核心 `kvpool.multimodal_block_extras` 实现，`block_extras` 只负责把 `MediaSpan` 转成条目，并在有条目缺内容哈希时返回 `None`（整个 prompt 不可 key）。
 - 无法给出 key 的请求按 `cacheable=False` 发出，只按负载放置：任一多模态条目没有内容哈希，只知道 schema 名而不知块大小（`block_tokens` 未给）时的多模态请求，以及没有 token 的请求（如 prompt embeds）。
 - **引擎侧（F）必须按同一规则计算**，否则 frontend 的 key 与 daemon 中的 key 对不上。frontend 发给 worker 的 `mm_hashes` 是 `mm_hash or identifier`，worker 侧应使用 `mm_feature.mm_hash`（不含 LoRA 前缀的 identifier）作为内容哈希。
 

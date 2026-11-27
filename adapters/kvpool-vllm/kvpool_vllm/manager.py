@@ -205,6 +205,7 @@ class KvPoolManager(OffloadingManager):
         n = self._all_blocks(r, g)
         if n <= i:
             return None
+        assert r.keys is not None
         keys = r.keys.keys(g, i, n)
         batch = self._session.batch()
         batch.query(g, keys, prefetch=True)
@@ -363,7 +364,7 @@ class KvPoolManager(OffloadingManager):
             if loc is not None:
                 r, g, i = loc
                 per_group.setdefault(g, []).append(i)
-        if r is None:
+        if r is None or r.keys is None:
             return
         for g, idxs in per_group.items():
             n = self._ensure_keys(r, g, max(idxs) + 1)
@@ -388,7 +389,7 @@ class KvPoolManager(OffloadingManager):
         slots: dict[int, list[int]] = {}
         epoch: int | None = None
         for g, items in per_group.items():
-            assert r is not None
+            assert r is not None and r.keys is not None
             n = self._ensure_keys(r, g, max(i for _, i in items) + 1)
             items = [(k, i) for k, i in items if i < n]
             if not items:
@@ -527,13 +528,16 @@ class KvPoolManager(OffloadingManager):
             self._worker_stats[rank] = dict(counters)
 
     def _transfer_totals(self) -> dict[str, int]:
-        """The replica's cumulative transfer counters: bytes summed over the
-        ranks, busy time of the busiest rank (ranks transfer concurrently)."""
+        """The replica's cumulative transfer counters: bytes and jobs summed
+        over the ranks, busy time of the busiest rank (ranks transfer
+        concurrently)."""
         out = {}
         for d in ("h2d", "d2h"):
             ranks = self._worker_stats.values()
             out[f"{d}_bytes"] = int(sum(s.get(f"{d}_bytes", 0.0) for s in ranks))
             out[f"{d}_busy_us"] = int(max((s.get(f"{d}_busy_us", 0.0) for s in ranks), default=0.0))
+            out[f"{d}_jobs"] = int(sum(s.get(f"{d}_jobs", 0.0) for s in ranks))
+            out[f"{d}_failures"] = int(sum(s.get(f"{d}_failures", 0.0) for s in ranks))
         return out
 
     def has_pending_work(self) -> bool:
