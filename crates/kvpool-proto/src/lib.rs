@@ -35,7 +35,7 @@ pub use kvpool_core::{BlockKey, KeyList};
 use front::{Held, Outcome, RouteRequest, Routed};
 use peer::{NetHello, NetHelloReply, PeerAcquire, PeerGrant, PeerRelease, PeerReleased};
 use session::{Batch, BatchReply, SessionEvent};
-use stream::{DirDelta, DirReset, DirSnapshot, Gather, Gathered, GpuEvents, Heartbeat, NodeStats, Replicas, Resync, Subscribe};
+use stream::{DirDelta, DirReset, DirSnapshot, Gather, Gathered, GpuEvents, GpuResync, Heartbeat, NodeStats, Replicas, Resync, Subscribe};
 
 /// Requests to a daemon, on its Unix session socket or its TCP peer port.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,6 +51,7 @@ pub enum DaemonRequest {
     Subscribe(Subscribe),
     Resync(Resync),
     Gather(Gather),
+    GpuResync(GpuResync),
     Ping,
 }
 
@@ -63,7 +64,7 @@ impl DaemonRequest {
             R::Batch(_) => matches!(role, Role::Scheduler | Role::Worker),
             R::NetHello(_) | R::PeerAcquire(_) | R::PeerRelease(_) => role == Role::Peer,
             R::Subscribe(_) | R::Resync(_) => matches!(role, Role::Router | Role::Peer | Role::Tool),
-            R::Gather(_) => role == Role::Router,
+            R::Gather(_) | R::GpuResync(_) => role == Role::Router,
         }
     }
 }

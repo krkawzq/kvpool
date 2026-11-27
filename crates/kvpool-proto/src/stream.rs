@@ -41,6 +41,14 @@ pub struct Resync {
     pub shard: u16,
 }
 
+/// Router to daemon: ask the session that registered `replica` for a GPU
+/// snapshot. The daemon forwards it as a `gpu_resync_requested` session
+/// event and answers `ok`, or `gone` when no such replica is attached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuResync {
+    pub replica: ReplicaName,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirSnapshot {
     pub shard: u16,
@@ -112,9 +120,10 @@ pub struct Replicas {
 pub struct GpuEvents {
     pub replica: ReplicaName,
     pub generation: ReplicaGeneration,
-    /// Increases by one per frame of this replica generation; a gap means
-    /// events were dropped and the router must fall back to estimating the
-    /// replica's GPU contents until the next `cleared`.
+    /// Increases by one per frame of this replica generation. On a gap the
+    /// router marks the replica's GPU view suspect, sends `gpu_resync`, and
+    /// replaces the view when the `snapshot` events arrive; until then it
+    /// prices the suspect entries like speculative ones.
     pub seq: u64,
     pub events: Vec<GpuEvent>,
 }

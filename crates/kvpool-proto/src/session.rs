@@ -166,4 +166,7 @@ pub enum SessionEvent {
     QueryReady { notify: u64, prefix: PrefixState },
     /// A reservation expired before its commit; its slots were freed.
     ReservationLost { reservation: ReservationId, error: WireError },
+    /// A router lost GPU events of this session's replica; answer with a
+    /// `gpu_events` op carrying a `snapshot` per cacheable group.
+    GpuResyncRequested,
 }

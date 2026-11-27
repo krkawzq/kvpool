@@ -209,6 +209,9 @@ pub enum Wakeup {
     ReservationLost(ReservationId, WireError),
     /// Connected, detached, or a new epoch.
     StateChanged,
+    /// A router asked for a GPU snapshot of this session's replica; report
+    /// `GpuEvent::Snapshot` for each cacheable group.
+    GpuResyncRequested,
 }
 
 #[derive(Clone, Debug, PartialEq)]

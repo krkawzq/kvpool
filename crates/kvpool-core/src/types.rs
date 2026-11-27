@@ -177,6 +177,11 @@ pub enum GpuEvent {
     Removed { group: u32, keys: KeyList },
     /// Everything was dropped (cache reset, restart of the engine core).
     Cleared,
+    /// The complete set of resident keys of `group`; replaces the
+    /// receiver's view of that group. Adapters send one after registering
+    /// and whenever the daemon forwards a `gpu_resync_requested` event, so
+    /// a receiver that saw a gap in the event sequence can recover exactly.
+    Snapshot { group: u32, keys: KeyList },
 }
 
 /// Storage tier of a block copy.

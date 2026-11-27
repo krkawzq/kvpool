@@ -107,6 +107,7 @@ fn every_daemon_request_round_trips() {
                 GpuEvent::Stored { group: 8, parent: BlockKey::NONE, keys: keys(2) },
                 GpuEvent::Removed { group: 8, keys: keys(1) },
                 GpuEvent::Cleared,
+                GpuEvent::Snapshot { group: 8, keys: keys(3) },
             ],
         },
         Op::Ping,
@@ -120,6 +121,7 @@ fn every_daemon_request_round_trips() {
         DaemonRequest::PeerRelease(PeerRelease { lease: LeaseId(3), read_bytes: 1024 * 116_928 }),
         DaemonRequest::Subscribe(Subscribe { subscriber: "router-a".into(), directory: true, telemetry: true, shards: Some(vec![0, 63]) }),
         DaemonRequest::Resync(Resync { shard: 17 }),
+        DaemonRequest::GpuResync(GpuResync { replica: ReplicaName::new("n0/r1").unwrap() }),
         DaemonRequest::Gather(Gather {
             group: 8,
             keys: keys(4),
@@ -243,6 +245,7 @@ fn every_daemon_response_round_trips() {
         DaemonResponse::Event(SessionEvent::LeaseLost { lease: LeaseId(1), error: WireError::Expired }),
         DaemonResponse::Event(SessionEvent::QueryReady { notify: 7, prefix: PrefixState { ready: 4, ..Default::default() } }),
         DaemonResponse::Event(SessionEvent::ReservationLost { reservation: ReservationId(4), error: WireError::Expired }),
+        DaemonResponse::Event(SessionEvent::GpuResyncRequested),
     ];
     for (i, r) in resps.iter().enumerate() {
         let flags = if matches!(r, DaemonResponse::Event(_)) { Flags::EVENT } else { Flags::REPLY | Flags::MORE };

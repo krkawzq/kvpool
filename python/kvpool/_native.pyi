@@ -262,7 +262,7 @@ class Reservation:
 @final
 class Wakeup:
     @property
-    def kind(self) -> Literal["lease_updated", "lease_lost", "query_ready", "reservation_lost", "state_changed"]: ...
+    def kind(self) -> Literal["lease_updated", "lease_lost", "query_ready", "reservation_lost", "state_changed", "gpu_resync_requested"]: ...
     @property
     def id(self) -> int:
         """Lease id, query notify tag or reservation id; 0 for state changes."""

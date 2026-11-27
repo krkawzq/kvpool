@@ -216,10 +216,10 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 | `pin_prefix` | group, keys, ttl_ms | `pinned {count}` | soft pin |
 | `register_replica` | spec | `registered {generation}` | 每会话至多一个副本；同名重新注册就地替换（generation+1），旧会话的注册失效（其后续上报回 `gone`）（B1） |
 | `report_load` | report | `ok` | daemon 填 `at_ms`；`report.replica` 必须是本会话注册的副本 |
-| `gpu_events` | events | `ok` | 本会话副本的 GPU 前缀缓存变化，按上报顺序转发（B18） |
+| `gpu_events` | events | `ok` | 本会话副本的 GPU 前缀缓存变化，按上报顺序转发（B18）。事件为 `stored`/`removed`/`cleared`/`snapshot`；`snapshot{group, keys}` 是该组的完整驻留集合，替换接收方视图。适配层在注册后、以及收到 `gpu_resync_requested` 事件时，为每个可缓存组发送一次 snapshot |
 | `ping` | — | `pong` | |
 
-会话事件（`EVENT` 帧，`DaemonResponse::Event`）：`lease_update(LeaseView)`、`lease_lost{lease, error}`、`query_ready{notify, prefix}`、`reservation_lost{reservation, error}`。
+会话事件（`EVENT` 帧，`DaemonResponse::Event`）：`lease_update(LeaseView)`、`lease_lost{lease, error}`、`query_ready{notify, prefix}`、`reservation_lost{reservation, error}`、`gpu_resync_requested`（SDK 映射为 `Wakeup::GpuResyncRequested`）。
 
 ### 4.5 peer（daemon 间 RDMA 读）
 
@@ -245,6 +245,10 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 ### 4.7 gather（router → daemon）
 
 `gather {group, keys, parents, sources: [{node, addr, from, to}], promote, request_id}` → `gathered {promoting, pulling, rejected}`：为某请求预先把块带到副本所在节点；仅磁盘的块（`promote` 时）提升，`keys[from..to]` 从各源拉取；不为任何人 pin。
+
+### 4.7.1 gpu_resync（router → daemon → 引擎）
+
+`gpu_resync {replica}`（仅 router 角色）→ `ok`，或在该副本未 attached 时回 `gone`。daemon 向注册该副本的会话推送 `gpu_resync_requested` 事件；适配层随下一次 flush 上报每个可缓存组的 `snapshot`。router 在 `gpu_events.seq` 出现缺口时：把该副本的 GPU 视图标记为可疑（按推测条目计价），发送 `gpu_resync`，收到 snapshot 后整体替换视图。
 
 ### 4.8 frontend ↔ router
 
@@ -336,7 +340,7 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RD
 
 - 副本身份 = `ReplicaName` + generation；同名重新注册就地替换并清理旧代的 GPU 视图、负载与预约（B1）；持有集合用动态 bitset（无 64 上限）。
 - 定时器最小堆管理 hold 截止与过期，按 key 的等待表唤醒 hold，单事件 O(log n)（B17）。
-- GPU 视图来自 `gpu_events`（B18）；副本无事件时退回推测模式（首 token 插入，带 TTL）；事件出现缺口时继续应用后续事件并计数，可能遗漏的块按推测条目的 TTL 老化。
+- GPU 视图来自 `gpu_events`（B18）；副本无事件时退回推测模式（首 token 插入，带 TTL）；事件出现缺口时继续应用后续事件、把视图标记为可疑并发送 `gpu_resync`（§4.7.1），收到 `snapshot` 后整体替换。
 - 打分：所有候选按预估 TTFT 取最小（B19），带宽与 prefill 速率由 `node_stats`（promote/rdma_pull 的 `bytes/busy_us`）和 `replica_load`（`transfer` 计数器、`step_prefill_tokens/step_ms`）在线 EWMA 校准，先验来自配置。
 - 输入可带 key 或 token；回复分层 `cached`（B10、B24）；`cacheable=false` 不进入 hold 与前缀匹配（B9）。
 - HA 见 §4.9；sim 场景覆盖重启 1000 次、多模态、1000 inflight。
@@ -375,7 +379,7 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RD
 | B15 | flip 只在持有状态翻转（conformance：`flips_follow_holding_only`） |
 | B16 | 分片索引 + `shard_snapshot` + 按分片流式快照 |
 | B17 | router 定时器堆（D） |
-| B18 | `GpuEvent` + `gpu_events` 流 |
+| B18 | `GpuEvent`（含 `snapshot`）+ `gpu_events` 流 + `gpu_resync` |
 | B19 | TTFT 打分（D） |
 | B20 | 带截止时间的异步批量会话 + `wakeup_fd` |
 | B21 | `Schema.min_useful_hit_tokens` + SDK 跳过 |
@@ -399,3 +403,4 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RD
 10. **router HA 的 active 判定**为“最近 5 秒处理过 route”，不引入选主协议；gather 幂等，双发无害。
 11. **stats 回复为名字到数值的映射**，名字即指标注册表，便于工具与新增计数而无需改协议。
 12. **SessionEvent 用 `event` 作标签**，避免与外层 `kind` 冲突（内部标签枚举嵌套）。
+13. **GPU 视图可精确恢复**（集成者补充）：`GpuEvent::Snapshot` + `gpu_resync` 请求链路，事件缺口后不再只能靠 TTL 老化。
