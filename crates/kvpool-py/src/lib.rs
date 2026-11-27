@@ -8,6 +8,8 @@
 
 #![allow(clippy::too_many_arguments)]
 
+mod logging;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -1812,6 +1814,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(multimodal_block_extras, m)?)?;
     m.add_function(wrap_pyfunction!(shard_range, m)?)?;
     m.add_function(wrap_pyfunction!(padded_shard_slots, m)?)?;
+    m.add_function(wrap_pyfunction!(logging::init_logging, m)?)?;
     m.add_class::<KeyChain>()?;
     m.add_class::<GroupSpec>()?;
     m.add_class::<Schema>()?;

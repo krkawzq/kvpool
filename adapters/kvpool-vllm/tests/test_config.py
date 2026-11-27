@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from array import array
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -193,3 +196,25 @@ def test_data_parallel_replicas_are_distinct_frontend_targets() -> None:
     # A worker pinned to one rank by the deployment keeps its own.
     pinned = KvPoolSpec(_dp_config(1, {"dynamo.instance_id": "8", "dynamo.dp_rank": "5"})).replica_spec()  # type: ignore[arg-type]
     assert pinned is not None and pinned.attrs["dynamo.dp_rank"] == "5" and "dynamo.dp_size" not in pinned.attrs
+
+
+def test_sdk_log_events_appear_under_vllm(tmp_path: Path) -> None:
+    got: list[logging.LogRecord] = []
+    handler = logging.Handler(logging.DEBUG)
+    handler.emit = got.append  # type: ignore[method-assign]
+    sdk = logging.getLogger("vllm.kvpool")
+    sdk.addHandler(handler)
+    old = sdk.level
+    sdk.setLevel(logging.DEBUG)
+    try:
+        spec = KvPoolSpec(offloading_config(extra={"kvpool_socket": str(tmp_path / "none.sock"), "kvpool_log_level": "debug"}))  # type: ignore[arg-type]
+        with kvpool.CacheSession.connect(spec.settings.socket, spec.schema, connect_timeout_ms=50.0):
+            pass
+        end = time.monotonic() + 5
+        while time.monotonic() < end and not any(r.name == "vllm.kvpool.sdk.session" for r in got):
+            time.sleep(0.01)
+        assert any(r.name == "vllm.kvpool.sdk.session" and "daemon not reachable" in r.getMessage() for r in got)
+    finally:
+        sdk.removeHandler(handler)
+        sdk.setLevel(old)
+        kvpool.init_logging(logger="vllm.kvpool")

@@ -93,6 +93,11 @@ class Settings:
     # Bound of the vLLM block hash -> pool key map behind GPU events; 0 sizes
     # it from the GPU KV cache.
     gpu_event_map_blocks: int = 0
+    # Level of the SDK's native log events, which appear in the vLLM output
+    # under ``vllm.kvpool``: a Python level name or a tracing filter
+    # directive (``kvpool_sdk::session=debug``); unset, ``KVPOOL_LOG`` or
+    # info.
+    log_level: str | None = None
     # Worker side.
     # Ask the daemon to fault the pool in before this worker maps it. Off:
     # with a large pool that delays the worker's session by minutes; the
@@ -132,7 +137,7 @@ class Settings:
             "replica_attrs": {str(k): str(v) for k, v in attrs.items()},
             "group_bytes": {_parse_int(k, "kvpool_group_bytes key"): _parse_int(v, "kvpool_group_bytes") for k, v in group_bytes.items()},
         }
-        strings = {"schema_name", "schema_file", "replica_name", "node_name", "zero_copy"}
+        strings = {"schema_name", "schema_file", "replica_name", "node_name", "zero_copy", "log_level"}
         floats = {"deadline_ms", "deadline_per_key_us", "max_deadline_ms", "connect_timeout_ms", "miss_recheck_ms", "epoch_wait_ms"}
         ints = {
             "min_useful_hit_tokens",

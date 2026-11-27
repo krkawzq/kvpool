@@ -621,3 +621,10 @@ class TransferEngine:
 
 def shard_range(total: int, ranks: int, rank: int) -> tuple[int, int]: ...
 def padded_shard_slots(total: int, ranks: int) -> int: ...
+def init_logging(logger: str = "kvpool", level: str | None = None) -> bool:
+    """Forwards the native ``tracing`` events to Python ``logging``, under
+    ``<logger>.<crate>.<module>`` (``kvpool.sdk.session``), from a
+    background thread. ``level`` is a tracing filter directive (``info``,
+    ``kvpool_sdk::session=debug``) or a Python level name; without it,
+    ``KVPOOL_LOG``, else ``info``. Calling it again changes the prefix and
+    the level. Returns whether this call installed the bridge."""

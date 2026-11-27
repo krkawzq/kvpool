@@ -24,6 +24,10 @@ from kvpool_vllm.config import Settings, build_schema, check_engine, pool_groups
 
 logger = init_logger(f"vllm.{__name__}")
 
+# Python logger prefix of the SDK's native log events: under ``vllm`` they
+# go to vLLM's handler, next to this adapter's own records.
+SDK_LOGGER = "vllm.kvpool"
+
 # The frontend's names for a replica's data-parallel rank and the number of
 # replicas its Dynamo instance serves (``kvpool_dynamo.directory``).
 ATTR_DP_RANK = "dynamo.dp_rank"
@@ -34,6 +38,7 @@ class KvPoolSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.settings = Settings.from_extra(self.extra_config)
+        kvpool.init_logging(logger=SDK_LOGGER, level=self.settings.log_level)
         check_engine(config)
         self.groups = pool_groups(config, self.settings)
         self.schema = build_schema(config, self.settings)

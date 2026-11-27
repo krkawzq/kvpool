@@ -301,12 +301,16 @@ dependencies = [
 name = "kvpool-py"
 version = "2.0.0"
 dependencies = [
+ "crossbeam-channel",
  "kvpool-core",
  "kvpool-cuda",
  "kvpool-proto",
  "kvpool-sdk",
+ "parking_lot",
  "pyo3",
  "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
