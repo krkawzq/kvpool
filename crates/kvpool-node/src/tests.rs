@@ -926,8 +926,11 @@ fn a_failed_device_goes_offline_alone() {
     assert!(d.node.disks().device(0).unwrap().errors().1 >= 1);
     assert_eq!(d.node.disks().device(1).unwrap().errors(), (0, 0));
     assert_eq!(d.node.local_pool().telemetry().node_stats().devices_up, 1);
+    // The index takes the device out right after the failed I/O completes.
+    wait_until("device 0 out of the index", Duration::from_secs(10), || !d.node.index().stats().classes[0].disks[0].online);
     let disks = d.node.index().stats().classes[0].disks.clone();
-    assert!(!disks[0].online && disks[0].used == 0 && disks[1].online, "the index stopped using device 0: {disks:?}");
+    assert!(disks[0].used == 0 && disks[1].online, "the index stopped using device 0: {disks:?}");
+    let text = d.node.render_metrics();
     assert_eq!(disks[1].used as usize, keys.len());
     assert!(text.contains("kvpool_daemon_disk_used_slots{node=\"node\",class=\"0\",dev=\"0\"} 0"), "{text}");
     make_disk_only(&d, &keys);
