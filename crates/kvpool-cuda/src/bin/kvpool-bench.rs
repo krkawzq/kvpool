@@ -520,7 +520,7 @@ fn xfer_bench(a: &XferArgs, load: bool) -> Result<()> {
                         for (r, e) in engines.iter().enumerate() {
                             let sh = shard_range(n as u32, ranks, r as u32);
                             let (s, b) = (&slots[sh.start as usize..sh.end as usize], &blocks[sh.start as usize..sh.end as usize]);
-                            ids.push((r, e.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: b, slots: s, after_stream: 0 }).map_err(|e| anyhow::anyhow!("{e}"))?));
+                            ids.push((r, e.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: b, slots: s, after_stream: None }).map_err(|e| anyhow::anyhow!("{e}"))?));
                         }
                     }
                     for (r, e) in engines.iter().enumerate() {
@@ -535,7 +535,7 @@ fn xfer_bench(a: &XferArgs, load: bool) -> Result<()> {
                         let blocks: Vec<u32> = (0..n as u32).map(|b| j as u32 * maxb + b).collect();
                         for (r, e) in engines.iter().enumerate() {
                             let priority = if a.expedited { Priority::Expedited } else { Priority::Normal };
-                            ids.push((r, e.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority }).map_err(|e| anyhow::anyhow!("{e}"))?));
+                            ids.push((r, e.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority }).map_err(|e| anyhow::anyhow!("{e}"))?));
                         }
                     }
                     for (r, e) in engines.iter().enumerate() {
@@ -605,7 +605,7 @@ fn sharded_load(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[Transfe
         let mut per = Vec::new();
         for (r, e) in engines.iter().enumerate() {
             let sh = shard_range(n as u32, ranks, r as u32);
-            per.push(e.stage(&StageRequest { group: 8, epoch: PoolEpoch(1), slots: &slots[sh.start as usize..sh.end as usize], total_slots: n as u32, after_stream: 0, priority }).map_err(|e| anyhow::anyhow!("stage: {e}"))?);
+            per.push(e.stage(&StageRequest { group: 8, epoch: PoolEpoch(1), slots: &slots[sh.start as usize..sh.end as usize], total_slots: n as u32, after_stream: None, priority }).map_err(|e| anyhow::anyhow!("stage: {e}"))?);
         }
         staged.push(per);
     }
@@ -626,7 +626,7 @@ fn sharded_load(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[Transfe
         for (r, e) in engines.iter().enumerate() {
             let st = &per[r];
             scatters[r].push(
-                e.scatter(&ScatterRequest { group: 8, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: n as u32, gpu_blocks: &all_blocks[j], after_stream: streams[r] as u64, release: Some(st.id), priority })
+                e.scatter(&ScatterRequest { group: 8, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: n as u32, gpu_blocks: &all_blocks[j], after_stream: Some(streams[r] as u64), release: Some(st.id), priority })
                     .map_err(|e| anyhow::anyhow!("scatter: {e}"))?,
             );
         }
@@ -701,10 +701,10 @@ fn verify(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[TransferEngin
     let slots = pick_slots(n, pool.nslots, 999);
     let blocks: Vec<u32> = (0..n as u32).collect();
     let e = &engines[0];
-    let j = e.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: 0 }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let j = e.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: None }).map_err(|e| anyhow::anyhow!("{e}"))?;
     wait_ok(e, &[j])?;
     let dst: Vec<u32> = (n as u32..2 * n as u32).collect();
-    let j = e.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &dst, after_stream: 0, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let j = e.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &dst, after_stream: None, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?;
     wait_ok(e, &[j])?;
     dev.cur()?;
     for (t, want) in kv.layout.tensors.iter().zip(&src) {
@@ -796,13 +796,13 @@ fn interfere(a: &InterfereArgs) -> Result<()> {
                 let mut ids = Vec::new();
                 if a.direction != "d2h" {
                     let blocks: Vec<u32> = (0..n as u32).collect();
-                    ids.push(engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?);
+                    ids.push(engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?);
                     bytes += n as u64 * data_bytes;
                 }
                 if a.direction != "h2d" {
                     let blocks: Vec<u32> = (n as u32..2 * n as u32).collect();
                     let slots2 = pick_slots(n, pool.nslots, it + 1_000_000);
-                    ids.push(engine.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots2, after_stream: 0 }).map_err(|e| anyhow::anyhow!("{e}"))?);
+                    ids.push(engine.store(&StoreRequest { group: 8, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots2, after_stream: None }).map_err(|e| anyhow::anyhow!("{e}"))?);
                     bytes += n as u64 * data_bytes;
                 }
                 wait_ok(&engine, &ids)?;
@@ -852,7 +852,7 @@ fn priority(a: &PriorityArgs) -> Result<()> {
                 // Two big loads queued at all times.
                 while inflight.len() < 2 {
                     let slots = pick_slots(n, pool.nslots, it);
-                    inflight.push_back(engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks[(it % 2) as usize], after_stream: 0, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?);
+                    inflight.push_back(engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks[(it % 2) as usize], after_stream: None, priority: Priority::Normal }).map_err(|e| anyhow::anyhow!("{e}"))?);
                     it += 1;
                 }
                 wait_ok(&engine, &[inflight.pop_front().unwrap()])?;
@@ -867,7 +867,7 @@ fn priority(a: &PriorityArgs) -> Result<()> {
             for i in 0..a.probes {
                 let slots = pick_slots(a.probe, pool.nslots, 5_000_000 + i as u64);
                 let t0 = Instant::now();
-                let j = engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &pblocks, after_stream: 0, priority: prio }).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let j = engine.load(&LoadRequest { group: 8, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &pblocks, after_stream: None, priority: prio }).map_err(|e| anyhow::anyhow!("{e}"))?;
                 wait_ok(&engine, &[j])?;
                 lat.push(t0.elapsed().as_secs_f64() * 1e3);
                 std::thread::sleep(Duration::from_millis(2));
@@ -933,7 +933,7 @@ fn cold_store(a: &ColdStoreArgs) -> Result<()> {
         for (name, slots) in runs {
             let f0 = minor_faults();
             let t0 = Instant::now();
-            let j = engine.store(&StoreRequest { group: 8, epoch: PoolEpoch(epoch), gpu_blocks: &blocks, slots: &slots, after_stream: 0 }).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let j = engine.store(&StoreRequest { group: 8, epoch: PoolEpoch(epoch), gpu_blocks: &blocks, slots: &slots, after_stream: None }).map_err(|e| anyhow::anyhow!("{e}"))?;
             wait_ok(&engine, &[j])?;
             let el = t0.elapsed();
             let bytes = n as u64 * data_bytes;

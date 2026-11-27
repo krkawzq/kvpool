@@ -203,8 +203,10 @@ pub struct LoadRequest<'a> {
     pub slots: &'a [u32],
     pub gpu_blocks: &'a [u32],
     /// CUDA stream (`cudaStream_t` as an integer) whose work submitted so far
-    /// must finish before the engine writes the GPU blocks; 0 for none.
-    pub after_stream: u64,
+    /// must finish before the engine writes the GPU blocks; `None` for no
+    /// dependency. `Some(0)` is the legacy default stream: the engine's
+    /// streams are non-blocking, so it is ordered like any other stream.
+    pub after_stream: Option<u64>,
     pub priority: Priority,
 }
 
@@ -215,8 +217,9 @@ pub struct StoreRequest<'a> {
     pub epoch: PoolEpoch,
     pub gpu_blocks: &'a [u32],
     pub slots: &'a [u32],
-    /// Stream that produced the blocks; the engine reads them only after it.
-    pub after_stream: u64,
+    /// Stream that produced the blocks; the engine reads them only after it
+    /// (as for `LoadRequest::after_stream`).
+    pub after_stream: Option<u64>,
 }
 
 /// First half of a sharded load: this rank's shard of `total_slots` slots,
@@ -227,7 +230,9 @@ pub struct StageRequest<'a> {
     pub epoch: PoolEpoch,
     pub slots: &'a [u32],
     pub total_slots: u32,
-    pub after_stream: u64,
+    /// The engine writes the gather area only after this stream's work
+    /// submitted so far (as for `LoadRequest::after_stream`).
+    pub after_stream: Option<u64>,
     /// Scheduled as for `LoadRequest::priority`.
     pub priority: Priority,
 }
@@ -258,8 +263,9 @@ pub struct ScatterRequest<'a> {
     pub gathered_bytes: u64,
     pub total_slots: u32,
     pub gpu_blocks: &'a [u32],
-    /// Stream on which the all-gather was issued.
-    pub after_stream: u64,
+    /// Stream on which the all-gather was issued (as for
+    /// `LoadRequest::after_stream`).
+    pub after_stream: Option<u64>,
     /// Release this staging area when the scatter completes.
     pub release: Option<StagingId>,
     /// Scheduled as for `LoadRequest::priority`.
@@ -523,8 +529,10 @@ impl TransferEngine {
         self.inner.epoch()
     }
 
-    /// Switches to a new pool view (daemon restart). Jobs of the old epoch
-    /// finish with `EpochChanged`; the old view is dropped once they have.
+    /// Switches to a new pool view (daemon restart). Once this returns,
+    /// requests of the new epoch are accepted and jobs of any other epoch,
+    /// queued or in flight, finish with `EpochChanged`; the old view is
+    /// dropped once they have.
     /// The write prefault of the old view stops before this returns and
     /// starts over on the new one.
     pub fn remap(&self, pool: HostPoolView) -> Result<(), CudaError> {

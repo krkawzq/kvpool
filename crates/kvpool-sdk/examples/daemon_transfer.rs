@@ -193,7 +193,7 @@ fn run(o: Opts) {
         let jobs: Vec<JobId> = a_slots
             .iter()
             .enumerate()
-            .map(|(j, sl)| engine.store(&StoreRequest { group: GROUP, epoch, gpu_blocks: &blocks_of(j), slots: sl, after_stream: 0 }).unwrap())
+            .map(|(j, sl)| engine.store(&StoreRequest { group: GROUP, epoch, gpu_blocks: &blocks_of(j), slots: sl, after_stream: None }).unwrap())
             .collect();
         wait_all(&engine, &jobs);
         report("d2h", pass, o.map_populate, bytes(a_slots), t.elapsed());
@@ -209,7 +209,7 @@ fn run(o: Opts) {
     let jobs: Vec<JobId> = c_slots
         .iter()
         .enumerate()
-        .map(|(j, sl)| engine.store(&StoreRequest { group: GROUP, epoch, gpu_blocks: &blocks_of(j), slots: sl, after_stream: 0 }).unwrap())
+        .map(|(j, sl)| engine.store(&StoreRequest { group: GROUP, epoch, gpu_blocks: &blocks_of(j), slots: sl, after_stream: None }).unwrap())
         .collect();
     wait_all(&engine, &jobs);
     report("d2h", "cold_second_set", o.map_populate, bytes(c_slots), t.elapsed());
@@ -232,7 +232,7 @@ fn run(o: Opts) {
             .collect()
     };
     let load_pass = |slots: &Vec<Vec<u32>>, priority: Priority| -> Vec<JobId> {
-        slots.iter().enumerate().map(|(j, sl)| engine.load(&LoadRequest { group: GROUP, epoch, slots: sl, gpu_blocks: &blocks_of(j), after_stream: 0, priority }).unwrap()).collect()
+        slots.iter().enumerate().map(|(j, sl)| engine.load(&LoadRequest { group: GROUP, epoch, slots: sl, gpu_blocks: &blocks_of(j), after_stream: None, priority }).unwrap()).collect()
     };
     let bl = lease_slots(b_keys);
     assert_eq!(&bl, b_slots);
@@ -255,7 +255,7 @@ fn run(o: Opts) {
             let background = load_pass(&bl, Priority::Normal);
             std::thread::sleep(Duration::from_millis(2));
             let t = Instant::now();
-            let st = engine.stage(&StageRequest { group: GROUP, epoch, slots: &probe, total_slots: probe.len() as u32, after_stream: 0, priority }).unwrap();
+            let st = engine.stage(&StageRequest { group: GROUP, epoch, slots: &probe, total_slots: probe.len() as u32, after_stream: None, priority }).unwrap();
             wait_all(&engine, &[st.job]);
             let j = engine
                 .scatter(&ScatterRequest {
@@ -264,7 +264,7 @@ fn run(o: Opts) {
                     gathered_bytes: st.gather_bytes,
                     total_slots: probe.len() as u32,
                     gpu_blocks: &pblocks,
-                    after_stream: 0,
+                    after_stream: None,
                     release: Some(st.id),
                     priority,
                 })

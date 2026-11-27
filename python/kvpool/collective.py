@@ -48,8 +48,9 @@ def load_sharded(
 ) -> int:
     """Loads ``slots`` into ``gpu_blocks`` with each rank reading 1/ranks of
     the host data: stage this rank's shard, wait for it, all-gather on
-    ``stream``, then scatter everything after ``stream``. Returns the scatter
-    job; the staging area is released when it completes.
+    ``stream``, then scatter everything after ``stream`` (0 is the legacy
+    default stream). Returns the scatter job; the staging area is released
+    when it completes.
 
     Every rank of the group must call it with the same ``slots`` and
     ``gpu_blocks`` order. A hook of world size 1 loads directly.

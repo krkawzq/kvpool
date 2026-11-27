@@ -36,11 +36,11 @@ class FakeEngine:
     stage_ok: bool = True
     calls: list[tuple[str, Any]] = field(default_factory=list)
 
-    def load(self, group: int, epoch: int, slots: Sequence[int], gpu_blocks: Sequence[int], *, after_stream: int = 0, expedited: bool = False) -> int:
+    def load(self, group: int, epoch: int, slots: Sequence[int], gpu_blocks: Sequence[int], *, after_stream: int | None = None, expedited: bool = False) -> int:
         self.calls.append(("load", (list(slots), expedited)))
         return 1
 
-    def stage(self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int = 0, expedited: bool = False) -> FakeStaged:
+    def stage(self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int | None = None, expedited: bool = False) -> FakeStaged:
         self.calls.append(("stage", (list(slots), total_slots, after_stream, expedited)))
         return FakeStaged()
 
@@ -49,7 +49,7 @@ class FakeEngine:
         return [FakeResult(j, self.stage_ok, None if self.stage_ok else "boom") for j in jobs]
 
     def scatter(
-        self, group: int, ptr: int, nbytes: int, total: int, gpu_blocks: Sequence[int], *, after_stream: int = 0, release: int | None = None, expedited: bool = False
+        self, group: int, ptr: int, nbytes: int, total: int, gpu_blocks: Sequence[int], *, after_stream: int | None = None, release: int | None = None, expedited: bool = False
     ) -> int:
         self.calls.append(("scatter", (ptr, total, list(gpu_blocks), after_stream, release, expedited)))
         return 99

@@ -975,11 +975,62 @@ pub mod engine {
 
     use super::*;
 
+    /// `after_stream` meaning no dependency.
+    pub const KVPOOL_NO_STREAM: u64 = u64::MAX;
+
+    fn after(stream: u64) -> Option<u64> {
+        (stream != KVPOOL_NO_STREAM).then_some(stream)
+    }
+
     /// Opaque.
     pub struct kvpool_engine_t {
         engine: TransferEngine,
-        /// Results polled from the engine that did not fit the caller's buffer.
+        /// Results taken from the engine and not yet reported. Moves from
+        /// the engine into it happen under its lock.
         backlog: Mutex<VecDeque<JobResult>>,
+    }
+
+    /// Up to `cap` unreported results: the backlog's, then everything the
+    /// engine has finished (`poll`), whose remainder stays in the backlog.
+    fn poll_results(backlog: &Mutex<VecDeque<JobResult>>, cap: usize, poll: impl FnOnce() -> Vec<JobResult>) -> Vec<JobResult> {
+        let mut b = backlog.lock();
+        b.extend(poll());
+        let k = cap.min(b.len());
+        b.drain(..k).collect()
+    }
+
+    /// Takes the results of `ids` out of the backlog into `found`.
+    fn take_backlog(backlog: &Mutex<VecDeque<JobResult>>, ids: &[JobId], found: &mut Vec<JobResult>) {
+        let mut b = backlog.lock();
+        b.retain(|r| {
+            let hit = ids.contains(&r.job) && !found.iter().any(|f| f.job == r.job);
+            if hit {
+                found.push(r.clone());
+            }
+            !hit
+        });
+    }
+
+    /// The results of `ids`, from the backlog and from `wait` (the engine's
+    /// blocking wait, which returns only its own targets and stops waiting
+    /// for one the engine no longer tracks). A concurrent poll may move a
+    /// target from the engine into the backlog while `wait` runs, so the
+    /// backlog is searched again afterwards; as such moves happen under the
+    /// backlog lock, a target the engine gave up on is in the backlog by
+    /// then unless another call already reported it.
+    fn wait_results(backlog: &Mutex<VecDeque<JobResult>>, ids: &[JobId], wait: impl FnOnce(&[JobId]) -> Vec<JobResult>) -> Vec<JobResult> {
+        let missing = |found: &[JobResult]| -> Vec<JobId> { ids.iter().copied().filter(|j| !found.iter().any(|r| r.job == *j)).collect() };
+        let mut found = Vec::new();
+        take_backlog(backlog, ids, &mut found);
+        let rest = missing(&found);
+        if !rest.is_empty() {
+            found.extend(wait(&rest));
+            let rest = missing(&found);
+            if !rest.is_empty() {
+                take_backlog(backlog, &rest, &mut found);
+            }
+        }
+        found
     }
 
     #[repr(C)]
@@ -1236,7 +1287,7 @@ pub mod engine {
             epoch: PoolEpoch(epoch),
             slots: slice(slots, n_slots),
             gpu_blocks: slice(gpu_blocks, n_blocks),
-            after_stream,
+            after_stream: after(after_stream),
             priority: priority(expedited),
         };
         submit(job, e.engine.load(&req))
@@ -1255,7 +1306,7 @@ pub mod engine {
         job: *mut u64,
     ) -> kvpool_status_t {
         let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
-        let req = StoreRequest { group, epoch: PoolEpoch(epoch), gpu_blocks: slice(gpu_blocks, n_blocks), slots: slice(slots, n_slots), after_stream };
+        let req = StoreRequest { group, epoch: PoolEpoch(epoch), gpu_blocks: slice(gpu_blocks, n_blocks), slots: slice(slots, n_slots), after_stream: after(after_stream) };
         submit(job, e.engine.store(&req))
     }
 
@@ -1274,7 +1325,7 @@ pub mod engine {
         let (Some(e), false) = (e.as_ref(), out.is_null()) else {
             return fail(KVPOOL_INVALID_ARGUMENT, "engine and out must not be NULL");
         };
-        let req = StageRequest { group, epoch: PoolEpoch(epoch), slots: slice(slots, n_slots), total_slots, after_stream, priority: priority(expedited) };
+        let req = StageRequest { group, epoch: PoolEpoch(epoch), slots: slice(slots, n_slots), total_slots, after_stream: after(after_stream), priority: priority(expedited) };
         match e.engine.stage(&req) {
             Ok(s) => {
                 *out = kvpool_staged_t {
@@ -1313,7 +1364,7 @@ pub mod engine {
             gathered_bytes,
             total_slots,
             gpu_blocks: slice(gpu_blocks, n_blocks),
-            after_stream,
+            after_stream: after(after_stream),
             release: (release_staging != 0).then_some(StagingId(release_staging)),
             priority: priority(expedited),
         };
@@ -1333,13 +1384,11 @@ pub mod engine {
         if n.is_null() || (cap > 0 && out.is_null()) {
             return fail(KVPOOL_INVALID_ARGUMENT, "out and n must not be NULL");
         }
-        let mut backlog = e.backlog.lock();
-        backlog.extend(e.engine.poll());
-        let k = cap.min(backlog.len());
-        for (i, r) in backlog.drain(..k).enumerate() {
-            *out.add(i) = result_of(&r);
+        let results = poll_results(&e.backlog, cap, || e.engine.poll());
+        for (i, r) in results.iter().enumerate() {
+            *out.add(i) = result_of(r);
         }
-        *n = k;
+        *n = results.len();
         KVPOOL_OK
     }
 
@@ -1362,29 +1411,129 @@ pub mod engine {
             return fail(KVPOOL_BUFFER_TOO_SMALL, format!("{n_jobs} jobs need a result buffer of {n_jobs}, have {cap}"));
         }
         let ids: Vec<JobId> = slice(jobs, n_jobs).iter().map(|&j| JobId(j)).collect();
-        // Results a previous poll buffered here are not seen by the engine any more.
-        let mut found: Vec<JobResult> = Vec::new();
-        {
-            let mut backlog = e.backlog.lock();
-            backlog.retain(|r| {
-                if ids.contains(&r.job) {
-                    found.push(r.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        let rest: Vec<JobId> = ids.iter().copied().filter(|j| !found.iter().any(|r| r.job == *j)).collect();
-        if !rest.is_empty() {
-            let timeout = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms as u64));
-            found.extend(e.engine.wait(&rest, timeout));
-        }
+        let timeout = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms as u64));
+        let found = wait_results(&e.backlog, &ids, |rest| e.engine.wait(rest, timeout));
         for (i, r) in found.iter().enumerate() {
             *out.add(i) = result_of(r);
         }
         *n = found.len();
         KVPOOL_OK
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Condvar;
+
+        use super::*;
+
+        /// The engine's completion table: `poll` takes everything finished,
+        /// `wait` takes its targets and gives up on ones no longer live.
+        #[derive(Default)]
+        struct Table {
+            state: std::sync::Mutex<(HashMap<JobId, JobResult>, HashSet<JobId>)>,
+            cv: Condvar,
+        }
+
+        impl Table {
+            fn finish(&self, id: JobId) {
+                self.state.lock().unwrap().0.insert(id, JobResult { job: id, status: Ok(()), bytes: 0, elapsed_us: 0 });
+                self.cv.notify_all();
+            }
+
+            fn poll(&self) -> Vec<JobResult> {
+                let mut st = self.state.lock().unwrap();
+                let (done, live) = &mut *st;
+                let out: Vec<JobResult> = done.drain().map(|(_, r)| r).collect();
+                for r in &out {
+                    live.remove(&r.job);
+                }
+                out
+            }
+
+            fn wait(&self, ids: &[JobId]) -> Vec<JobResult> {
+                let mut out = Vec::new();
+                let mut pending = ids.to_vec();
+                let mut st = self.state.lock().unwrap();
+                loop {
+                    pending.retain(|id| {
+                        let (done, live) = &mut *st;
+                        if let Some(r) = done.remove(id) {
+                            live.remove(id);
+                            out.push(r);
+                            false
+                        } else {
+                            live.contains(id)
+                        }
+                    });
+                    if pending.is_empty() {
+                        return out;
+                    }
+                    st = self.cv.wait(st).unwrap();
+                }
+            }
+        }
+
+        /// Waits without a timeout get every target unless a concurrent
+        /// poll reported it, and every result is reported exactly once.
+        #[test]
+        fn wait_and_poll_report_each_result_once() {
+            const JOBS: u64 = 4000;
+            const WAITERS: u64 = 4;
+            let table = Table::default();
+            table.state.lock().unwrap().1.extend((0..JOBS).map(JobId));
+            let backlog = Mutex::new(VecDeque::new());
+            let stop = AtomicBool::new(false);
+            let (polled, waited) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for j in 0..JOBS {
+                        table.finish(JobId(j));
+                        if j % 16 == 0 {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+                let poller = scope.spawn(|| {
+                    let mut got = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        got.extend(poll_results(&backlog, 1, || table.poll()));
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                    got
+                });
+                let waiters: Vec<_> = (0..WAITERS)
+                    .map(|w| {
+                        let (table, backlog) = (&table, &backlog);
+                        scope.spawn(move || {
+                            let mine: Vec<JobId> = (w..JOBS).step_by(WAITERS as usize).map(JobId).collect();
+                            let mut got = Vec::new();
+                            for batch in mine.chunks(5) {
+                                let r = wait_results(backlog, batch, |rest| table.wait(rest));
+                                // A target not returned was reported by a poll.
+                                let b = backlog.lock();
+                                for j in batch.iter().filter(|j| !r.iter().any(|r| r.job == **j)) {
+                                    assert!(!b.iter().any(|r| r.job == *j), "wait returned without {j:?}, which is in the backlog");
+                                }
+                                drop(b);
+                                got.extend(r);
+                            }
+                            got
+                        })
+                    })
+                    .collect();
+                let waited: Vec<_> = waiters.into_iter().map(|h| h.join()).collect();
+                stop.store(true, Ordering::Release);
+                let polled = poller.join().unwrap();
+                (polled, waited.into_iter().flat_map(|r| r.unwrap()).collect::<Vec<JobResult>>())
+            });
+            let mut seen = HashSet::new();
+            for r in polled.iter().chain(&waited) {
+                assert!(seen.insert(r.job), "{:?} reported twice", r.job);
+            }
+            assert_eq!(seen.len() as u64, JOBS, "{} results reported by neither poll nor wait", JOBS - seen.len() as u64);
+            assert!(backlog.lock().is_empty());
+        }
     }
 }
 #[cfg(test)]

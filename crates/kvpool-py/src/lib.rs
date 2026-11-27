@@ -1422,20 +1422,23 @@ impl RouterClient {
         Ok(RouteDecision { inner })
     }
 
-    fn started(&self, id: &str) -> PyResult<()> {
-        self.inner.started(id);
+    /// Without the GIL, as `route`: the client may wait for its locks and
+    /// endpoints while a thread holding them calls into a Python fallback
+    /// policy, which takes the GIL.
+    fn started(&self, py: Python<'_>, id: &str) -> PyResult<()> {
+        py.detach(|| self.inner.started(id));
         Ok(())
     }
 
     #[pyo3(signature = (id, outcome = "completed"))]
-    fn finished(&self, id: &str, outcome: &str) -> PyResult<()> {
+    fn finished(&self, py: Python<'_>, id: &str, outcome: &str) -> PyResult<()> {
         let outcome = match outcome {
             "completed" => Outcome::Completed,
             "failed" => Outcome::Failed,
             "cancelled" => Outcome::Cancelled,
             other => return Err(PyValueError::new_err(format!("outcome must be 'completed', 'failed' or 'cancelled', not {other:?}"))),
         };
-        self.inner.finished(id, outcome);
+        py.detach(|| self.inner.finished(id, outcome));
         Ok(())
     }
 
@@ -1685,25 +1688,25 @@ impl TransferEngine {
         py.detach(|| self.inner.remap(view)).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, epoch, slots, gpu_blocks, *, after_stream = 0, expedited = false))]
-    fn load(&self, group: u32, epoch: u64, slots: Vec<u32>, gpu_blocks: Vec<u32>, after_stream: u64, expedited: bool) -> PyResult<u64> {
+    #[pyo3(signature = (group, epoch, slots, gpu_blocks, *, after_stream = None, expedited = false))]
+    fn load(&self, group: u32, epoch: u64, slots: Vec<u32>, gpu_blocks: Vec<u32>, after_stream: Option<u64>, expedited: bool) -> PyResult<u64> {
         let req = kvpool_cuda::LoadRequest { group, epoch: PoolEpoch(epoch), slots: &slots, gpu_blocks: &gpu_blocks, after_stream, priority: priority(expedited) };
         self.inner.load(&req).map(|j| j.0).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, epoch, gpu_blocks, slots, *, after_stream = 0))]
-    fn store(&self, group: u32, epoch: u64, gpu_blocks: Vec<u32>, slots: Vec<u32>, after_stream: u64) -> PyResult<u64> {
+    #[pyo3(signature = (group, epoch, gpu_blocks, slots, *, after_stream = None))]
+    fn store(&self, group: u32, epoch: u64, gpu_blocks: Vec<u32>, slots: Vec<u32>, after_stream: Option<u64>) -> PyResult<u64> {
         let req = kvpool_cuda::StoreRequest { group, epoch: PoolEpoch(epoch), gpu_blocks: &gpu_blocks, slots: &slots, after_stream };
         self.inner.store(&req).map(|j| j.0).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, epoch, slots, total_slots, *, after_stream = 0, expedited = false))]
-    fn stage(&self, group: u32, epoch: u64, slots: Vec<u32>, total_slots: u32, after_stream: u64, expedited: bool) -> PyResult<Staged> {
+    #[pyo3(signature = (group, epoch, slots, total_slots, *, after_stream = None, expedited = false))]
+    fn stage(&self, group: u32, epoch: u64, slots: Vec<u32>, total_slots: u32, after_stream: Option<u64>, expedited: bool) -> PyResult<Staged> {
         let req = kvpool_cuda::StageRequest { group, epoch: PoolEpoch(epoch), slots: &slots, total_slots, after_stream, priority: priority(expedited) };
         self.inner.stage(&req).map(|inner| Staged { inner }).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, *, after_stream = 0, release = None, expedited = false))]
+    #[pyo3(signature = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, *, after_stream = None, release = None, expedited = false))]
     fn scatter(
         &self,
         group: u32,
@@ -1711,7 +1714,7 @@ impl TransferEngine {
         gathered_bytes: u64,
         total_slots: u32,
         gpu_blocks: Vec<u32>,
-        after_stream: u64,
+        after_stream: Option<u64>,
         release: Option<u64>,
         expedited: bool,
     ) -> PyResult<u64> {

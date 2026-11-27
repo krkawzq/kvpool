@@ -368,6 +368,13 @@ typedef struct kvpool_job_result {
     uint64_t elapsed_us;
 } kvpool_job_result_t;
 
+/* after_stream of load, store, stage and scatter: a cudaStream_t as an
+ * integer; the engine touches the GPU blocks (or the gather area) only after
+ * the work submitted to it before the call. 0 is the legacy default stream,
+ * ordered like any other stream (the engine's own streams do not synchronize
+ * with it implicitly). KVPOOL_NO_STREAM: no dependency. */
+#define KVPOOL_NO_STREAM UINT64_MAX
+
 /* Takes the pool of a worker session's current epoch. cfg may be NULL for
  * the defaults. */
 kvpool_status_t kvpool_engine_new(const kvpool_session_t *worker, const kvpool_kv_layout_t *layout,
@@ -393,8 +400,13 @@ kvpool_status_t kvpool_engine_scatter(kvpool_engine_t *e, uint32_t group, uint64
                                       uint32_t total_slots, const uint32_t *gpu_blocks, size_t n_blocks,
                                       uint64_t after_stream, uint64_t release_staging, int expedited, uint64_t *job);
 void kvpool_engine_release_staging(kvpool_engine_t *e, uint64_t staging);
+/* Every job's result is reported exactly once, by the poll or wait that sees
+ * it first; both may run concurrently from several threads. poll: up to cap
+ * finished results; those that do not fit are kept for later calls. */
 kvpool_status_t kvpool_engine_poll(kvpool_engine_t *e, kvpool_job_result_t *out, size_t cap, size_t *n);
-/* timeout_ms 0: wait forever. */
+/* Results of the given jobs (cap >= n_jobs); *n is less than n_jobs on a
+ * timeout, or for jobs that are unknown or were reported by another call.
+ * Results of other jobs stay for poll. timeout_ms 0: wait forever. */
 kvpool_status_t kvpool_engine_wait(kvpool_engine_t *e, const uint64_t *jobs, size_t n_jobs, uint32_t timeout_ms,
                                    kvpool_job_result_t *out, size_t cap, size_t *n);
 

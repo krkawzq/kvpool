@@ -26,7 +26,8 @@ def test_engine_round_trip(daemon: FakeServer, schema: kvpool.Schema) -> None:
         eng = kvpool.TransferEngine(pool, layout)
         assert eng.epoch == 1
         ctypes.memset(pool.slot_addr(8, 0), 0x33, 4096)
-        job = eng.load(8, 1, [0], [3])
+        # 0 is the legacy default stream, a dependency like any other.
+        job = eng.load(8, 1, [0], [3], after_stream=0)
         assert [r.ok for r in eng.wait([job])] == [True]
         job = eng.store(8, 1, [3], [1])
         assert [r.ok for r in eng.wait([job])] == [True]

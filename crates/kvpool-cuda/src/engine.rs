@@ -189,6 +189,23 @@ impl Job {
     }
 }
 
+/// A failed chunk issue. `queued`: device work on the chunk's staging may
+/// already be queued.
+struct IssueError {
+    err: CudaError,
+    queued: bool,
+}
+
+impl IssueError {
+    fn before(err: CudaError) -> IssueError {
+        IssueError { err, queued: false }
+    }
+
+    fn queued(err: CudaError) -> IssueError {
+        IssueError { err, queued: true }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CState {
     Copying,
@@ -308,11 +325,10 @@ impl Shared {
     }
 
     /// Records an event on the caller's stream now, so "work submitted so
-    /// far" means work submitted before this call.
-    fn record_after(&self, stream: u64) -> Result<Option<Event>, CudaError> {
-        if stream == 0 {
-            return Ok(None);
-        }
+    /// far" means work submitted before this call. Stream 0 is the legacy
+    /// default stream, a dependency like any other.
+    fn record_after(&self, stream: Option<u64>) -> Result<Option<Event>, CudaError> {
+        let Some(stream) = stream else { return Ok(None) };
         let e = self.take_event()?;
         if let Err(err) = self.gpu.record(e, stream) {
             self.put_event(e);
@@ -574,8 +590,14 @@ impl Engine {
         self.shared.check_open()?;
         validate(&self.shared.layout, &pool, self.shared.tp)?;
         let epoch = pool.epoch;
-        *self.shared.view.lock().unwrap() = Arc::new(pool);
-        let _ = self.shared.tx.send(Msg::Remap(epoch));
+        {
+            // The driver learns the epoch from `Msg::Remap`, so it must be
+            // queued before any submission that saw the new view: those
+            // check the view under this lock and send afterwards.
+            let mut view = self.shared.view.lock().unwrap();
+            *view = Arc::new(pool);
+            let _ = self.shared.tx.send(Msg::Remap(epoch));
+        }
         let closed = self.shared.closed.read().unwrap();
         if !*closed {
             self.prefault.restart(|| self.shared.view.lock().unwrap().clone());
@@ -897,21 +919,37 @@ impl Driver {
             Msg::CopyDone(p) => self.copy_done(p),
             Msg::Remap(epoch) => {
                 self.epoch = epoch;
-                let engine = epoch;
-                for job in self.jobs.values_mut() {
-                    if let Some(e) = job.epoch {
-                        if e != engine && job.error.is_none() {
-                            job.error = Some(CudaError::EpochChanged { engine, request: e });
-                        }
-                    }
-                }
-                let ids: Vec<JobId> = self.jobs.keys().copied().collect();
-                for id in ids {
-                    self.maybe_finish(id);
-                }
+                self.fail_jobs(|job| match job.epoch {
+                    Some(request) if request != epoch => Some(CudaError::EpochChanged { engine: epoch, request }),
+                    _ => None,
+                });
             }
             Msg::Shutdown => self.shutting_down = true,
         }
+    }
+
+    /// Fails every job `why` returns an error for (keeping an earlier
+    /// error) and finishes those with no device or copy work outstanding;
+    /// the rest finish as their outstanding chunks come back.
+    fn fail_jobs(&mut self, why: impl Fn(&Job) -> Option<CudaError>) {
+        for job in self.jobs.values_mut() {
+            if job.error.is_none() {
+                job.error = why(job);
+            }
+        }
+        let ids: Vec<JobId> = self.jobs.keys().copied().collect();
+        for id in ids {
+            self.maybe_finish(id);
+        }
+    }
+
+    /// A device error after which the engine cannot tell what its streams
+    /// still do: new submissions are refused with `err` and every job
+    /// fails, so no chunk or gather area returned from here on is handed to
+    /// new work while earlier device work may still use it.
+    fn break_engine(&mut self, err: CudaError) {
+        self.sh.broken.lock().unwrap().get_or_insert_with(|| err.clone());
+        self.fail_jobs(|_| Some(err.clone()));
     }
 
     fn accept(&mut self, mut job: Job) {
@@ -919,6 +957,10 @@ impl Driver {
             if e != self.epoch {
                 job.error = Some(CudaError::EpochChanged { engine: self.epoch, request: e });
             }
+        }
+        if job.error.is_none() {
+            // Submitted before the engine broke, received after.
+            job.error = self.sh.broken.lock().unwrap().clone();
         }
         let id = job.id;
         let q = job.expedited as usize;
@@ -938,7 +980,8 @@ impl Driver {
                     job.tail = Some(e);
                     self.tails.push(id);
                 }
-                Err(err) => job.error = Some(err),
+                // The padding memset may be queued on the gather area.
+                Err(err) => self.break_engine(err),
             }
         }
         self.maybe_finish(id);
@@ -1002,7 +1045,11 @@ impl Driver {
             let ids: Vec<JobId> = self.queue[q].iter().copied().collect();
             for id in ids {
                 loop {
-                    let job = &self.jobs[&id];
+                    // A failed chunk issue may have finished the job.
+                    let Some(job) = self.jobs.get(&id) else {
+                        self.queue[q].retain(|&j| j != id);
+                        break;
+                    };
                     if !job.more_chunks() {
                         self.queue[q].retain(|&j| j != id);
                         self.maybe_finish(id);
@@ -1145,68 +1192,70 @@ impl Driver {
         }
     }
 
-    fn issue_load(&mut self, p: usize, d: usize, q: usize) -> Result<Event, CudaError> {
+    fn issue_load(&mut self, p: usize, d: usize, q: usize) -> Result<Event, IssueError> {
         let (data, descs, dev) = (self.data(p), self.descs_dev(p), self.dev_chunk(d));
         let c = self.chunks[p].as_ref().unwrap();
         let (len, n) = (c.plan.len, c.plan.ndesc);
         let job = self.jobs.get_mut(&c.job).unwrap();
         let (s_copy, s_k) = (self.s_h2d[q], self.s_kload[q]);
         let gpu = &self.sh.gpu;
-        gpu.h2d(dev, data, len, s_copy)?;
-        let e1 = self.sh.take_event()?;
+        gpu.h2d(dev, data, len, s_copy).map_err(IssueError::before)?;
+        let queued = IssueError::queued;
+        let e1 = self.sh.take_event().map_err(queued)?;
         let r = gpu.record(e1, s_copy).and_then(|_| gpu.wait(s_k, e1));
         self.sh.put_event(e1);
-        r?;
-        Self::wait_after(&self.sh, job, s_k)?;
-        gpu.copy_descs(descs, n, dev, 0, s_k)?;
-        let e2 = self.sh.take_event()?;
-        gpu.record(e2, s_k).inspect_err(|_| self.sh.put_event(e2))?;
+        r.map_err(queued)?;
+        Self::wait_after(&self.sh, job, s_k).map_err(queued)?;
+        gpu.copy_descs(descs, n, dev, 0, s_k).map_err(queued)?;
+        let e2 = self.sh.take_event().map_err(queued)?;
+        gpu.record(e2, s_k).inspect_err(|_| self.sh.put_event(e2)).map_err(queued)?;
         Ok(e2)
     }
 
-    fn issue_stage(&mut self, p: usize) -> Result<Event, CudaError> {
+    fn issue_stage(&mut self, p: usize) -> Result<Event, IssueError> {
         let data = self.data(p);
         let c = self.chunks[p].as_ref().unwrap();
         let job = &self.jobs[&c.job];
         let s = self.s_h2d[job.q()];
-        self.sh.gpu.h2d(job.base + c.plan.start, data, c.plan.len, s)?;
-        let e = self.sh.take_event()?;
-        self.sh.gpu.record(e, s).inspect_err(|_| self.sh.put_event(e))?;
+        self.sh.gpu.h2d(job.base + c.plan.start, data, c.plan.len, s).map_err(IssueError::before)?;
+        let e = self.sh.take_event().map_err(IssueError::queued)?;
+        self.sh.gpu.record(e, s).inspect_err(|_| self.sh.put_event(e)).map_err(IssueError::queued)?;
         Ok(e)
     }
 
-    fn issue_scatter(&mut self, p: usize) -> Result<Event, CudaError> {
+    fn issue_scatter(&mut self, p: usize) -> Result<Event, IssueError> {
         let descs = self.descs_dev(p);
         let c = self.chunks[p].as_ref().unwrap();
         let n = c.plan.ndesc;
         let job = self.jobs.get_mut(&c.job).unwrap();
         let s = self.s_kload[job.q()];
-        Self::wait_after(&self.sh, job, s)?;
-        self.sh.gpu.copy_descs(descs, n, job.base, 0, s)?;
-        let e = self.sh.take_event()?;
-        self.sh.gpu.record(e, s).inspect_err(|_| self.sh.put_event(e))?;
+        Self::wait_after(&self.sh, job, s).map_err(IssueError::before)?;
+        self.sh.gpu.copy_descs(descs, n, job.base, 0, s).map_err(IssueError::before)?;
+        let e = self.sh.take_event().map_err(IssueError::queued)?;
+        self.sh.gpu.record(e, s).inspect_err(|_| self.sh.put_event(e)).map_err(IssueError::queued)?;
         Ok(e)
     }
 
-    fn issue_store(&mut self, p: usize, d: usize) -> Result<Event, CudaError> {
+    fn issue_store(&mut self, p: usize, d: usize) -> Result<Event, IssueError> {
         let (data, descs, dev) = (self.data(p), self.descs_dev(p), self.dev_chunk(d));
         let c = self.chunks[p].as_ref().unwrap();
         let (len, n) = (c.plan.len, c.plan.ndesc);
         let job = self.jobs.get_mut(&c.job).unwrap();
         let gpu = &self.sh.gpu;
-        Self::wait_after(&self.sh, job, self.s_gather)?;
-        gpu.copy_descs(descs, n, 0, dev, self.s_gather)?;
-        let e1 = self.sh.take_event()?;
+        Self::wait_after(&self.sh, job, self.s_gather).map_err(IssueError::before)?;
+        gpu.copy_descs(descs, n, 0, dev, self.s_gather).map_err(IssueError::before)?;
+        let queued = IssueError::queued;
+        let e1 = self.sh.take_event().map_err(queued)?;
         let r = gpu.record(e1, self.s_gather).and_then(|_| gpu.wait(self.s_d2h, e1));
         self.sh.put_event(e1);
-        r?;
-        gpu.d2h(data, dev, len, self.s_d2h)?;
-        let e2 = self.sh.take_event()?;
-        gpu.record(e2, self.s_d2h).inspect_err(|_| self.sh.put_event(e2))?;
+        r.map_err(queued)?;
+        gpu.d2h(data, dev, len, self.s_d2h).map_err(queued)?;
+        let e2 = self.sh.take_event().map_err(queued)?;
+        gpu.record(e2, self.s_d2h).inspect_err(|_| self.sh.put_event(e2)).map_err(queued)?;
         Ok(e2)
     }
 
-    fn after_issue(&mut self, p: usize, r: Result<Event, CudaError>) {
+    fn after_issue(&mut self, p: usize, r: Result<Event, IssueError>) {
         match r {
             Ok(e) => {
                 let c = self.chunks[p].as_mut().unwrap();
@@ -1214,10 +1263,14 @@ impl Driver {
                 c.event = Some(e);
                 self.gpu_pending.push(p);
             }
-            Err(err) => {
+            Err(IssueError { err, queued }) => {
                 let id = self.chunks[p].as_ref().unwrap().job;
-                let job = self.jobs.get_mut(&id).unwrap();
-                job.error.get_or_insert(err);
+                self.jobs.get_mut(&id).unwrap().error.get_or_insert(err.clone());
+                if queued {
+                    // No event covers the queued work, so the chunk's
+                    // staging may still be in use when it is freed below.
+                    self.break_engine(err);
+                }
                 self.chunk_done(p);
             }
         }
@@ -1235,14 +1288,17 @@ impl Driver {
             }
             self.gpu_pending.swap_remove(i);
             self.sh.put_event(e);
-            let c = self.chunks[p].as_mut().unwrap();
-            c.event = None;
-            let id = c.job;
+            let id = {
+                let c = self.chunks[p].as_mut().unwrap();
+                c.event = None;
+                c.job
+            };
             if let Err(err) = r {
-                *self.sh.broken.lock().unwrap() = Some(err.clone());
-                self.jobs.get_mut(&id).unwrap().error.get_or_insert(err);
+                self.jobs.get_mut(&id).unwrap().error.get_or_insert(err.clone());
+                self.break_engine(err);
             }
             if self.jobs[&id].kind() == PlanKind::Store && self.jobs[&id].error.is_none() {
+                let c = self.chunks[p].as_mut().unwrap();
                 let d = c.dev.take().unwrap();
                 c.state = CState::CopyBack;
                 self.put_dev(d);
@@ -1265,7 +1321,8 @@ impl Driver {
             let job = self.jobs.get_mut(&id).unwrap();
             job.tail = None;
             if let Err(err) = r {
-                job.error.get_or_insert(err);
+                job.error.get_or_insert(err.clone());
+                self.break_engine(err);
             }
             self.maybe_finish(id);
         }

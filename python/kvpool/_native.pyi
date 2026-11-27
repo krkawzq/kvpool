@@ -570,14 +570,19 @@ class TransferEngine:
         slots: Sequence[int],
         gpu_blocks: Sequence[int],
         *,
-        after_stream: int = 0,
+        after_stream: int | None = None,
         expedited: bool = False,
     ) -> int:
         """Returns a job id; raises ``EpochChanged``, ``CudaError`` or
-        ``BadRequest`` (``StagingExhausted`` is ``CudaError`` with code 107)."""
-    def store(self, group: int, epoch: int, gpu_blocks: Sequence[int], slots: Sequence[int], *, after_stream: int = 0) -> int: ...
+        ``BadRequest`` (``StagingExhausted`` is ``CudaError`` with code 107).
+        ``after_stream`` (here and for ``store``, ``stage`` and ``scatter``):
+        a ``cudaStream_t`` as an integer whose work submitted so far must
+        finish before the engine touches the GPU blocks (or the gather area);
+        0 is the legacy default stream, ordered like any other; ``None``: no
+        dependency."""
+    def store(self, group: int, epoch: int, gpu_blocks: Sequence[int], slots: Sequence[int], *, after_stream: int | None = None) -> int: ...
     def stage(
-        self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int = 0, expedited: bool = False
+        self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int | None = None, expedited: bool = False
     ) -> Staged:
         """``expedited`` as for ``load``; a sharded load the step waits for
         stages and scatters expedited."""
@@ -589,7 +594,7 @@ class TransferEngine:
         total_slots: int,
         gpu_blocks: Sequence[int],
         *,
-        after_stream: int = 0,
+        after_stream: int | None = None,
         release: int | None = None,
         expedited: bool = False,
     ) -> int: ...

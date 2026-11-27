@@ -257,8 +257,8 @@ pub fn round_trip(dm: &dyn DevMem, device: i32, seed: u64, iterations: usize) {
 
         // Store in two jobs to exercise concurrency.
         let half = n / 2;
-        let j1 = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks[..half * bps], slots: &slots[..half], after_stream: 0 }).unwrap();
-        let j2 = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks[half * bps..], slots: &slots[half..], after_stream: 0 }).unwrap();
+        let j1 = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks[..half * bps], slots: &slots[..half], after_stream: None }).unwrap();
+        let j2 = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks[half * bps..], slots: &slots[half..], after_stream: None }).unwrap();
         ok(e.wait(&[j1, j2], Some(Duration::from_secs(30))), &[j1, j2]);
         for s in 0..pool.nslots {
             let got = pool.slot(s);
@@ -281,7 +281,7 @@ pub fn round_trip(dm: &dyn DevMem, device: i32, seed: u64, iterations: usize) {
             kv.apply(&mut want, &blocks[i * bps..(i + 1) * bps], &sec);
         }
         let prio = if rng.below(2) == 0 { Priority::Normal } else { Priority::Expedited };
-        let j = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority: prio }).unwrap();
+        let j = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority: prio }).unwrap();
         let r = e.wait(&[j], Some(Duration::from_secs(30)));
         ok(r.clone(), &[j]);
         assert_eq!(r[0].bytes, (n * section) as u64);
@@ -342,7 +342,7 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     let mut staged = Vec::new();
     for (r, e) in engines.iter().enumerate() {
         let sh = shard_range(total, ranks, r as u32);
-        let st = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(5), slots: &slots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: 0, priority }).unwrap();
+        let st = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(5), slots: &slots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: None, priority }).unwrap();
         assert_eq!(st.shard_slots, padded_shard_slots(total, ranks));
         assert_eq!(st.shard_bytes, st.shard_slots as u64 * g0.section_bytes());
         assert_eq!(st.shard_offset, r as u64 * st.shard_bytes);
@@ -371,7 +371,7 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     }
     let mut jobs = Vec::new();
     for (e, st) in engines.iter().zip(&staged) {
-        let j = e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: total, gpu_blocks: &blocks, after_stream: 0, release: Some(st.id), priority }).unwrap();
+        let j = e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: total, gpu_blocks: &blocks, after_stream: None, release: Some(st.id), priority }).unwrap();
         jobs.push(j);
     }
     for (e, (j, kv)) in engines.iter().zip(jobs.iter().zip(&kvs)) {
@@ -393,8 +393,9 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     }
 }
 
-/// The engine touches GPU blocks only after `after_stream`'s earlier work.
-pub fn after_stream_orders(dm: &dyn DevMem, device: i32) {
+/// The engine touches GPU blocks only after `after_stream`'s earlier work,
+/// on a stream of the test's own or (`legacy`) the legacy default stream 0.
+pub fn after_stream_orders(dm: &dyn DevMem, device: i32, legacy: bool) {
     let mut rng = Rng::new(77);
     let kv = Kv::random(dm, &mut rng, Replication::Replicated { ranks: 1 }, 32);
     let g = &kv.group;
@@ -402,7 +403,7 @@ pub fn after_stream_orders(dm: &dyn DevMem, device: i32) {
     let pool = Pool::new(g.section_bytes(), 8);
     let e = engine(dm, &pool, 1, g, small_cfg(device, 0, 1));
     let gpu = dm.gpu();
-    let s = gpu.stream(false).unwrap();
+    let s = if legacy { 0 } else { gpu.stream(false).unwrap() };
     let blocks: Vec<u32> = (0..bps as u32).collect();
     let t = g.tensors[0];
     let page_addr = t.base_ptr + t.page_offset;
@@ -412,18 +413,81 @@ pub fn after_stream_orders(dm: &dyn DevMem, device: i32) {
         *b = 0x5A;
     }
     dm.delayed_write(s, page_addr, vec![0xEE; t.page_bytes as usize]);
-    let j = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[0], gpu_blocks: &blocks, after_stream: s, priority: Priority::Expedited }).unwrap();
+    let j = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[0], gpu_blocks: &blocks, after_stream: Some(s), priority: Priority::Expedited }).unwrap();
     ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
     assert!(dm.read(page_addr, t.page_bytes as usize).iter().all(|&b| b == 0x5A));
 
     // Store after a late write: the store sees it.
     dm.delayed_write(s, page_addr, vec![0x33; t.page_bytes as usize]);
-    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[1], after_stream: s }).unwrap();
+    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[1], after_stream: Some(s) }).unwrap();
     ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
     assert!(pool.slot(1)[..t.page_bytes as usize].iter().all(|&b| b == 0x33));
     e.shutdown();
     gpu.synchronize().unwrap();
-    gpu.destroy_stream(s);
+    if !legacy {
+        gpu.destroy_stream(s);
+    }
+    kv.free(dm);
+}
+
+/// Submissions racing `remap`: a request of the epoch read from the engine
+/// is refused, or ends with `EpochChanged`, only for a later epoch; one of
+/// the epoch `remap` has just set is accepted and completes.
+pub fn remap_race(dm: &dyn DevMem, device: i32, remaps: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut rng = Rng::new(31);
+    let kv = Kv::random(dm, &mut rng, Replication::Replicated { ranks: 1 }, 16);
+    let g = &kv.group;
+    let blocks: Vec<u32> = (0..g.blocks_per_slot).collect();
+    let pool = Pool::new(g.section_bytes(), 8);
+    let cfg = EngineConfig { prefault_write: false, ..small_cfg(device, 0, 1) };
+    let e = engine(dm, &pool, 1, g, cfg);
+    let later = |r: &Result<(), CudaError>| match r {
+        Ok(()) => true,
+        Err(CudaError::EpochChanged { engine, request }) => engine.0 > request.0,
+        Err(_) => false,
+    };
+    let stop = AtomicBool::new(false);
+    let submitted = std::thread::scope(|scope| {
+        let racer = scope.spawn(|| {
+            let mut n = 0;
+            while !stop.load(Ordering::Acquire) {
+                let mut batch = Vec::new();
+                for _ in 0..256 {
+                    let epoch = e.epoch();
+                    let r = e.store(&StoreRequest { group: GROUP, epoch, gpu_blocks: &blocks, slots: &[0], after_stream: None });
+                    match r {
+                        Ok(j) => batch.push(j),
+                        Err(err) => assert!(later(&Err(err.clone())), "epoch {epoch:?} refused: {err:?}"),
+                    }
+                }
+                let r = e.wait(&batch, Some(Duration::from_secs(30)));
+                assert_eq!(r.len(), batch.len());
+                for r in r {
+                    assert!(later(&r.status), "{r:?}");
+                }
+                n += batch.len();
+            }
+            n
+        });
+        // Stops the racer however this thread leaves the scope.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = Stop(&stop);
+        for k in 2..2 + remaps {
+            e.remap(pool.view(k)).unwrap();
+            let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(k), gpu_blocks: &blocks, slots: &[1], after_stream: None }).unwrap();
+            ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
+        }
+        drop(guard);
+        racer.join().unwrap()
+    });
+    assert!(submitted > 0);
+    e.shutdown();
     kv.free(dm);
 }
 
@@ -441,8 +505,8 @@ pub fn epoch_remap(dm: &dyn DevMem, device: i32) {
     let blocks: Vec<u32> = (0..slots.len() * bps).map(|b| b as u32).collect();
     let mut jobs = Vec::new();
     for _ in 0..20 {
-        jobs.push(e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal }).unwrap());
-        jobs.push(e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: 0 }).unwrap());
+        jobs.push(e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority: Priority::Normal }).unwrap());
+        jobs.push(e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: None }).unwrap());
     }
     e.remap(pool2.view(2)).unwrap();
     assert_eq!(e.epoch(), PoolEpoch(2));
@@ -451,11 +515,11 @@ pub fn epoch_remap(dm: &dyn DevMem, device: i32) {
     let changed = r.iter().filter(|r| r.status == Err(CudaError::EpochChanged { engine: PoolEpoch(2), request: PoolEpoch(1) })).count();
     assert!(r.iter().all(|r| r.status.is_ok() || r.status == Err(CudaError::EpochChanged { engine: PoolEpoch(2), request: PoolEpoch(1) })));
     assert!(changed > 0, "some of 40 queued jobs were still in flight");
-    let err = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal });
+    let err = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority: Priority::Normal });
     assert_eq!(err, Err(CudaError::EpochChanged { engine: PoolEpoch(2), request: PoolEpoch(1) }));
-    let err = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, total_slots: slots.len() as u32, after_stream: 0, priority: Priority::Normal });
+    let err = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, total_slots: slots.len() as u32, after_stream: None, priority: Priority::Normal });
     assert!(matches!(err, Err(CudaError::EpochChanged { .. })));
-    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &blocks[..bps], slots: &[3], after_stream: 0 }).unwrap();
+    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &blocks[..bps], slots: &[3], after_stream: None }).unwrap();
     ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
     let st = e.stats();
     assert_eq!(st.failed_jobs, changed as u64);
@@ -476,18 +540,18 @@ pub fn errors(dm: &dyn DevMem, device: i32) {
     let pool = Pool::new(g.section_bytes(), 16);
     let e = engine(dm, &pool, 1, g, small_cfg(device, 1, 2));
     let blocks: Vec<u32> = vec![0; bps];
-    let load = |group, slots: &[u32], gpu_blocks: &[u32]| e.load(&LoadRequest { group, epoch: PoolEpoch(1), slots, gpu_blocks, after_stream: 0, priority: Priority::Normal });
+    let load = |group, slots: &[u32], gpu_blocks: &[u32]| e.load(&LoadRequest { group, epoch: PoolEpoch(1), slots, gpu_blocks, after_stream: None, priority: Priority::Normal });
     let inval = |r: Result<JobId, CudaError>| assert!(matches!(r, Err(CudaError::InvalidArgument(_))), "{r:?}");
     inval(load(99, &[0], &blocks));
     inval(load(GROUP, &[0], &blocks[1..]));
     inval(load(GROUP, &[16], &blocks));
     inval(load(GROUP, &[0], &vec![16; bps]));
     // Rank 1 of 2 stages exactly shard 1.
-    let stage = |slots: &[u32], total| e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots, total_slots: total, after_stream: 0, priority: Priority::Normal });
+    let stage = |slots: &[u32], total| e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots, total_slots: total, after_stream: None, priority: Priority::Normal });
     assert!(matches!(stage(&[0, 1], 3), Err(CudaError::InvalidArgument(_))));
     let st = stage(&[2], 3).unwrap();
-    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes - 1, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: None, priority: Priority::Normal }));
-    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: Some(StagingId(12345)), priority: Priority::Normal }));
+    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes - 1, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: None, release: None, priority: Priority::Normal }));
+    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: None, release: Some(StagingId(12345)), priority: Priority::Normal }));
     e.release_staging(st.id);
     // A gather area larger than all of device staging can never fit.
     let arena = 4 << 20; // gpu_staging_bytes of small_cfg
@@ -519,7 +583,7 @@ pub fn errors(dm: &dyn DevMem, device: i32) {
     pr.replication = Replication::PerRank { ranks: 2 };
     let pool2 = Pool::new(2 * pr.section_bytes(), 4);
     let e2 = engine(dm, &pool2, 1, &pr, small_cfg(device, 1, 2));
-    assert!(matches!(e2.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[1], total_slots: 2, after_stream: 0, priority: Priority::Normal }), Err(CudaError::InvalidArgument(_))));
+    assert!(matches!(e2.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[1], total_slots: 2, after_stream: None, priority: Priority::Normal }), Err(CudaError::InvalidArgument(_))));
     // Zero copy cannot be forced; mismatched devices are refused.
     let layout = KvLayout { device, groups: vec![kv.group.clone()] };
     let mut cfg = small_cfg(device, 1, 2);
@@ -565,10 +629,10 @@ pub fn concurrency(dm: &dyn DevMem, device: i32) {
                 let slots = [slot];
                 let blocks: Vec<u32> = (0..bps as u32).map(|b| slot * bps as u32 + b).collect();
                 let id = if k % 3 == 0 {
-                    e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: 0 })
+                    e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &slots, after_stream: None })
                 } else {
                     let priority = if k % 3 == 1 { Priority::Expedited } else { Priority::Normal };
-                    e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority })
+                    e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority })
                 };
                 ids.push(id.unwrap());
             }
@@ -618,14 +682,14 @@ pub fn expedited_shard_overtakes(dm: &dyn DevMem, device: i32, normal_jobs: usiz
     let slots: Vec<u32> = (0..128).collect();
     let t0 = Instant::now();
     let normals: Vec<JobId> = (0..normal_jobs)
-        .map(|_| e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &slots, after_stream: 0, priority: Priority::Normal }).unwrap())
+        .map(|_| e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &slots, after_stream: None, priority: Priority::Normal }).unwrap())
         .collect();
     // Slots 200..216 into blocks 200..216; this rank stages the first half.
     let total = 16u32;
     let xslots: Vec<u32> = (200..200 + total).collect();
     let sh = shard_range(total, 2, 0);
     let st = e
-        .stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &xslots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: 0, priority: Priority::Expedited })
+        .stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &xslots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: None, priority: Priority::Expedited })
         .unwrap();
     ok(e.wait(&[st.job], Some(Duration::from_secs(30))), &[st.job]);
     // The peer's shard, as the all-gather delivers it.
@@ -638,7 +702,7 @@ pub fn expedited_shard_overtakes(dm: &dyn DevMem, device: i32, normal_jobs: usiz
             gathered_bytes: st.gather_bytes,
             total_slots: total,
             gpu_blocks: &xslots,
-            after_stream: 0,
+            after_stream: None,
             release: Some(st.id),
             priority: Priority::Expedited,
         })
@@ -683,7 +747,48 @@ fn fake_stage_scatter() {
 
 #[test]
 fn fake_after_stream() {
-    after_stream_orders(&fake(0), 0);
+    after_stream_orders(&fake(0), 0, false);
+    after_stream_orders(&fake(0), 0, true);
+}
+
+#[test]
+fn fake_remap_race() {
+    remap_race(&fake(20), 0, 300);
+}
+
+/// A device error after a chunk's copy was queued breaks the engine: that
+/// job and the queued ones fail, later submissions are refused with the
+/// error, and every chunk comes back.
+#[test]
+fn fake_queued_issue_error_breaks_the_engine() {
+    let f = fake(200);
+    let mut rng = Rng::new(21);
+    let kv = Kv::random(&f, &mut rng, Replication::Replicated { ranks: 1 }, 64);
+    let g = &kv.group;
+    let bps = g.blocks_per_slot as usize;
+    let pool = Pool::new(g.section_bytes(), 64);
+    let e = engine(&f, &pool, 1, g, small_cfg(0, 0, 1));
+    let slots: Vec<u32> = (0..(64 / bps) as u32).collect();
+    let blocks: Vec<u32> = (0..(slots.len() * bps) as u32).collect();
+    f.0.fail_records.store(1, std::sync::atomic::Ordering::Release);
+    let injected = CudaError::Cuda { code: 999, message: "injected record failure".into() };
+    let mut jobs = Vec::new();
+    for _ in 0..8 {
+        match e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: None, priority: Priority::Normal }) {
+            Ok(j) => jobs.push(j),
+            Err(err) => assert_eq!(err, injected),
+        }
+    }
+    assert!(!jobs.is_empty());
+    let r = e.wait(&jobs, Some(Duration::from_secs(30)));
+    assert_eq!(r.len(), jobs.len(), "{r:?}");
+    assert!(r.iter().all(|r| r.status == Err(injected.clone())), "{r:?}");
+    let err = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks[..bps], slots: &[0], after_stream: None });
+    assert_eq!(err, Err(injected));
+    let st = e.stats();
+    assert_eq!((st.staging_in_use, st.inflight_jobs), (0, 0));
+    e.shutdown();
+    kv.free(&f);
 }
 
 #[test]
@@ -787,7 +892,7 @@ fn engine_prefaults_each_view() {
     e.remap(v2).unwrap();
     assert!(w1.upgrade().is_none(), "the old view is released once remap returns");
     let snap = Kv { group: group.clone(), bytes: vec![page * 16] }.snapshot(&dm);
-    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &[5], slots: &[300], after_stream: 0 }).unwrap();
+    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &[5], slots: &[300], after_stream: None }).unwrap();
     ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
     assert_eq!(&pool2.slot(300)[..page as usize], &snap[0][5 * page as usize..6 * page as usize]);
     let p = prefault_settled(&e, Duration::from_secs(30));
@@ -869,9 +974,9 @@ fn metrics_match_the_registry() {
     let pool = Pool::new(g.section_bytes(), 16);
     let e = engine(&dm, &pool, 1, g, small_cfg(0, 0, 1));
     let blocks: Vec<u32> = (0..g.blocks_per_slot).collect();
-    let s = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[2], after_stream: 0 }).unwrap();
+    let s = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[2], after_stream: None }).unwrap();
     ok(e.wait(&[s], Some(Duration::from_secs(30))), &[s]);
-    let l = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[2], gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal }).unwrap();
+    let l = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[2], gpu_blocks: &blocks, after_stream: None, priority: Priority::Normal }).unwrap();
     ok(e.wait(&[l], Some(Duration::from_secs(30))), &[l]);
     let exported: std::collections::BTreeSet<String> = e
         .stats()

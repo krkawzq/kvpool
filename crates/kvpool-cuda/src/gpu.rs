@@ -271,11 +271,34 @@ pub mod fake {
         /// Upper bound of the random delay before each operation.
         pub max_delay_us: u64,
         pub ops: AtomicU64,
+        /// The next this many `record` calls fail.
+        pub fail_records: AtomicU64,
     }
 
     impl FakeGpu {
+        /// Stream 0 exists from the start, as the legacy default stream does.
         pub fn new(max_delay_us: u64) -> FakeGpu {
-            FakeGpu { streams: Mutex::default(), events: Mutex::default(), allocs: Mutex::default(), next: AtomicU64::new(1), max_delay_us, ops: AtomicU64::new(0) }
+            let g = FakeGpu {
+                streams: Mutex::default(),
+                events: Mutex::default(),
+                allocs: Mutex::default(),
+                next: AtomicU64::new(1),
+                max_delay_us,
+                ops: AtomicU64::new(0),
+                fail_records: AtomicU64::new(0),
+            };
+            g.spawn_stream(0);
+            g
+        }
+
+        fn spawn_stream(&self, id: u64) {
+            let (tx, rx) = crossbeam_channel::unbounded::<Op>();
+            std::thread::spawn(move || {
+                for op in rx {
+                    op();
+                }
+            });
+            self.streams.lock().unwrap().insert(id, tx);
         }
 
         fn enqueue(&self, s: Stream, op: Op) -> Result<(), CudaError> {
@@ -323,14 +346,8 @@ pub mod fake {
         fn unregister_host(&self, _ptr: *mut u8) {}
 
         fn stream(&self, _high: bool) -> Result<Stream, CudaError> {
-            let (tx, rx) = crossbeam_channel::unbounded::<Op>();
-            std::thread::spawn(move || {
-                for op in rx {
-                    op();
-                }
-            });
             let id = self.next.fetch_add(1, Ordering::Relaxed);
-            self.streams.lock().unwrap().insert(id, tx);
+            self.spawn_stream(id);
             Ok(id)
         }
 
@@ -349,6 +366,9 @@ pub mod fake {
         }
 
         fn record(&self, e: Event, s: Stream) -> Result<(), CudaError> {
+            if self.fail_records.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+                return Err(CudaError::Cuda { code: 999, message: "injected record failure".into() });
+            }
             let ev = self.ev(e)?;
             let n = ev.recorded.fetch_add(1, Ordering::AcqRel) + 1;
             self.enqueue(s, Box::new(move || {

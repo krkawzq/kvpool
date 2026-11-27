@@ -55,7 +55,21 @@ fn gpu_stage_scatter() {
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_after_stream() {
-    sc::after_stream_orders(&cuda(), 0);
+    sc::after_stream_orders(&cuda(), 0, false);
+}
+
+/// `after_stream: Some(0)` orders after the legacy default stream even
+/// though the engine's streams do not synchronize with it implicitly.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_after_legacy_stream() {
+    sc::after_stream_orders(&cuda(), 0, true);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_remap_race() {
+    sc::remap_race(&cuda(), 0, 300);
 }
 
 #[test]
@@ -95,7 +109,7 @@ fn gpu_public_engine() {
     let e = TransferEngine::new(pool.view(1), layout, EngineConfig::default()).unwrap();
     let bps = kv.group.blocks_per_slot as usize;
     let blocks: Vec<u32> = (0..bps as u32).collect();
-    let j = e.store(&StoreRequest { group: sc::GROUP, epoch: kvpool_core::PoolEpoch(1), gpu_blocks: &blocks, slots: &[4], after_stream: 0 }).unwrap();
+    let j = e.store(&StoreRequest { group: sc::GROUP, epoch: kvpool_core::PoolEpoch(1), gpu_blocks: &blocks, slots: &[4], after_stream: None }).unwrap();
     let r = e.wait(&[j], Some(std::time::Duration::from_secs(10)));
     assert_eq!(r[0].status, Ok(()));
     let snap = kv.snapshot(&c);
