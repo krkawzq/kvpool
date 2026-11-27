@@ -1,7 +1,7 @@
 # kvpool v2.0.0 升级设计
 
-状态：设计稿（2026-11-27），尚未实现。
-基线：kvpool `e20cef4` 加上工作区里尚未提交的改动（`client.py`、`manager.py`、`spec.py`、`load.py` 等）。v2 开发前，先把这批改动提交为 v1 的最终状态。
+状态：已实现（kvpool 2.0.0，分支 `v2`）。本文保留设计意图与理由；实现中的具体决定与签名以 `contract.md`（含 §11 集成决定）和源码为准，与本文不同之处汇总在 §12。
+基线：v1 的最终状态为 kvpool `e20cef4`（含当时工作区中的 `client.py`、`manager.py`、`spec.py`、`load.py` 等改动），§2 的线上数据来自该版本。
 
 ## 1. 目标与原则
 
@@ -44,7 +44,7 @@
 
 **H2D 慢的根因**：vLLM 的 `CPUOffloadingWorker` 按"块 × 层"发起拷贝，每个拷贝单元只有几 KB；源端又是 pageable 内存，`pin_memory=False` 加上 `swap_blocks_batch`。结果是大量小块经过驱动的 CPU 中转缓冲，带宽被压在约 2 GB/s。同一份块还被 4 个 TP rank 各读一遍。
 
-## 3. 缺陷清单（v2 全部修复）
+## 3. 缺陷清单（v2 已全部修复）
 
 核实状态：
 - ✅ 已对照源码核实；
@@ -80,7 +80,7 @@
 | B25 | host 池不感知 NUMA，副本跨 socket 读写 | `hostpool.rs` | 📊 | 按 NUMA 分区分配，写入落在本地 NUMA（§5.1） |
 | B26 | store 只由 rank0 执行，pageable D2H 可能阻塞 rank0 的模型线程 | `offloading/worker.py:55` | 📖 | 写回由传输引擎的独立线程执行，按 TP 分片写（§5.2） |
 
-实现阶段，每一项都要补一个能复现问题的测试（单元测试或 router-sim 场景），证明修复后的行为正确。
+每一项都有能复现问题的测试（单元测试、conformance、router-sim 场景或 e2e），接口落点见 `contract.md` §10。
 
 ## 4. 总体架构
 
@@ -400,36 +400,71 @@ rc.started(id); rc.finished(id)
 | 恢复 | daemon 重启后 5 秒内 worker 自动重新接入，副本不需要重启；磁盘层热启动可用 |
 | 解耦 | 核心包不 import 任何后端包（CI 检查）；mock 引擎端到端通过 |
 
-## 10. 实施计划
+## 10. 实施与上线
 
-v2.0.0 作为一个版本交付，内部按工作包推进。依赖关系为：WP1 → (WP2, WP3, WP4) → WP5 → WP6 → WP7。
+v2.0.0 作为一个版本交付，按 WP1 → (WP2, WP3, WP4) → WP5 → WP6 → WP7 的依赖推进，分批实现、审查与修复：契约冻结（`contract.md`）→ 核心六包（core、cuda、node 本地面与网络面、router、sdk）→ 集成 → 适配层、部署与 e2e → 独立代码审查与真实模型验证 → 修复。
 
-| WP | 内容 | 相对工作量 |
+| WP | 内容 | 落点 |
 |---|---|---|
-| WP1 | `kvpool-proto`、`kvpool-core`（Schema、分片索引、链感知驱逐、slot class）、`kvpool-sdk` 会话骨架 | 大 |
-| WP2 | `kvpool-cuda` 传输引擎（staging 流水、gather/scatter kernel、TP 分片、基准） | 大，风险最高，需要尽早上 GPU pod 验证 |
-| WP3 | daemon：NUMA 分区、选择性写回与准入提升、故障隔离、预注册 RDMA、read lease | 中 |
-| WP4 | 目录协议（分片快照、序列号、缺口重同步） | 中 |
-| WP5 | router v2（稳定身份、定时器堆、真实 GPU 视图、在线校准、主备） | 中到大 |
-| WP6 | 适配层：`kvpool-vllm`（含 vllm-wzq 的局部改动）、`kvpool-dynamo`（frontend 插件） | 中 |
-| WP7 | 可观测性、故障注入、sim 场景、验收基准、文档（本目录全部重写为 v2） | 中 |
+| WP1 | `kvpool-proto`、`kvpool-core`（Schema、分片索引、链感知驱逐、slot class）、`kvpool-sdk` 会话 | `crates/kvpool-{proto,core,sdk}` |
+| WP2 | `kvpool-cuda` 传输引擎（staging 流水、gather/scatter kernel、TP 分片、后台写预触、基准） | `crates/kvpool-cuda` |
+| WP3 | daemon：NUMA 分区、选择性写回与准入提升、故障隔离、预注册 RDMA、read lease | `crates/kvpool-node` |
+| WP4 | 目录协议（分片快照、序列号、缺口重同步、积压 reset） | `crates/kvpool-node/src/{dir,publish}.rs` |
+| WP5 | router v2（稳定身份、定时器堆、真实 GPU 视图、在线校准、主备） | `crates/kvpool-router` |
+| WP6 | 适配层 `kvpool-vllm`（含 vllm-wzq 的扩展点）、`kvpool-dynamo`（frontend 插件） | `adapters/`，vllm-wzq `wzq`，dynamo-wzq `wzq` |
+| WP7 | 可观测性、故障注入、sim 场景、验收基准、文档 | `docs/v2/metrics.md`、`tests/e2e`、`kvpool-router-sim`、`kvpool-bench` |
 
-**上线**：
+**上线**（由用户决定和触发）：
 
-- 遵守部署项目的硬规则：不重建、不重新提交 pod，在现有 pod 内原地替换应用进程。
-- 前提是 `scripts/node.py` 支持按组件原地切换 release，而且不能停掉容器主进程。这一能力要在上线前单独实现和验证，并确认影响范围。
-- v2 与 v1 不兼容，同一部署里的 daemon、router、worker、frontend 必须一起切换。
-- host 池内容会随 daemon 进程替换而丢失，磁盘层在 v2 下保留并可热启动。
+- 遵守部署项目的硬规则：不重建、不重新提交 pod，在现有 pod 内原地替换应用进程。部署项目的 `scripts/node.py` 提供按组件原地切换 release 的接口（不停容器主进程）；v1 监管器没有该接口，从 v1 切到 v2 走维护 hook 路径，上线前须在隔离 pod 上演练。步骤与回滚见部署项目 `docs/kvpool-v2-upgrade.md`。
+- v2 与 v1 不兼容，同一部署里的 daemon、router、worker、frontend 一起切换。
+- host 池内容随 daemon 进程替换而丢失；磁盘层在 v2 下保留并可热启动（v1 的槽位文件格式不同，切换时删除）。
 
-## 11. 待决策事项（附推荐）
+## 11. 已决定事项
 
-1. **清盘策略**：v1 默认清空 `/nvme`、`/cfs` 的全部内容。
-   - 推荐：只保留 `<deployment>/kvpool/slots.bin`（且指纹匹配时才复用），其余内容照旧清理。
-2. **TP 分片加载需要在 vllm-wzq 的 connector 路径里引入 TP 组集合通信**。
-   - 推荐：做，并保留无 hook 时的回退路径。
-3. **router 主备是否纳入 v2.0.0**。
-   - 推荐：状态可重建和多 endpoint 的 `RouterClient` 必须做；备节点进程实现了，但默认不启用。
-4. **SGLang 适配**。
-   - 推荐：v2.0.0 只交付接口映射说明和 mock 一致性测试，不交付实际适配器。
-5. **多 Schema 的 daemon**。
-   - 推荐：实现多 slot class，部署仍只用一类。
+2026-11-27 确认，全部按推荐执行：
+
+1. **清盘策略**：只保留 `<deployment>/kvpool/` 下 schema 指纹与几何一致的 `slots-c<k>.bin` 及其 `.meta`，其余内容照旧清理（部署 `--wipe-local-disks`）。
+2. **TP 分片加载**：做。vllm-wzq 只提供扩展点；适配层在 vLLM 计算流上用 TP group 的通信器做 all-gather，并保留无集合通信时每个 rank 加载全部块的回退。
+3. **router 主备**：状态可重建与多端点 `RouterClient` 已实现；备节点进程已实现，部署默认不启用（`kvpool.router.standby = false`）。
+4. **SGLang**：只交付接口映射说明与 mock 一致性测试（`sglang-mapping.md`、`tests/e2e/test_sglang_hicache.py`），不交付实际适配器。
+5. **多 Schema 的 daemon**：实现多 slot class，部署只用一类。
+
+## 12. 实现与设计的差异
+
+签名与语义以 `contract.md` 为准；下面只列与本文前述内容不同、或本文未写到的要点。
+
+### 12.1 接口
+
+- **同步带截止时间，而非完全不阻塞**（§7.2）：`query`/`acquire`/`reserve` 是同步调用，截止时间 = 调用自己的（默认 5 ms）+ 每 key 5 µs，延长部分封顶 50 ms（contract §5.1、§11.41）。长前缀的 lookup 因此可以等到几十毫秒，这是有意为之：固定 5 ms 时 256k 前缀约 2.5% 超时并被当作未命中。超时不判未命中：vLLM 适配层回 `RETRY`，连续 `kvpool_lookup_retries`（3）次才按未命中处理（§11.42）。pending 块仍经 `wakeup_fd` 通知。
+- **`acquire` 只 pin、不发起填充**；只有 `query(prefetch)` 发起提升与拉取（§11.2）。lease/reservation id 由客户端选择（§11.1）。
+- **Busy 语义**：query 的填充预算拒绝不回 `Busy` 错误，而在 `Prefix.busy_retry_ms` 中报告，SDK 在该期间截断该组的 prefetch query（§11.30）；远端填充预算按块部分接纳（§11.27）。
+- **远端仅磁盘的块**：源端先提升、再由拉取方分轮读取（`PeerGrant.promoting`、`--fill-deadline-ms`，§11.22），而不是一律不可达。
+- **写入方拥有的槽位、隔离区与退役**（§11.15、§11.36–38）：本文未设计。未 commit 就被放弃的 reservation 槽位隔离 30 s；可能仍被 DMA 写的槽位永不再分配。
+- **传输引擎**（§7.3）：`TransferEngine(pool, layout, rank=, ranks=, ...)` 没有 `device`/`collective` 参数；TP 分片拆成 `stage`（返回实现 `__cuda_array_interface__` 的 gather 区）与 `scatter`，all-gather 由适配层执行（`kvpool.load_sharded` 是通用实现，§11.8）。`KvLayout` 的组另有 `blocks_per_slot` 与 `replication`。新增后台写预触（`prefault_write`，§11.34）与 worker 首次映射的 `MAP_POPULATE`；重连不 populate，旧映射由后台线程分段解除（§11.43）。`after_stream=None` 表示无依赖（§11.39）。
+- **GPU 视图可精确恢复**：`GpuEvent.snapshot` + `gpu_resync`（§11.13）；router 另有完成后的可见性窗口 `--gpu-visibility-ms`（§11.31）。
+- **多模态 extras 规则在核心**：`kvpool.multimodal_block_extras` / `multimodal_extra`（§11.32），两个适配层调用同一实现。
+- **token 字节输入**：key 计算接受 int32 token 字节（§11.46）。
+- **日志**：SDK 与传输引擎的 Rust `tracing` 事件经 `kvpool.init_logging(logger, level)` 转发到 Python `logging`（导入 `kvpool` 时以 `kvpool.*` 默认开启；vLLM 适配层改挂到 `vllm.kvpool.*`，级别 `kvpool_log_level`）。
+
+### 12.2 参数与部署
+
+- `min_useful_hit_tokens = 192`（滑窗 128 + 1 块）；router 的 host→GPU 先验 `--h2d-ms-per-ktok` 为 0.06（单卡约 31 GB/s），在线校准覆盖。
+- 部署使用 4 KiB 页（`--hugetlb off`）与 daemon `--prefault-host`，worker 不 populate；`--gpu-memory-utilization` 为 0.95。
+- 传输引擎**不加带宽上限**：真实模型验证中与加载窗口重叠的 decode 步测不出变慢。
+
+### 12.3 验收结果（对照 §9.2）
+
+| 项 | 结果 |
+|---|---|
+| 每副本有效 H2D | 单卡引擎首轮 h2d 31.2 GB/s（映射带 `MAP_POPULATE`）；真实 daemon 上 4096 槽 TP 分片加载每卡 35.1 GB/s。4 卡 TP4 真实模型：100k 前缀池命中的首 token 0.086–0.091 s（GPU 命中 0.078–0.091 s，重算 2.52 s） |
+| 写回对 decode 的影响 | 写回按 TP 分片在引擎线程与流上执行，不再只由 rank0 承担；未单独测 step 回退百分比。16 路 decode 下持续池注入（加载）时 decode 最大间隔 68–81 ms，无注入 54–60 ms |
+| scheduler 侧 kvpool 调用 | 每步至多一次往返已达成。**偏离**：256k 前缀池命中的 scheduler 开销 10.8–12.1 ms，目标 ≤ 10 ms；剩余开销主要来自 vLLM 对每块各调一次 hook（约 4 ms）与一次 daemon 往返，下一步需要 vllm-wzq 的批量 hook |
+| 跨节点 RDMA | **未在真实 RoCE 上测量**（测试 pod 无 host 网络，用户豁免）；CPU pod 上 UCX/TCP 与 loopback rail 覆盖功能与故障隔离，吞吐在上线时观测 |
+| 目录 | 分片快照，单分片持锁时间由 `kvpool_daemon_dir_snapshot_lock_seconds` 观测 |
+| router | `kvpool-router-sim` 的 `restarts`（1000 次）与 `scale`（256 副本、1000 inflight，route p99 预算 1 ms）场景通过 |
+| 命中率 | `agentic` 场景对比 `ttft`/`longest-prefix`/`load-only`；线上 GPU 视图偏差由 `kvpool_router_gpu_view_error_tokens` 观测 |
+| 恢复 | 128 GiB 池 daemon 重启：kill 到就绪 22 s（主要是 daemon 预触），就绪后第一条新 prompt 即存储成功，+1.31 s 出现池命中，副本无需重启；磁盘层按描述文件热启动 |
+| 解耦 | `scripts/check-deps.sh` 与 mock 引擎 e2e 通过 |
+
+**正确性判定的调整**：同一引擎上“整段输出逐字一致”不可达（GPU 命中与池命中的 16 token 贪心输出一致比例都是 21/27，来自引擎本身的不确定性），改以首 token top-1 一致（GPU 命中 27/27、池命中 27/27）、贪心短输出一致与池数据逐字节一致（`tp_shard_check`）来判定。

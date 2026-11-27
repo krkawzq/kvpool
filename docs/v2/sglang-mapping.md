@@ -1,6 +1,6 @@
 # SGLang HiCache L3 接口到 kvpool v2 的映射
 
-状态：B2 交付（包 I）。依据 design §4.3、§11 决策 4：v2.0.0 不交付 SGLang 适配器，只交付本映射说明与 mock 一致性测试（`tests/e2e/hicache_kvpool.py`、`tests/e2e/test_sglang_hicache.py`）。
+状态：已交付。依据 design §4.3、§11 决策 4：v2.0.0 不交付 SGLang 适配器，只交付本映射说明与 mock 一致性测试（`tests/e2e/hicache_kvpool.py`、`tests/e2e/test_sglang_hicache.py`）。
 
 SGLang 侧依据 `sgl-project/sglang` main 分支（2026-11-27）的三个文件：`python/sglang/srt/mem_cache/hicache_storage.py`（`HiCacheStorage`、`HiCacheStorageConfig`、`HiCacheStorageExtraInfo`、`PoolTransfer`）、`python/sglang/srt/managers/cache_controller.py`（prefetch、backup、TP 同步）、`python/sglang/srt/mem_cache/utils.py`（页哈希）。
 

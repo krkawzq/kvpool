@@ -1,6 +1,6 @@
 # kvpool v2.0.0 接口契约（B0 冻结）
 
-状态：B0 冻结版（分支 `v2-contract`），含 B1 集成与 R2 集成的修订（§11）。依据 `design.md` 与 `implementation-plan.md`。
+状态：已实现（kvpool 2.0.0，分支 `v2`）。B0 冻结后各批集成的修订记在 §11。依据 `design.md`。
 
 本文件与以下源码共同构成契约，**源码中的签名与文档注释优先于本文的复述**：
 
@@ -44,7 +44,7 @@ scripts/check-deps.sh         核心不依赖后端的检查（B0）
 
 ### 1.1 v1 文件去向
 
-v1 源码移到各 crate 的 `v1-ref/`（**不参与编译**，仅供参考），由对应 B1 包按 v2 契约重写后删除：
+v1 源码曾移到各 crate 的 `v1-ref/` 供重写参考，已全部按 v2 契约重写并删除：
 
 | v1 文件（现位置） | 重写者 | v2 位置 |
 |---|---|---|
@@ -58,7 +58,7 @@ v1 源码移到各 crate 的 `v1-ref/`（**不参与编译**，仅供参考）�
 | `kvpool-node/v1-ref/bin/kvpool-bench.rs` | B | 移到 `kvpool-cuda`（`kvpool-bench h2d/d2h`）；RDMA 吞吐部分归 C2（`kvpool-rdma-bench`）；v1 文件已删除 |
 | `kvpool-router/v1-ref/*` | D | `kvpool-router/src/*`（`wire.rs`、`keys.rs` 已由 proto/core 取代，删除） |
 | `python/kvpool_vllm/*`、`python/tests/*`、`kvpool-py`（kvpool_native） | — | 已删除；由 `python/kvpool` + `adapters/kvpool-vllm` 取代 |
-| `docs/*.md`（v1 文档） | L | B4 全部重写 |
+| `docs/*.md`（v1 文档） | L | 已重写为 v2 |
 
 ## 2. 通用约定
 
@@ -307,6 +307,7 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 - `kvpool_sdk::keys` 再导出 core 的 key 函数并提供 `request_keys(schema, group, tenant, adapter, tokens, extras)`。
 - C ABI：`include/kvpool.h`，由 `kvpool-sdk`（cdylib/staticlib）导出；`kvpool_reserve` 的 `parents` 与 keys 平行且非 NULL；`kvpool_engine_config_t` 有 `device`（-1 取 layout 的设备，否则须相等）与 `cpus/n_cpus`（拷贝线程绑核）；`kvpool_router_config_t` 有 `probe_interval_ms`；唤醒种类含 `KVPOOL_WAKEUP_GPU_RESYNC_REQUESTED = 5`；`cuda` feature 打开时导出 `kvpool_engine_*`。约定见头文件开头（状态码、线程安全、调用方缓冲区与 `BUFFER_TOO_SMALL`、复杂记录用 msgpack）。key 相关函数（`kvpool_namespace`、`kvpool_chain_keys`、`kvpool_combine_extra`、`kvpool_shard_range`、`kvpool_status_str`、`kvpool_version`）已完整实现并测试。
 - Python：`kvpool._native`（PyO3，`crates/kvpool-py`，lib 名 `_native`）+ 纯 Python 层（`collective.CollectiveHook`、`load_sharded`、`fallback.Fallback`、`aio`）。`.pyi` 是权威签名，已通过 `mypy --strict`。key 以 `bytes` 传递（16 字节/个拼接）；`release` 的起始参数在 Python 中名为 `start`（`from` 为关键字）。key 函数与 `KeyChain`、`shard_range` 已实现。
+- 日志：SDK 与传输引擎的 Rust `tracing` 事件由 `kvpool.init_logging(logger="kvpool", level=None)` 经一个后台线程转发到 Python `logging`，logger 名为 `<logger>.<crate 去掉 kvpool_ 前缀>.<模块>`（如 `kvpool.sdk.session`）。`level` 是 tracing EnvFilter 指令或 Python 级别名，缺省取 `KVPOOL_LOG`，再缺省 `info`；导入 `kvpool` 时以默认值调用一次，再次调用更换前缀与级别；发出事件的线程不等待 GIL，队列满时丢弃并在下一条记录中报告丢弃数。vLLM 适配层以 `logger="vllm.kvpool"`、`level=kvpool_log_level` 调用。
 
 ## 6. kvpool-cuda（B）
 

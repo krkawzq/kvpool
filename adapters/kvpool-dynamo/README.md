@@ -1,6 +1,6 @@
-# kvpool-dynamo（Dynamo frontend 适配层，B2 包 G）
+# kvpool-dynamo（Dynamo frontend 适配层）
 
-Dynamo frontend 的放置插件。依赖 `kvpool==2.0.0`；不 import Dynamo 或 vLLM，由 dynamo-wzq（分支 `kvpool-v2`）的 `dynamo.frontend` 调用。
+Dynamo frontend 的放置插件。依赖 `kvpool==2.0.0`；不 import Dynamo 或 vLLM，由 dynamo-wzq（`wzq`）的 `dynamo.frontend` 调用。
 
 ## 结构
 

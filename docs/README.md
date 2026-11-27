@@ -1,17 +1,21 @@
-# kvpool 文档
+# kvpool 文档（v2.0.0）
 
-kvpool 是 DeepSeek-V4.1-Flash 自建部署的路由与 KV 缓存管理项目：每个节点一个 KV 池守护进程（`kvpool-node`），全集群一个路由器（`kvpool-router`）。它与两个自维护分支一起构成整套服务：vllm-wzq（推理引擎与对外协议）、dynamo-wzq（运行时与前端）。
+kvpool 是 DeepSeek-V4.1-Flash 自建部署的 KV 缓存与路由系统：每个节点一个池守护进程（`kvpool-node`），全集群一个路由器（`kvpool-router`，可选备节点），引擎和前端通过 SDK（Rust / C ABI / Python 包 `kvpool`）接入。核心不依赖任何推理后端；vLLM 和 Dynamo 只是 `adapters/` 下的薄适配层。
 
 | 文档 | 内容 |
 | --- | --- |
-| [architecture.md](architecture.md) | 整体架构、进程与数据流、各仓库职责、已被取代的旧实现 |
-| [kvpool-node.md](kvpool-node.md) | 节点守护进程：host 池、槽位文件、索引与驱逐、key 规则、目录复制、RDMA、遥测与 gather |
-| [router.md](router.md) | kvpool-router 的放置规则、集群视图与全部线协议（权威定义） |
-| [vllm-integration.md](vllm-integration.md) | vLLM 接入层 `kvpool_vllm`、scheduler 负载快照、单份 KV 布局 |
-| [frontend.md](frontend.md) | dynamo-wzq 的 `dynamo.frontend`：对外协议、指纹、官方模板渲染、与 router 的协作 |
-| [deployment.md](deployment.md) | 启动参数、资源规划、研究/验证脚本、上线前检查 |
-| 维护日志 | 整套系统共用一份：部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4xN/docs/log.md` |
+| [architecture.md](architecture.md) | 组件、依赖方向、进程与数据流、仓库职责 |
+| [kvpool-node.md](kvpool-node.md) | 节点 daemon：slot class、host 池、磁盘层、索引与驱逐、会话、跨节点传输、目录同步、指标 |
+| [router.md](router.md) | router：副本身份、集群视图、TTFT 打分、hold、gather、GPU 视图、主备 |
+| [vllm-integration.md](vllm-integration.md) | `kvpool_vllm` 适配层与 vllm-wzq 的扩展点 |
+| [frontend.md](frontend.md) | `kvpool_dynamo` 放置插件与 dynamo-wzq `dynamo.frontend` 的接入 |
+| [deployment.md](deployment.md) | 构建、测试与各二进制的启动参数 |
+| [v2/design.md](v2/design.md) | v2 设计：目标、缺陷清单 B1–B26、架构、验收表，以及实现与设计的差异 |
+| [v2/contract.md](v2/contract.md) | 接口契约（权威）：线协议、索引、SDK、传输引擎、daemon 内部边界、集成决定（§11） |
+| [v2/metrics.md](v2/metrics.md) | 指标注册表（权威）与采样 trace |
+| [v2/sglang-mapping.md](v2/sglang-mapping.md) | SGLang HiCache L3 接口到 kvpool 的映射（不交付适配器） |
 
 约定：
-- 当前设计以本目录为准。部署项目 `nvidia-dynamo-deepseek-v4.1-flash-h200-16gpu-agg-tp4x4` 里的 `RESEARCH-32g-kvcache-throughput.md` 是按时间记录的实验日志，用来查数据与结论来源，不作为操作说明。
-- 每次改动设计、协议或部署方式，同步更新对应文档，并在维护日志末尾追加一条记录。
+- 接口语义以 `v2/contract.md` 与其列出的源码为准，指标名以 `v2/metrics.md` 为准；本目录其余文档是面向使用者的概览，与之冲突时以契约为准并修正概览。
+- 部署方式（release、配置、原地切换）在部署项目 `dynamo-vllm-kvpool-deepseek-v4.1-flash-h200-tp4xN/docs/` 中，本目录只描述组件本身。
+- 改动设计、协议或参数时同步更新对应文档；协调与进度类记录不放在本目录。
