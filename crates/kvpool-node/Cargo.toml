@@ -42,4 +42,6 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 # The conformance suite and the reference index, for cross-checks in tests.
 kvpool-core = { workspace = true, features = ["reference"] }
+# Engine and frontend clients of the full-stack tests (tests/stack.rs).
+kvpool-sdk.workspace = true
 tempfile.workspace = true

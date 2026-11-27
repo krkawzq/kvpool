@@ -274,6 +274,7 @@ dependencies = [
  "io-uring",
  "kvpool-core",
  "kvpool-proto",
+ "kvpool-sdk",
  "libc",
  "parking_lot",
  "serde",
