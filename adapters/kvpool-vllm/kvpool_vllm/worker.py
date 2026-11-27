@@ -2,7 +2,9 @@
 
 Loads and stores go through the engine's own threads and CUDA stream; every
 transfer is ordered after the work already queued on vLLM's compute stream
-(``after_stream``).
+(``after_stream``, the stream's actual handle, 0 for the legacy default
+stream; a transfer without a dependency, the stage of a sharded load, passes
+none).
 
 Replicated groups under tensor parallelism are split across the ranks:
 
@@ -12,12 +14,14 @@ Replicated groups under tensor parallelism are split across the ranks:
 - load: rank ``r`` stages its shard into a device gather area at submit; at
   the next ``get_finished`` or ``wait`` (which every rank reaches in the same
   order) the ranks agree on which segments staged, all-gather those in place
-  over NVLink on a side stream and scatter them into the KV cache. A segment
-  that failed to stage on any rank is loaded in full by every rank. Loads
-  longer than the gather area are cut into segments.
+  over NVLink on vLLM's compute stream and scatter them into the KV cache. A
+  segment that failed to stage on any rank is loaded in full by every rank.
+  Loads longer than the gather area are cut into segments.
 
 Collectives therefore depend only on what every rank sees alike (the job
-order and the specs), never on one rank's timing or local errors.
+order and the specs), never on one rank's timing or local errors. The
+all-gather shares the compute stream with the model's own TP collectives, so
+all of them run in one order on every rank.
 """
 
 from __future__ import annotations
@@ -179,7 +183,6 @@ class KvPoolWorker(OffloadingWorker):
         self._stage_jobs: dict[int, _Segment] = {}
         self._retry: list[tuple[_Job, Callable[[], int]]] = []
         self._finished: list[TransferResult] = []
-        self._side: Any = None
         self._segment_slots = {
             g.group_id: gather_segment_slots(settings, g.section_bytes, g.ranks) for g in groups if g.replicated
         }
@@ -225,14 +228,6 @@ class KvPoolWorker(OffloadingWorker):
 
     def _compute_stream(self) -> Any:
         return torch.cuda.current_stream(self._device)
-
-    def _side_stream(self) -> Any:
-        """The stream sharded loads all-gather on, after the compute stream's
-        work so far."""
-        if self._side is None:
-            self._side = torch.cuda.Stream(self._device)  # type: ignore[no-untyped-call]
-        self._side.wait_stream(self._compute_stream())
-        return self._side
 
     def _stream(self) -> int:
         return int(self._compute_stream().cuda_stream)
@@ -461,8 +456,7 @@ class KvPoolWorker(OffloadingWorker):
             self._stage_jobs.pop(s.staged.job if s.staged is not None else -1, None)
             oks.append(bool(s.stage_ok))
         agreed = self._collective.agree(oks)
-        side = self._side_stream()
-        compute_stream = self._stream()
+        compute = self._stream()
         submitted: list[int] = []
         for s, ok in zip(segs, agreed):
             s.job.segments -= 1
@@ -470,7 +464,7 @@ class KvPoolWorker(OffloadingWorker):
             if eng is None:
                 s.job.ok = False
             elif ok:
-                self._collective.all_gather(s.staged, int(side.cuda_stream))
+                self._collective.all_gather(s.staged, compute)
                 st = s.staged
                 self._submit(
                     s.job,
@@ -481,7 +475,7 @@ class KvPoolWorker(OffloadingWorker):
                         st.gather_bytes,
                         len(s.slots),
                         s.blocks,
-                        after_stream=int(side.cuda_stream),
+                        after_stream=compute,
                         release=st.id,
                         expedited=s.expedited,
                     ),
@@ -489,7 +483,7 @@ class KvPoolWorker(OffloadingWorker):
             else:
                 if s.staged is not None:
                     eng.release_staging(s.staged.id)
-                self._submit(s.job, partial(eng.load, s.group, s.epoch, s.slots, s.blocks, after_stream=compute_stream, expedited=s.expedited))
+                self._submit(s.job, partial(eng.load, s.group, s.epoch, s.slots, s.blocks, after_stream=compute, expedited=s.expedited))
             submitted.extend(s.job.parts - before)
             self._maybe_done(s.job)
         return submitted

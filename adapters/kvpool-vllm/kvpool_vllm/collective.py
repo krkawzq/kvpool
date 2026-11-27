@@ -1,9 +1,17 @@
 """Tensor-parallel collectives for sharded loads.
 
-``TpCollective`` implements ``kvpool.CollectiveHook`` over torch.distributed
-process groups: an NCCL group for the in-place all-gather of staged gather
-areas, and a CPU (gloo) group for agreeing on each segment's outcome, so
-every rank takes the same path even when one rank's staging failed.
+``TpCollective`` implements ``kvpool.CollectiveHook`` over vLLM's
+tensor-parallel group: the in-place all-gather of staged gather areas, and a
+CPU (gloo) all-reduce agreeing on each segment's outcome, so every rank takes
+the same path even when one rank's staging failed.
+
+The all-gather is enqueued on the stream the caller names, which the worker
+makes vLLM's compute stream. It goes through the communicator the model's own
+TP all-gathers use (vLLM's PyNccl) when there is one, else through the
+group's torch NCCL process group. Either way it is ordered on one stream
+with the model's collectives, so every rank runs all of them in the same
+order; two communicators issuing on concurrent streams could interleave
+differently per rank and deadlock.
 """
 
 from __future__ import annotations
@@ -16,12 +24,21 @@ import torch.distributed as dist
 
 
 class TpCollective:
-    def __init__(self, rank: int, world_size: int, device_group: Any, cpu_group: Any, device: torch.device):
+    def __init__(
+        self,
+        rank: int,
+        world_size: int,
+        device_group: Any,
+        cpu_group: Any,
+        device: torch.device,
+        pynccl: Any = None,
+    ):
         self._rank = rank
         self._world = world_size
         self._device_group = device_group
         self._cpu_group = cpu_group
         self._device = device
+        self._pynccl = pynccl
 
     @property
     def rank(self) -> int:
@@ -36,7 +53,16 @@ class TpCollective:
         shard_bytes`` of the gather area; the call only enqueues work."""
         area = torch.as_tensor(staged, device=self._device)
         mine = area[staged.shard_offset : staged.shard_offset + staged.shard_bytes]
-        with torch.cuda.stream(torch.cuda.ExternalStream(stream, device=self._device)):  # type: ignore[no-untyped-call]
+        s: torch.cuda.Stream
+        if stream:
+            s = torch.cuda.ExternalStream(stream, device=self._device)  # type: ignore[no-untyped-call]
+        else:
+            s = torch.cuda.default_stream(self._device)
+        pynccl = self._pynccl
+        if pynccl is not None and not getattr(pynccl, "disabled", True):
+            pynccl.all_gather(area, mine, stream=s)
+            return
+        with torch.cuda.stream(s):
             dist.all_gather_into_tensor(area, mine, group=self._device_group)
 
     def agree(self, oks: Sequence[bool]) -> list[bool]:
@@ -61,4 +87,5 @@ def vllm_tp_collective(device: torch.device) -> TpCollective | None:
         return None
     if tp.world_size <= 1:
         return None
-    return TpCollective(tp.rank_in_group, tp.world_size, tp.device_group, tp.cpu_group, device)
+    pynccl = getattr(getattr(tp, "device_communicator", None), "pynccl_comm", None)
+    return TpCollective(tp.rank_in_group, tp.world_size, tp.device_group, tp.cpu_group, device, pynccl)

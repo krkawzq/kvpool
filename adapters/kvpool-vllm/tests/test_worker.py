@@ -69,7 +69,7 @@ class FakeEngine:
         if epoch != self.epoch:
             raise kvpool.EpochChanged(f"engine {self.epoch}, request {epoch}")
 
-    def load(self, group: int, epoch: int, slots: list[int], blocks: list[int], *, after_stream: int = 0, expedited: bool = False) -> int:
+    def load(self, group: int, epoch: int, slots: list[int], blocks: list[int], *, after_stream: int | None = None, expedited: bool = False) -> int:
         self._check(epoch)
         if self.exhausted:
             self.exhausted -= 1
@@ -79,19 +79,19 @@ class FakeEngine:
         self.calls.append(("load", (list(slots), list(blocks), after_stream, expedited)))
         return self._job()
 
-    def store(self, group: int, epoch: int, blocks: list[int], slots: list[int], *, after_stream: int = 0) -> int:
+    def store(self, group: int, epoch: int, blocks: list[int], slots: list[int], *, after_stream: int | None = None) -> int:
         self._check(epoch)
         self.calls.append(("store", (list(blocks), list(slots), after_stream)))
         return self._job()
 
-    def stage(self, group: int, epoch: int, slots: list[int], total: int, *, after_stream: int = 0, expedited: bool = False) -> Staged:
+    def stage(self, group: int, epoch: int, slots: list[int], total: int, *, after_stream: int | None = None, expedited: bool = False) -> Staged:
         self._check(epoch)
-        self.calls.append(("stage", (list(slots), total)))
+        self.calls.append(("stage", (list(slots), total, after_stream)))
         jid = self._job(ok=not self.stage_fails)
         return Staged(id=jid + 1000, job=jid)
 
     def scatter(
-        self, group: int, ptr: int, nbytes: int, total: int, blocks: list[int], *, after_stream: int = 0, release: int | None = None, expedited: bool = False
+        self, group: int, ptr: int, nbytes: int, total: int, blocks: list[int], *, after_stream: int | None = None, release: int | None = None, expedited: bool = False
     ) -> int:
         self.calls.append(("scatter", (total, list(blocks), after_stream, release)))
         return self._job()
@@ -141,11 +141,11 @@ class Stream(SimpleNamespace):
 
 
 class StubWorker(KvPoolWorker):
-    def _compute_stream(self) -> Any:
-        return Stream(cuda_stream=11)
+    compute = 11
 
-    def _side_stream(self) -> Any:
-        return Stream(cuda_stream=22)
+    def _compute_stream(self) -> Any:
+        return Stream(cuda_stream=self.compute)
+
 
 
 class Session(SimpleNamespace):
@@ -202,11 +202,26 @@ def test_sharded_load_stages_then_gathers_at_the_step_boundary() -> None:
     w, eng = make_worker(rank=2, world=4, collective=hook)
     w.submit_load(7, spec(list(range(10))), pointers(list(range(50, 60))))
     # shard_range(10, 4, 2) == (6, 8)
-    assert eng.calls == [("stage", ([6, 7], 10))]
+    assert eng.calls == [("stage", ([6, 7], 10, None))]
     assert hook.gathered == []
     (r,) = w.get_finished()
-    assert r.success and hook.gathered == [22]
-    assert eng.calls[1] == ("scatter", (10, list(range(50, 60)), 22, 1101))
+    # Gathered on the compute stream, where the model's TP collectives run.
+    assert r.success and hook.gathered == [11]
+    assert eng.calls[1] == ("scatter", (10, list(range(50, 60)), 11, 1101))
+
+
+def test_the_legacy_default_stream_is_a_dependency_and_staging_has_none() -> None:
+    hook = FakeCollective(rank=0, world_size=4)
+    w, eng = make_worker(rank=0, world=4, collective=hook)
+    w.compute = 0
+    w.submit_store(1, pointers([1, 2, 3, 4]), spec([5, 6, 7, 8]))
+    w.submit_load(2, spec([1, 2, 3, 4]), pointers([5, 6, 7, 8]))
+    w.get_finished()
+    assert eng.calls[0] == ("store", ([1], [5], 0))
+    # Staging reads host memory only: no stream to follow.
+    assert eng.calls[1] == ("stage", ([1], 4, None))
+    assert hook.gathered == [0]
+    assert eng.calls[-1][0] == "scatter" and eng.calls[-1][1][2] == 0
 
 
 def test_sharded_load_falls_back_when_any_rank_failed_to_stage() -> None:

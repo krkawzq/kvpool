@@ -7,6 +7,14 @@ checks every host slot byte for byte; sharded loads (stage, NVLink
 all-gather, scatter) and full per-rank loads then fill fresh blocks on every
 rank, which are compared with the source and timed.
 
+The all-gather runs on the compute stream through vLLM's PyNccl
+communicator, as in vLLM. The ``*_tp_traffic`` modes run engine steps in
+lockstep: each step enqueues model-like TP all-reduces on the compute stream
+(PyNccl), then calls ``get_finished``, which gathers there; ``_torch`` gathers
+through the torch NCCL group instead, a second communicator on the same
+stream. ``--compute-stream side`` makes a non-default stream current, as
+vLLM's model runner may.
+
     python tp_shard_check.py --socket /tmp/kv.sock --schema schema.json \
         --daemon "kvpool-node --socket /tmp/kv.sock --schema schema.json ..." \
         --ranks 4 --slots 4096 16384 --iters 5 --restart 1024
@@ -39,6 +47,7 @@ from kvpool_vllm.collective import TpCollective
 from kvpool_vllm.config import PoolGroup, Settings
 from kvpool_vllm.spec_types import KvPoolSlots
 from kvpool_vllm.worker import KvPoolWorker, build_layout
+from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches, CanonicalKVCacheTensor, GPULoadStoreSpec
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -62,6 +71,24 @@ def wait_job(worker: KvPoolWorker, job: int, timeout: float = 120.0) -> Any:
                 return r
         time.sleep(0.0002)
     raise TimeoutError(f"job {job}")
+
+
+def step_until(worker: KvPoolWorker, job: int, model: PyNcclCommunicator, buf: torch.Tensor, per_step: int, cpu_group: Any) -> Any:
+    """Engine steps on every rank alike: ``per_step`` TP all-reduces on the
+    compute stream, then the connector's ``get_finished``; until the job has
+    finished on every rank."""
+    result = None
+    while True:
+        stream = torch.cuda.current_stream()
+        for _ in range(per_step):
+            model.all_reduce(buf, stream=stream)
+        for r in worker.get_finished():
+            if r.job_id == job:
+                result = r
+        flag = torch.tensor([1 if result is not None else 0], dtype=torch.uint8)
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=cpu_group)
+        if flag.item() == 1:
+            return result
 
 
 def start_daemon(args: argparse.Namespace) -> None:
@@ -115,6 +142,11 @@ def run(rank: int, args: argparse.Namespace) -> None:
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl", rank=rank, world_size=args.ranks, device_id=device)
     cpu_group = dist.new_group(backend="gloo")
+    model = PyNcclCommunicator(dist.new_group(backend="gloo"), device)
+    assert not model.disabled, "PyNccl is not available"
+    if args.compute_stream == "side":
+        torch.cuda.set_stream(torch.cuda.Stream(device))  # type: ignore[no-untyped-call]
+    traffic = torch.ones(args.traffic_mib << 18, dtype=torch.float32, device=device)
     ranks = args.ranks
     with open(args.schema) as f:
         schema = kvpool.Schema.from_json(f.read())
@@ -127,7 +159,8 @@ def run(rank: int, args: argparse.Namespace) -> None:
     extra = {"kvpool_socket": args.socket, "kvpool_fingerprint": hex(schema.fingerprint), "kvpool_gpu_staging_mib": args.gpu_staging_mib}
     sharded = Settings.from_extra(extra)
     full = Settings.from_extra({**extra, "kvpool_sharded_loads": False, "kvpool_sharded_stores": False})
-    collective = TpCollective(rank, ranks, dist.group.WORLD, cpu_group, device)
+    collective = TpCollective(rank, ranks, dist.group.WORLD, cpu_group, device, model)
+    collective_torch = TpCollective(rank, ranks, dist.group.WORLD, cpu_group, device)
 
     def worker(settings: Settings, hook: Any) -> KvPoolWorker:
         session = kvpool.CacheSession.connect(args.socket, schema, "worker", client_name=f"tp-check/{rank}", connect_timeout_ms=30_000.0)
@@ -135,6 +168,7 @@ def run(rank: int, args: argparse.Namespace) -> None:
         return KvPoolWorker(session, layout, bases, [group], settings, rank=rank, world_size=ranks, device=device, collective=hook)
 
     w_sharded = worker(sharded, collective)
+    w_torch = worker(sharded, collective_torch)
     w_full = worker(full, None)
     sched = kvpool.CacheSession.connect(args.socket, schema, "scheduler", client_name="tp-check/sched", default_deadline_ms=5000.0) if rank == 0 else None
     report: dict[str, Any] = {"ranks": ranks, "page_bytes": PAGE, "runs": []}
@@ -151,6 +185,7 @@ def run(rank: int, args: argparse.Namespace) -> None:
             dist.barrier(group=cpu_group)
             new_epoch = wait_epoch(w_sharded._session, old_epoch)
             wait_epoch(w_full._session, old_epoch)
+            wait_epoch(w_torch._session, old_epoch)
             if sched is not None:
                 wait_epoch(sched, old_epoch)
             if rank == 0:
@@ -211,7 +246,14 @@ def run(rank: int, args: argparse.Namespace) -> None:
         load_spec = KvPoolSlots(epoch, {GROUP: lslots})
         dst_ptrs = resolve_device_pointers(GPULoadStoreSpec(dst.tolist(), [n], [0]), caches)
 
-        for mode, w, expedited in (("sharded", w_sharded, False), ("sharded_expedited", w_sharded, True), ("full", w_full, False)):
+        modes = (
+            ("sharded", w_sharded, False, False),
+            ("sharded_expedited", w_sharded, True, False),
+            ("sharded_tp_traffic", w_sharded, False, True),
+            ("sharded_tp_traffic_torch", w_torch, False, True),
+            ("full", w_full, False, False),
+        )
+        for mode, w, expedited, lockstep in modes:
             times = []
             for _ in range(args.iters):
                 kv[dst.to(device)] = 0
@@ -222,7 +264,10 @@ def run(rank: int, args: argparse.Namespace) -> None:
                 w.submit_load(job, load_spec, dst_ptrs, expedited=expedited)
                 if expedited:
                     w.wait({job})
-                r = wait_job(w, job)
+                if lockstep:
+                    r = step_until(w, job, model, traffic, args.traffic_per_step, cpu_group)
+                else:
+                    r = wait_job(w, job)
                 torch.cuda.synchronize()
                 times.append(time.perf_counter() - t0)
                 assert r.success, f"{mode} load failed"
@@ -263,6 +308,7 @@ def run(rank: int, args: argparse.Namespace) -> None:
         with open(args.out, "w") as f:
             json.dump(report, f, indent=1)
     w_sharded.shutdown()
+    w_torch.shutdown()
     w_full.shutdown()
     if sched is not None:
         sched.close()
@@ -283,6 +329,9 @@ def main() -> None:
     ap.add_argument("--daemon-log", default="node.log")
     ap.add_argument("--pidfile", default="node.pid")
     ap.add_argument("--restart", type=int, default=0)
+    ap.add_argument("--compute-stream", choices=("default", "side"), default="default")
+    ap.add_argument("--traffic-mib", type=int, default=16, help="size of each emulated TP all-reduce")
+    ap.add_argument("--traffic-per-step", type=int, default=4)
     args = ap.parse_args()
     start_daemon(args)
     try:
