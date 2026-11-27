@@ -56,3 +56,45 @@
 - [x] metrics.md 补：`kvpool_router_hold_released_total`、`kvpool_router_hold_cancelled_total`、`kvpool_router_gpu_resync_requests_total`、`kvpool_router_bookings_dropped_total`、`kvpool_router_implicit_starts_total`、`kvpool_router_dir_resets_total{node,reason}`（R2 文档提交）
 - [x] C2 核对：heartbeat 带全部 64 个分片的 seq；NodeStats 带 epoch、XferStat、rails_up/total 和 classes（多进程冒烟断言，8450dbf）；gather 的 addr 取 router `--daemons` 的 peer 拼写，可用 `ADDR=PEER_ADDR` 与 `--peers` 对齐（契约 §4.9）；router stats 键的标签改为字母序（75933b7）
 - [x] router 先验 `--h2d-ms-per-ktok` 默认值改为 0.06（75933b7）
+
+## B2 汇总（H 5c49148/f6a2de8/89d8029，G 9f8c599 + dynamo 74721b93ab，R2 已合入 v2=ef2ad77）
+- [x] 核心通用函数：多模态 extras 规则下沉到核心——`kvpool_core::key::{multimodal_block_extras, multimodal_extra, MultimodalItem}`，SDK 再导出，Python `kvpool.multimodal_block_extras/multimodal_extra`；`kvpool_dynamo.identity.block_extras` 与 `kvpool_vllm.keys/events` 改为调用，保留对拍测试（e99b07c；契约 §11.32）
+- [x] metrics.md 补 `kvpool_dynamo_*` 指标与前缀表，并由 `adapters/kvpool-dynamo/tests/test_metrics.py` 双向核对（e99b07c、R3 文档提交）
+- [ ] CLI 参数名统一：以 H 的 `--kvpool-router-endpoints` 为准，等 G 重新回报——**归 dynamo-wzq（G）**，本仓库不涉及
+- [ ] worker 侧在 dynamo.vllm 里把 `dynamo.instance_id` 合并进 attrs，F 原样透传——**归 dynamo-wzq（G）**；e2e 已覆盖 attrs 透传（`test_a_replica_reregistered_a_hundred_times_is_routed_normally`）
+- [ ] frontend → worker 下发 key：envelope 严格校验，需另约定字段（B24 的引擎侧复用，可选）——**归 dynamo-wzq / vllm-wzq**
+- [x] 首次 store 写缺页：worker 引擎后台低优先级写预触（`TransferEngine` `prefault_write`，默认开；c126d95）。CPU pod（5.15）上 MAP_POPULATE 后首写已无缺页，5.10 上是否对症**归 B3**用 `kvpool-bench cold-store [--no-prefault]` 实测（看 `minflt` 与 remap 后首个 store 带宽）；daemon `--prefault-host` 仍可用
+- [x] H 的偏离：适配层 wheel 装进 release 自带的 python/，不装进共享 .venv。**集成者认可**（无代码改动）
+- [ ] H：v1→v2 的 legacy 路径（gdb 注入维护 hook、exec-daemon）上线前必须在隔离 pod 上演练——**归部署（H）/B3**
+- [x] H 与 F/G 的约定：schema 文件是唯一权威来源（F 校验，不自行生成）；extra_config 中的 `kvpool_*` 键——已在 `adapters/kvpool-vllm/README.md` 写明，无代码待办
+- [ ] 主工作区 `runtime_release` 那一行在合并时会有一处冲突——**归部署项目合并**
+
+## 来自 F（kvpool 6ca6fcc，vllm-wzq 4cc1c34987 基于 c48c7aacaf）
+- [x] **正确性**：scheduler 会话断开时 lease 已丢失的块按加载失败处理，交给 vLLM 重算（5ae0aed，已合入）
+- [x] LoadReport 的 h2d/d2h 计数器：`TransferCounters` 增加 `h2d_failures/d2h_failures`，Python `LoadReport` 暴露 `h2d_jobs/d2h_jobs/h2d_failures/d2h_failures`，`kvpool_vllm` 经 connector stats 通道填入（e99b07c、23091ed）
+- [x] 多模态请求的 GPU 事件上报（5ae0aed，已合入；extras 拆分改用核心 `multimodal_extra`：e99b07c）
+- [x] rebase 到 v2 ef2ad77，去掉 getattr 兜底（5ae0aed）
+- [ ] 部署（H 的配置）：`kv_load_failure_policy="recompute"`、`sync_load_budget_bytes=0`、daemon `prefault_host: true`、worker 的 `populate` 关闭——**归部署项目**；R3 起 worker 引擎默认后台写预触，`prefault_host` 是否仍需要由 B3 测量决定
+- [ ] B3：真实模型冒烟。新基点的 csrc 有改动，需要在 4 卡 pod 上编译 vLLM 扩展——**归 B3**
+- [ ] 合并：vllm-wzq 的 kvpool-v2 审查通过后快进合入 wzq——**归 vllm-wzq 集成者**
+
+## R3（e2e 包 I 发现的核心缺陷与收尾）
+1. [x] fill 预算部分接纳：`admit_fill` 接纳前导 `min(n, 剩余)` 块，长 run 分段拉完；测试 `net::tests::a_run_longer_than_the_fill_budget_is_pulled_in_parts`、`tests::a_fill_budget_cut_is_reported_busy_and_the_rest_follows`（23091ed）
+2. [x] query 与并发填充竞争：落空的 `begin_fills`/`begin_promotions` 后重扫，`HostFilling` 计入 pending 并登记 `watch_query`；`tests::concurrent_queries_of_one_run_both_see_it_pending`、e2e `test_concurrent_queries_of_one_remote_run_all_see_it_pending`（40 轮、两会话同时 query）；e2e 去掉 `wait_gather` 绕行（23091ed、R3 文档提交）
+3. [x] 带 notify 的 lease 过期一律推 `lease_lost{expired}`；e2e `test_an_expired_ready_lease_raises_lease_lost` 去掉 xfail（23091ed）
+4. [x] Busy 裁定：`PrefixState.busy_retry_ms`，SDK 退避截断（`kvpool_sdk_query_cuts_total`），契约 §2.4/§4.4/§5.1，proto/SDK/e2e 测试（23091ed）
+5. [x] router 可见性窗口 `--gpu-visibility-ms`（默认 2000）；e2e 去掉 50 ms think time，新增 `test_back_to_back_turns_stick_to_the_replica_holding_the_history`；跨节点轮次改为等目录同步（`workload.wait_directory`，条件等待而非 sleep）；router 另把早于 `started/finished` 到达的负载上报中该请求的条目去掉（`a_report_older_than_a_requests_start_or_end_does_not_queue_it_again`），否则无 think time 的下一轮被排在自己前一轮之后（189b3c6、d8114ff）
+6. [x] 多模态 extras 规则下沉（见 B2 汇总，e99b07c）
+7. [x] `.pyi`/PyO3：`LoadReport` 计数器、`Reservation.present/full`（`hicache_kvpool.py` 去掉多余 query）、`Prefix.busy_retry_ms`（e99b07c）
+8. [x] metrics.md 补 `kvpool_dynamo_*` 与前缀表；注册表核对测试：`tests/e2e/test_metrics_registry.py`（daemon/router 双向，SDK 会话与 router 客户端单向——序列首次发生才出现）、`kvpool-cuda` `metrics_match_the_registry`、`adapters/kvpool-dynamo/tests/test_metrics.py`
+9. [x] TransferEngine 后台写预触（c126d95）；GPU 实测**归 B3**（见上）
+10. [x] 全量检查：版本均为 2.0.0（`check-deps.sh` 新增版本一致性检查）；`check-deps.sh` 覆盖适配层规则（核心不得引用后端与适配层，适配层不在 cargo workspace、依赖 `kvpool==2.0.0`）；v1 代码文件已无残留（`docs/{architecture,deployment,frontend,kvpool-node,router,vllm-integration}.md` 为 v1 文档，按契约 §1.1 **归 B4/L** 重写）；`cargo clippy --workspace --all-targets` 无告警
+
+## 来自 J-rdma（真实硬件验证）
+- [x] 拉取后数据 CRC 并行校验：各 rail 请求完成即在工作线程并行校验（每块完整 crc32c，fail-closed 不变）；1024×128 KiB 实测 serial 13.6 ms（9.8 GB/s）→ 并行 2.0 ms（66.8 GB/s）（`net::tests::crc_of_a_pull_serial_vs_parallel`，`--ignored --release`；23091ed）
+- [x] 单条 rail 初始化/注册失败降级启动（`rail_up=0` + 告警），全部失败才退出；`net::tests::a_rail_that_does_not_come_up_is_down_and_the_others_serve`（23091ed）
+- [x] 条带改为每 rail 连续区间，release 失败只截断该段及其后；`a_release_failure_retires_its_slots_and_downs_the_rail` 断言前缀（23091ed）
+- [x] rail 请求超时按排队字节/实测带宽 ×4 + 10 ms（下限 50 ms，上限 lease/2；对该 peer 首次成功前只受 lease 约束，避开 UCX 建连）；`a_timed_out_rail_does_not_fail_the_pull` 断言 < 600 ms（原 1.5 s）（23091ed、13b3001）
+- [x] `rail_up` 加 `index` 标签（metrics.md 已更新）；`rails_with_the_same_device_have_distinct_series`（23091ed）
+- [x] SIGTERM 关闭顺序：已是先停 accept 并关闭全部连接（含 peer 会话与其读 lease）→ drain → 关 rail → 进程退出时才解除池映射，无需调整；SIGKILL 时内核先释放内存的行为不可由 daemon 改变——拉取方对“连接在但无响应”的 peer 仍靠控制连接 I/O 超时（5 s）判定，若需更快**归 B3** 评估
+- [ ] 真实 RoCE 复测（8 rail 吞吐、超时参数、单 rail 拔线）——**归 B3**

@@ -1,10 +1,11 @@
 # kvpool v2 指标注册表
 
-覆盖 design §8。daemon 与 router 各自监听独立端口提供 Prometheus `/metrics`；SDK 与传输引擎的指标由 `CacheSession.stats()`、`TransferEngine.stats()`、`RouterClient` 暴露，由适配层并入引擎自身的 metrics（如 vLLM 的 Prometheus）。`stats` RPC（`StatsReply.counters`）使用同样的名字（不含标签时取总和，含标签时键名为 `name{label="v",...}`，标签按名字的字母序排列，不含公共标签 `node`；直方图只给 `_count` 与 `_sum`）。
+覆盖 design §8。daemon 与 router 各自监听独立端口提供 Prometheus `/metrics`；SDK 与传输引擎的指标由 `CacheSession.stats()`、`TransferEngine.stats()`、`RouterClient` 暴露，由适配层并入引擎自身的 metrics（如 vLLM 的 Prometheus）；Dynamo frontend 插件的指标由 `kvpool_dynamo.Placer.stats()` 与 SDK router 客户端指标一起暴露。`stats` RPC（`StatsReply.counters`）使用同样的名字（不含标签时取总和，含标签时键名为 `name{label="v",...}`，标签按名字的字母序排列，不含公共标签 `node`；直方图只给 `_count` 与 `_sum`）。
 
 约定：
 
-- 前缀：`kvpool_daemon_`、`kvpool_router_`、`kvpool_sdk_`、`kvpool_transfer_`。
+- 前缀：`kvpool_daemon_`、`kvpool_router_`、`kvpool_sdk_`、`kvpool_transfer_`、`kvpool_dynamo_`（Dynamo frontend 插件，适配层 G）。
+- 本表与实现的一致性由测试核对：daemon、router、SDK 会话与 router 客户端为 `tests/e2e/test_metrics_registry.py`（运行中的进程导出的每个名字都在本表；daemon 与 router 本表的每个名字都被导出，SDK 的序列在首次发生时才出现，只检查前一方向），传输引擎为 `kvpool-cuda` 的 `metrics_match_the_registry`，Dynamo 插件为 `adapters/kvpool-dynamo/tests` 的同名测试。
 - 单位后缀：`_seconds`、`_bytes`、`_total`（计数器）；带宽 `_bytes_per_second`。
 - 公共标签：daemon 指标都带 `node`；SDK/传输指标都带 `client`（`client_name`）与 `role`。下表只列额外标签。
 - 标签基数受控：`replica` ≤ 256，`peer`、`rail`、`dev` 为配置项数量；不使用请求 id 或 key 作标签。
@@ -44,7 +45,7 @@
 | `kvpool_daemon_rdma_granted_bytes_total` | counter | | 授予 peer 读取的字节（源端） | C2 |
 | `kvpool_daemon_rdma_read_bytes_total` | counter | | peer 回执的实际读取字节（源端，B11） | C2 |
 | `kvpool_daemon_rdma_pull_failures_total` | counter | `scope`(`key`/`run`/`rail`/`peer`) | 按粒度的失败（B2） | C2 |
-| `kvpool_daemon_rail_up` | gauge | `rail` | rail 在线（0/1） | C2 |
+| `kvpool_daemon_rail_up` | gauge | `index`, `rail` | rail 在线（0/1）；`index` 为配置中的 rail 序号（同一设备可配多条 rail）；启动时打不开或注册失败的 rail 为 0（daemon 以其余 rail 启动，全部失败才退出） | C2 |
 | `kvpool_daemon_rails_up` | gauge | | 在线 rail 数（`NodeStats.rails_up`） | C1（读 `RemotePlane::net_stats`） |
 | `kvpool_daemon_peer_up` | gauge | `peer` | peer 可用（0/1） | C2 |
 | `kvpool_daemon_peers_up` | gauge | | 可用 peer 数 | C1（读 `RemotePlane::net_stats`） |
@@ -54,6 +55,7 @@
 | `kvpool_daemon_dir_snapshot_lock_seconds` | histogram | | 单分片快照持锁时间 | C2 |
 | `kvpool_daemon_leases` | gauge | | 存活 lease | C1 |
 | `kvpool_daemon_lease_expired_total` | counter | | TTL 到期回收的 lease | C1 |
+| `kvpool_daemon_query_busy_total` | counter | | 回答带 `busy_retry_ms` 的 prefetch query（填充因预算满被拒，contract §4.4） | C1 |
 | `kvpool_daemon_reservations` | gauge | | 存活 reservation | C1 |
 | `kvpool_daemon_reservation_expired_total` | counter | | 到期的 reservation | C1 |
 | `kvpool_daemon_soft_pins` | gauge | | soft pin 的块 | C1 |
@@ -78,7 +80,8 @@
 | `kvpool_sdk_rpc_seconds` | histogram | `op` | 同步调用延迟（含排队的延迟 op） |
 | `kvpool_sdk_round_trips_total` | counter | | 往返次数（验收：每步 ≤ 1） |
 | `kvpool_sdk_timeouts_total` | counter | `op` | 截止时间到期 |
-| `kvpool_sdk_busy_total` | counter | `op` | Busy（含本地退避期内的调用） |
+| `kvpool_sdk_busy_total` | counter | `op` | Busy（含本地退避期内的调用；`op="query"` 也计 daemon 报告的 `busy_retry_ms` 与因此不发送的 query） |
+| `kvpool_sdk_query_cuts_total` | counter | | 在填充预算退避期内截断在被拒 key 之前（或因此不发送）的 prefetch query |
 | `kvpool_sdk_overloaded_total` | counter | `op` | Overloaded |
 | `kvpool_sdk_skipped_queries_total` | counter | | 因 `min_useful_hit_tokens` 跳过 |
 | `kvpool_sdk_query_blocks_total` | counter | `result`(`ready`/`pending`/`absent`) | 查询块数 |
@@ -114,6 +117,11 @@
 | `kvpool_transfer_staging_exhausted_total` | counter | | `StagingExhausted` 次数 |
 | `kvpool_transfer_inflight_jobs` | gauge | | 在途 job |
 | `kvpool_transfer_zero_copy` | gauge | | 是否走零拷贝路径（0/1） |
+| `kvpool_transfer_prefault_bytes_total` | counter | | 后台写预触已处理的池字节（累计所有视图） |
+| `kvpool_transfer_prefault_view_bytes` | gauge | | 当前池视图的映射字节 |
+| `kvpool_transfer_prefault_pending_bytes` | gauge | | 当前视图尚未写预触的字节（关闭或放弃时为 0） |
+| `kvpool_transfer_prefault_complete` | gauge | | 当前视图写预触已完成（0/1） |
+| `kvpool_transfer_prefault_method` | gauge | `method`(`off`/`pending`/`madvise`/`touch`/`failed`) | 当前写预触方式（取值为 1 的一项） |
 
 ## router（D）
 
@@ -149,7 +157,23 @@
 | `kvpool_router_dir_resyncs_total` | counter | `node` | 分片重同步 |
 | `kvpool_router_dir_resets_total` | counter | `node`, `reason`(`backlog`/`requested`/`overflow`) | 收到的 `dir_reset` |
 | `kvpool_router_gpu_resync_requests_total` | counter | | 发出的 `gpu_resync`（GPU 事件缺口） |
+| `kvpool_router_gpu_visibility_blocks_total` | counter | | `finished{completed}` 时新登记进所选副本 GPU 视图的推测条目（可见性窗口，`--gpu-visibility-ms`；已在视图中的不计） |
 | `kvpool_router_daemon_connected` | gauge | `node` | daemon 订阅在线 |
+
+## Dynamo frontend 插件（G）
+
+`Placer.stats()` 的扁平 `series → value`（与 SDK 相同的键格式），同时含 `RouterClient` 的 `kvpool_sdk_route_*`、`kvpool_sdk_router_*`。
+
+| 名字 | 类型 | 标签 | 含义 |
+|---|---|---|---|
+| `kvpool_dynamo_placements_total` | counter | `source`(`router`/`fallback`/`local`) | 放置数 |
+| `kvpool_dynamo_route_misses_total` | counter | `reason`(`unknown_replica`/`unreachable_replica`) | router 选中但本 frontend 不能用 |
+| `kvpool_dynamo_uncacheable_total` | counter | `reason`(`media_without_hash`/`media_without_schema`/`no_tokens`/`caller`) | 按 `cacheable=False` 发出 |
+| `kvpool_dynamo_reuse_compared_total` | counter | | 有 worker 实际值可比的 router 决定数 |
+| `kvpool_dynamo_cached_tokens_total` | counter | `source`(`router`/`worker`) | 上述请求的预估与实际复用 token |
+| `kvpool_dynamo_cached_tokens_error_total` | counter | `direction`(`over`/`under`) | 预估多于/少于实际的 token |
+| `kvpool_dynamo_inflight` | gauge | | 已放置未结束 |
+| `kvpool_dynamo_directory_replicas` | gauge | | 已学到的副本数（`LearnedDirectory`） |
 
 ## 采样 trace
 

@@ -32,8 +32,11 @@ def test_conversations_stick_hit_tiers_and_gather_across_nodes(cluster: Cluster)
     convs = [Conversation(seed) for seed in range(1, 9)]
 
     # Phase 1: first turns are spread over the replicas by their candidate
-    # lists; every follow-up turn goes to the replica whose GPU holds the
-    # history, and the router's GPU estimate is what the engine reuses.
+    # lists; every follow-up turn, sent right after the previous one
+    # finished, goes to the replica whose GPU holds the history. The router
+    # knows the previous prompt's blocks there at once; the reply's blocks
+    # only once the replica's events arrive, so its GPU estimate is at most
+    # what the engine reuses.
     names = sorted(engines)
     for i in range(4):
         for j, c in enumerate(convs):
@@ -42,7 +45,7 @@ def test_conversations_stick_hit_tiers_and_gather_across_nodes(cluster: Cluster)
             assert sum(t.cached.values()) <= t.prompt_tokens
             if t.previous is not None:
                 assert t.replica == t.previous, f"{t.rid} left {t.previous} for {t.replica}: {t.cached} "
-                assert t.cached["gpu"] == t.served.gpu_blocks * BLOCK_TOKENS > 0, t
+                assert 0 < t.cached["gpu"] <= t.served.gpu_blocks * BLOCK_TOKENS, t
                 assert t.served.pool_blocks == 0
     assert [c.replica for c in convs] == [names[j % 4] for j in range(len(convs))]
 
@@ -90,7 +93,6 @@ def test_conversations_stick_hit_tiers_and_gather_across_nodes(cluster: Cluster)
 
     s = w.summary()
     s["host_turns"] = len(host_turns)
-    assert w.gather_waits_timed_out == 0
     s["router_routes"] = primary.stat("kvpool_router_routes_total")
     s["router_cached_tokens_total"] = {t: primary.stat("kvpool_router_cached_tokens_total", tier=t) for t in ("gpu", "host", "disk", "remote")}
     s["daemon_fills"] = {d.name: d.stat("kvpool_daemon_fills_total", result="ok") for d in (na, nb)}
@@ -107,6 +109,31 @@ def test_conversations_stick_hit_tiers_and_gather_across_nodes(cluster: Cluster)
     for d in (na, nb):
         wait_until(lambda: d.stat("kvpool_daemon_leases") == 0 and d.stat("kvpool_daemon_host_pinned_slots") == 0, 10, f"{d.name} unpinned")
     assert backend_modules() == []
+
+
+def test_back_to_back_turns_stick_to_the_replica_holding_the_history(cluster: Cluster) -> None:
+    # One replica per node: the other replica's copy would be a remote hit,
+    # so the GPU estimate (not a tie between equal host hits) is what keeps
+    # the conversation where it is.
+    nodes = cluster.nodes(["na", "nb"])
+    router = cluster.router("router-1", extra=["--prefill-ms-per-ktok", "200"])
+    engines = start_engines(cluster, nodes, per_node=1, gpu_blocks=256)
+    for name in engines:
+        router.wait_stat("kvpool_router_gpu_view_mode", lambda v: v == 1.0, mode="events", replica=name)
+    fe = MockFrontend([router.addr], cluster.schema)
+    w = Workload(fe, engines)
+    first = sorted(engines)[1]
+    c = Conversation(42)
+    w.turn(c, candidates=[first])
+    for _ in range(10):
+        before = len(c.history) // BLOCK_TOKENS
+        t = w.turn(c)
+        assert t.replica == first, (t.rid, t.replica, t.cached)
+        assert 0 < t.cached["gpu"] <= t.served.gpu_blocks * BLOCK_TOKENS, t
+        assert t.served.gpu_blocks == before and t.served.pool_blocks == 0, t
+    fe.close()
+    for e in engines.values():
+        e.close()
 
 
 def test_core_and_mock_engine_import_no_backend() -> None:

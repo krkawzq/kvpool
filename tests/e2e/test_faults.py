@@ -15,7 +15,7 @@ import pytest
 import kvpool
 from conftest import BLOCK_TOKENS, GROUP, Cluster, make_schema, wait_until
 from mock_engine import MockEngine, MockFrontend, MockGpuCache, conversation_tokens, payload
-from workload import PAGES, Conversation, Workload, start_engines
+from workload import PAGES, Conversation, Workload, start_engines, wait_directory
 
 
 def engine(cluster: Cluster, daemon_socket: str, node: str, name: str, gpu_blocks: int = 512, **kw: object) -> MockEngine:
@@ -148,8 +148,10 @@ def test_the_client_fails_over_to_the_standby_which_then_gathers(cluster: Cluste
     for c in (a, b):
         w.turn(c, candidates=["na/r0"])
         w.turn(c)
+    for r in (r1, r2):
+        wait_directory(r, na)
     t = w.turn(a, candidates=["nb/r0"])
-    assert t.cached["remote"] > 0 and t.source == "router"
+    assert t.cached["remote"] > 0 and t.source == "router", (t, len(a.history) // BLOCK_TOKENS, r1.stat("kvpool_router_directory_entries", node="na"), na.stat("kvpool_daemon_blocks_held"))
     wait_until(lambda: r1.stat("kvpool_router_gathers_total", result="ok") >= 1, 10, "gather from the primary")
     assert r2.stat("kvpool_router_gathers_total") == 0 and r2.stat("kvpool_router_active") == 0
 
@@ -229,10 +231,10 @@ def test_a_full_fill_budget_rejects_pulls_without_promising_them(cluster: Cluste
     wait_until(lambda: na.stat("kvpool_daemon_directory_entries") >= 27 * budget, 20, "directory on na")
 
     # Many sessions query distinct remote chains at once: only admitted
-    # fills are pending (B3), each pending query completes, and every
-    # rejected chain stays absent.
+    # fills are pending (B3), the budget admits leading parts of runs, each
+    # pending query completes, and a cut or refused run is reported busy.
     sessions = [kvpool.CacheSession.connect(na.socket, cluster.schema, "scheduler", default_deadline_ms=2000.0) for _ in range(6)]
-    results: list[tuple[int, kvpool.Prefix, bool]] = []
+    results: list[tuple[int, kvpool.Prefix, bool, kvpool.Prefix | None]] = []
     lock = threading.Lock()
 
     def run(si: int) -> None:
@@ -240,11 +242,14 @@ def test_a_full_fill_budget_rejects_pulls_without_promising_them(cluster: Cluste
         for ci in range(si, len(chains), len(sessions)):
             keys = s.schema.keys(GROUP, chains[ci])
             p = s.query(GROUP, keys, notify=ci + 1)
+            # Within the back-off the SDK does not ask for the refused key
+            # again: the same query is cut before it (or not sent at all).
+            again = s.query(GROUP, keys) if p.busy_retry_ms > 0 else None
             done = True
             if p.pending:
                 done = _wait_query(s, ci + 1, 10)
             with lock:
-                results.append((ci, p, done))
+                results.append((ci, p, done, again))
 
     threads = [threading.Thread(target=run, args=(i,)) for i in range(len(sessions))]
     for t in threads:
@@ -255,16 +260,76 @@ def test_a_full_fill_budget_rejects_pulls_without_promising_them(cluster: Cluste
     m = na.metrics()
     ok = m.get('kvpool_daemon_fills_total{origin="query",result="ok"}', 0.0)
     rejected = m.get('kvpool_daemon_fills_total{origin="query",result="rejected"}', 0.0)
-    pending = sum(p.pending for _, p, _ in results)
-    assert all(p.status == "ok" and p.ready == 0 and p.pending in (0, budget) for _, p, _ in results), [(p.status, p.ready, p.pending) for _, p, _ in results]
-    assert all(done for _, _, done in results)
+    pending = sum(p.pending for _, p, _, _ in results)
+    assert all(p.status == "ok" and p.ready == 0 and p.pending <= budget for _, p, _, _ in results), [(p.status, p.ready, p.pending) for _, p, _, _ in results]
+    assert all(done for _, _, done, _ in results)
     assert ok == pending and ok + rejected == len(chains) * budget, (ok, rejected, pending)
-    for ci, p, _ in results:
+    busy = [(p, again) for _, p, _, again in results if p.busy_retry_ms > 0]
+    assert busy, "a full budget is reported as a busy back-off"
+    assert all(p.pending < budget for p, _ in busy)
+    for p, again in busy:
+        assert again is not None
+        assert again.status == "busy" if p.pending == 0 else (again.status == "ok" and again.ready + again.pending <= p.pending and again.busy_retry_ms > 0), (p.pending, again.status, again.pending)
+    assert sum(s.stats().get("kvpool_sdk_query_cuts_total", 0.0) for s in sessions) >= len(busy)
+    assert na.stat("kvpool_daemon_query_busy_total") >= len(busy)
+    for ci, p, _, _ in results:
         ready = sessions[0].query(GROUP, sessions[0].schema.keys(GROUP, chains[ci]), prefetch=False).ready
         assert ready == p.pending, (ci, ready, p.pending)
-    # A run longer than the budget is never reported pending beyond it.
-    p = sessions[0].query(GROUP, sessions[0].schema.keys(GROUP, long_chain))
+    # A run longer than the budget is never pending beyond it, and is pulled
+    # in parts by queries that follow the back-off.
+    s = sessions[0]
+    keys = s.schema.keys(GROUP, long_chain)
+    p = s.query(GROUP, keys)
     assert p.pending <= budget
+    end = time.monotonic() + 20
+    while p.ready < 3 * budget:
+        assert time.monotonic() < end, (p.ready, p.pending, p.busy_retry_ms)
+        time.sleep(max(p.busy_retry_ms, p.eta_ms, 5) / 1000)
+        p = s.query(GROUP, keys)
+        assert p.ready + p.pending <= 3 * budget and p.pending <= budget
+    for s in sessions:
+        s.close()
+    eb.close()
+
+
+def test_concurrent_queries_of_one_remote_run_all_see_it_pending(cluster: Cluster) -> None:
+    na, nb = cluster.nodes(["na", "nb"])
+    eb = engine(cluster, nb.socket, "nb", "nb/r0", gpu_blocks=2048)
+    rounds, blocks = 40, 6
+    chains = [prompt(300 + i, blocks) for i in range(rounds + 1)]
+    for i, c in enumerate(chains):
+        eb.serve(f"c{i}", c)
+    wait_until(lambda: na.stat("kvpool_daemon_directory_entries") >= (rounds + 1) * blocks, 20, "directory on na")
+    sessions = [kvpool.CacheSession.connect(na.socket, cluster.schema, "scheduler", default_deadline_ms=2000.0) for _ in range(2)]
+    # The first pull from a peer sets up its link; the rounds below then
+    # race on pulls that each finish in milliseconds instead of queueing
+    # behind that setup (a full pull queue answers overloaded, a miss).
+    warm = sessions[0].schema.keys(GROUP, chains.pop())
+    sessions[0].query(GROUP, warm)
+    wait_until(lambda: sessions[0].query(GROUP, warm, prefetch=False).ready == blocks, 20, "first pull")
+    barrier = threading.Barrier(len(sessions))
+    seen: list[list[tuple[int, int]]] = [[] for _ in sessions]
+
+    def run(si: int) -> None:
+        s = sessions[si]
+        for c in chains:
+            keys = s.schema.keys(GROUP, c)
+            barrier.wait()
+            p = s.query(GROUP, keys)
+            seen[si].append((p.ready, p.pending))
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(sessions))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for si, got in enumerate(seen):
+        assert got == [(r, blocks - r) for r, _ in got], (si, got)
+    for c in chains:
+        keys = sessions[0].schema.keys(GROUP, c)
+        wait_until(lambda: sessions[0].query(GROUP, keys, prefetch=False).ready == blocks, 10, "pulled once, readable by both")
+    m = na.metrics()
+    assert m.get('kvpool_daemon_fills_total{origin="query",result="ok"}', 0.0) == (rounds + 1) * blocks
     for s in sessions:
         s.close()
     eb.close()
@@ -452,7 +517,6 @@ def test_a_replica_reregistered_a_hundred_times_is_routed_normally(cluster: Clus
     router.wait_stat("kvpool_router_replica_state", lambda v: v == 1, replica="na/r9", state="detached")
 
 
-@pytest.mark.xfail(reason="core defect: the daemon pushes lease_lost{expired} only for leases still watched for pending blocks (Node::tick)", strict=False)
 def test_an_expired_ready_lease_raises_lease_lost(cluster: Cluster) -> None:
     (na,) = cluster.nodes(["na"])
     e = engine(cluster, na.socket, "na", "na/r0")

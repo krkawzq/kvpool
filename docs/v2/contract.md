@@ -105,7 +105,7 @@ key_{-1} = 0（BlockKey::NONE，表示“无父块”）
 
 | `WireError` | 数值 | 含义与调用方动作 |
 |---|---|---|
-| `Busy{retry_after_ms}` | 1 | 资源暂时被占（填充准入、提升预算、槽位填充中）；未 pin、未分配；同一操作在 `retry_after_ms` 后重试。SDK 对该 group 退避并计数 |
+| `Busy{retry_after_ms}` | 1 | 资源暂时被占；未 pin、未分配；同一操作在 `retry_after_ms` 后重试。SDK 对该 group 退避并计数。**会话 `query(prefetch)` 的填充准入（提升在途预算、远端填充预算）被拒不以此错误回答**，而是在 `PrefixState.busy_retry_ms` 中报告（§4.4）；该错误用于 router/工具请求等整段被拒的场合 |
 | `Overloaded{retry_after_ms}` | 2 | 服务端整体过载（队列满）；按未命中处理并降速 |
 | `Gone` | 3 | lease/reservation/块/副本不存在（或已被回收） |
 | `Expired` | 4 | lease/reservation 存在但 TTL 已过；在其下读到的数据必须丢弃 |
@@ -209,8 +209,8 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 
 | op | 参数 | 结果 | 语义 |
 |---|---|---|---|
-| `query` | group, keys, prefetch=true, notify | `prefix {ready, pending, eta_ms, tiers}` | `ready` = 前导 host-ready 数；之后若 `prefetch`：填充中的块、准入成功的磁盘提升、准入成功的远端拉取依次计入 `pending`，**只有已被接纳的填充才算 pending**（B3），准入失败处停止；`notify != 0` 时 pending 结束后推送 `query_ready{notify}`。不 pin |
-| `acquire` | group, lease, keys, ttl_ms, notify | `lease {lease, epoch, ready, pending, slots, expires_in_ms}` | 见 §3.1 `acquire`；不发起填充（B4）；`notify` 时 pending 变 ready 或 lease 被截断推送 `lease_update`（daemon 可合并，但最后一个 pending 解决后至少推送一次） |
+| `query` | group, keys, prefetch=true, notify | `prefix {ready, pending, eta_ms, tiers, busy_retry_ms}` | `ready` = 前导 host-ready 数；之后若 `prefetch`：填充中的块、准入成功的磁盘提升、准入成功的远端拉取依次计入 `pending`，**只有已被接纳的填充才算 pending**（B3），准入失败处停止。远端填充预算按块部分接纳：只接纳预算够的前导部分，其余不计 pending，长于预算的 run 由后续 query 分段拉完。与其他会话/gather 并发时，被对方抢先开始填充的块（本次 `begin_fills` 落空）重新 scan 后同样计入 pending 并登记通知。**填充因预算满被拒**（提升在途预算或远端填充预算不足，不含冷块策略拒绝与队列过载）时 `busy_retry_ms > 0`（`serde(default)` 0），`ready/pending` 语义不变：其后的块在这段时间后才可能被接纳；SDK 计入 `kvpool_sdk_busy_total{op="query"}`，并在这段时间内把该 group 的 prefetch query 截断在被拒的 key 之前（以该 key 开头的 query 直接本地回 `Busy`），引擎可等待或重算其余部分（§5.1）。`notify != 0` 时 pending 结束后推送 `query_ready{notify}`。不 pin |
+| `acquire` | group, lease, keys, ttl_ms, notify | `lease {lease, epoch, ready, pending, slots, expires_in_ms}` | 见 §3.1 `acquire`；不发起填充（B4）；`notify` 时 pending 变 ready 或 lease 被截断推送 `lease_update`（daemon 可合并，但最后一个 pending 解决后至少推送一次）；带 `notify` 的 lease 过期时（无论是否仍有 pending）推送 `lease_lost{expired}` |
 | `lease_state` | lease | `lease` | 当前状态 |
 | `extend` | lease, ttl_ms | `ok` | 截止时间改为 now + ttl |
 | `release` | lease, from | `ok` | 释放 `from` 之后的 key；0 结束 lease。`from = 0` 幂等：lease 已过期（`lease_lost{expired}` 已推送）或不存在时也回 `ok`；`from > 0` 截断不存在的 lease 回 `gone` |
@@ -230,7 +230,7 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 1. `hello(role = peer, node)` → `net_hello {node, rails}` → `net_hello {node, epoch, rails: [{device, metadata}], classes: [PeerClass {class, slot_bytes, data_bytes, nslots, segments: [{numa, first_slot, nslots, addr, len}]}]}`。
 2. `peer_acquire {lease, keys, ttl_ms}` → `peer_grant {lease, epoch, slots: [PeerSlot {class, slot, generation}], ttl_ms, promoting, retry_after_ms}`：源端以 peer 会话为持有者 pin 前导 host-ready 的 key（带 TTL），计 `granted_bytes`。**远端仅磁盘的块由源端先提升再拉取**：授予前缀之后紧接着的前导仅磁盘 key，源端以 DAEMON 身份 `begin_promotions`（经 C1 的 `LocalPool::promote_for_peer`，受本地提升准入与预算约束，与会话 query 相同），`promoting` 报告授予前缀之后正在填充（本次发起的提升或已在进行的填充）、不被 pin 的前导 key 数，`retry_after_ms` 为预计就绪时间（`promoting = 0` 时为 0）。下一个 key 不存在、或其提升未被准入时 `promoting = 0`。
    拉取方：一次 pull job 以轮次进行；每轮 acquire 尚未授予的剩余 key、读取、release；`promoting > 0` 时在 `retry_after_ms` 后开始下一轮，直到全部授予、源端不再报告 promoting、或超过填充截止时间（`--fill-deadline-ms`，默认 2000，自 job 开始计）。始终未授予的 key 按块级失败结束（`finish_fill(false)`，计 `scope=run`），**不对 peer 退避**。
-3. 拉取方按 rail 条带 RDMA 读，校验槽位头（key、crc32c）。某 rail 的 RDMA 请求 release 失败时，DMA 状态未知：该请求的目的槽位经 `retire_fill` 退役（等待者立即得到截断通知），该 rail 永久停用，其他 rail 照常。
+3. 拉取方把一轮的块按 rail 均分为**连续区间**（每条 rail 一段）RDMA 读，某 rail 失败只截断该段及其后，不在前缀中留下交错缺口；每条 rail 的请求截止时间按（该 rail 排队字节 + 本请求字节）/ 该 rail 实测带宽 × 4 + 10 ms 计（下限 50 ms，上限为 lease 的 1/2，重读轮 3/4；与该 peer 在该 rail 上尚无成功读取时——传输可能仍在建连——只受 lease 上限约束），卡住的 rail 及时判失败、其块由其他 rail 重读。每块都校验槽位头（key）与完整数据 crc32c：各 rail 的请求一完成，其块即在工作线程上并行校验（仍在 lease 内），校验失败按块级失败。某 rail 的 RDMA 请求 release 失败时，DMA 状态未知：该请求的目的槽位经 `retire_fill` 退役（等待者立即得到截断通知），该 rail 永久停用，其他 rail 照常。
 4. `peer_release {lease, read_bytes}` → `peer_released {intact}`：`intact = false` 表示 lease 已过期，槽位可能已被复用，**丢弃该 lease 下读到的一切**；`read_bytes` 计入源端 `read_bytes`（B11）。
 - 源端死亡：其 lease 随之消失，拉取方传输失败按 rail/peer 处理；拉取方死亡：源端 TTL 到期自动释放。
 - 失败粒度（B2）：块级（`gone`、代次变化、CRC 不符）只影响该 key/run；rail 级错误只停用该 rail；只有 peer 不可达才对整个 peer 指数退避（有上限）。
@@ -282,7 +282,7 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 - **同步带截止时间**：`query`、`acquire`、`reserve`、`Batch::send`；默认 5 ms；超时返回 `CallStatus::Timeout` 的未命中，会话不断开。一次往返同时捎带所有排队的延迟操作。
 - **延迟操作**：`release`、`commit`、`touch`、`pin_prefix`、`extend`、`report`；在下一次同步调用或 `flush()` 时发出（`flush` 不等待 daemon）。引擎每步末 `flush()` 一次，满足“每步 ≤ 1 次往返”。
 - **超时后的授予**：id 由 SDK 选，迟到的 grant 自动释放（lease）或丢弃（reservation）。
-- **Busy**：按 `retry_after_ms` 对该 group 本地退避，期间调用直接返回 `Busy` 未命中，并计入指标。
+- **Busy**：按 `retry_after_ms` 对该 group 本地退避，期间调用直接返回 `Busy` 未命中，并计入指标。query 的填充预算拒绝经 `Prefix.busy_retry_ms` 报告（状态仍为 `Ok`）：SDK 记下被拒的 key（`keys[ready + pending]`），在 `busy_retry_ms` 内该 group 的 prefetch query 截断在它之前（`kvpool_sdk_query_cuts_total`），被截断的回答也带剩余的 `busy_retry_ms`；不带 prefetch 的 query 不受影响；`acquire` 不变。C：`kvpool_prefix_t.busy_retry_ms`；Python：`Prefix.busy_retry_ms`。
 - **min_useful_hit_tokens**（B21）：key 数 × block_tokens 不足时不发送（`Skipped`）；命中（ready + pending）不足 `min_useful_blocks` 时按 absent 报告并立即释放已授予的 pin。
 - **wakeup_fd**：eventfd；有未取走的 `Wakeup`（`LeaseUpdated`、`LeaseLost`、`QueryReady`、`ReservationLost`、`StateChanged`）时可读，`drain_wakeups()` 清空（B20）。
 - **重连**（B6）：断开后后台指数退避重连（上限 1 s），期间一切调用返回 `Detached` 未命中、不抛异常；重连后自动重发 hello 与 `register_replica`，并在每次（重新）注册后触发 `GpuResyncRequested`。
@@ -334,11 +334,12 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 
 内部接口（`iface.rs`）：
 
-- `LocalPool`（C1 实现，C2 使用）：节点名、epoch、schema、`index()`、group → class、class 几何、全部 host 段（RDMA 注册）、`slot_ptr`、`verify_slot`（头 + crc32c，返回规范 parent）、`admit_fill`（远端填充预算，返回 `FillPermit`）、`fills_done`（C2 调 `finish_fill` 后通知 C1 推送 lease/query 事件）、`promote_for_peer(keys) -> PeerPromotion {filling, eta_ms}`（peer 读 lease 结束于 `keys` 之前时提升其前导仅磁盘 key；peer 的 key 不带 group，准入按最满 class 的 host 用量）、`telemetry()`、`now_ms()`。
+- `LocalPool`（C1 实现，C2 使用）：节点名、epoch、schema、`index()`、group → class、class 几何、全部 host 段（RDMA 注册）、`slot_ptr`、`verify_slot`（头 + crc32c，返回规范 parent）、`admit_fill`（远端填充预算，按块部分接纳：返回覆盖前导 `min(n, 剩余预算)` 块的 `FillPermit`，预算为 0 时 `None`）、`fills_done`（C2 调 `finish_fill` 后通知 C1 推送 lease/query 事件）、`promote_for_peer(keys) -> PeerPromotion {filling, eta_ms}`（peer 读 lease 结束于 `keys` 之前时提升其前导仅磁盘 key；peer 的 key 不带 group，准入按最满 class 的 host 用量）、`telemetry()`、`now_ms()`。
 - `TelemetrySource`（C1 实现）：`replicas()`、`watch() -> TelemetryWatch`（遥测帧接收端，解引用为 channel；落后时丢最旧并补发 `replicas`；源端只持有 `alive` 的弱引用，丢弃 watch 后在下一次广播或 watch 时立即回收，不再等队列满）、`node_stats()`（本地部分）。
-- `RemotePlane`（C2 实现，C1 使用）：`locate`（目录查询远端前导 run）、`start_pull`（准入 + `begin_fills` + 排队，立即返回 `PullStarted {started, eta_ms}`）、`handle_peer`、`subscribe`/`resync`/`unsubscribe`（订阅发布）、`close_session`、`net_stats`、`shutdown`。
+- `RemotePlane`（C2 实现，C1 使用）：`locate`（目录查询远端前导 run）、`start_pull`（准入 + `begin_fills` + 排队，立即返回 `PullStarted {started, eta_ms, busy_retry_ms}`；预算只够前导部分时只拉这部分，`busy_retry_ms` 报告其余部分的预计可接纳时间；预算为 0 时回 `busy`）、`handle_peer`、`subscribe`/`resync`/`unsubscribe`（订阅发布）、`close_session`、`net_stats`、`shutdown`。
 - `StreamSink`（C1 的 server 提供）：绑定连接与 `req_id`，`send` 不阻塞，`backlog()` 供发布方判断积压。
-- 启动：C1 的 `Node` 构造索引（`ShardedIndex`）、host 池、磁盘，然后 `net::start_plane(Arc<dyn LocalPool>, NetConfig) -> Arc<NetPlane>`，以 `Arc<dyn RemotePlane>` 使用；`net::start` 是同一平面只暴露接口的版本。`RemotePlane` 不含指标接口：按 peer/rail 打标签的网络面指标来自 `NetPlane::metrics()`（registry 名字带标签，如 `kvpool_daemon_rail_up{rail="mlx5_0"}`），由 C1 并入 `/metrics` 与 stats 回复（`node::OpenOptions.remote` 工厂返回 `Remote {plane, metrics}`，测试用的假平面不提供 metrics）。
+- 启动：C1 的 `Node` 构造索引（`ShardedIndex`）、host 池、磁盘，然后 `net::start_plane(Arc<dyn LocalPool>, NetConfig) -> Arc<NetPlane>`，以 `Arc<dyn RemotePlane>` 使用；`net::start` 是同一平面只暴露接口的版本。`RemotePlane` 不含指标接口：按 peer/rail 打标签的网络面指标来自 `NetPlane::metrics()`（registry 名字带标签，如 `kvpool_daemon_rail_up{index="0",rail="mlx5_0"}`），由 C1 并入 `/metrics` 与 stats 回复（`node::OpenOptions.remote` 工厂返回 `Remote {plane, metrics}`，测试用的假平面不提供 metrics）。
+- 启动时某条 rail 的设备打不开、元数据或注册失败：该 rail 记为 down（`kvpool_daemon_rail_up{index,rail}` 为 0，日志告警），daemon 以其余 rail 启动；全部 rail 失败才启动失败。
 - rail 后端按名字选择（`NetConfig.rails`）：`loopback*` 为进程内后端（仅测试）；其余为 NIXL/UCX 设备，需 `nixl` feature：`ucx` 由 UCX 自选传输（无 RDMA 网卡的主机上走 TCP/共享内存，CPU pod 的跨进程测试即用它），`mlx5_N` 等设备名把该 rail 固定到一块网卡。
 - 设备故障：磁盘 I/O 出错使该设备下线（`disk`），C1 随即对每个 class 调 `BlockIndex::set_device_online(class, dev, false)`；写回不再落到该设备，无需失败重试与退避。
 - 优雅退出：SIGTERM/SIGINT → 停止 accept 并关闭全部连接（会话的 pin/reservation 随之释放）→ `Node::drain`（不再发起写回，等待在途写回、提升与远端填充，上限 `--shutdown-timeout-ms`）→ `RemotePlane::shutdown`（关闭 rail）。第二个信号立即退出。
@@ -359,6 +360,7 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` →（每轮）`peer_acqu
 - 副本身份 = `ReplicaName` + generation；同名重新注册就地替换并清理旧代的 GPU 视图、负载与预约（B1）；持有集合用动态 bitset（无 64 上限）。
 - 定时器最小堆管理 hold 截止与过期，按 key 的等待表唤醒 hold，单事件 O(log n)（B17）。
 - GPU 视图来自 `gpu_events`（B18）；副本无事件时退回推测模式（首 token 插入，带 TTL）；事件出现缺口时继续应用后续事件、把视图标记为可疑并发送 `gpu_resync`（§4.7.1），收到 `snapshot` 后整体替换。
+- 推测条目：首 token 与 `finished{completed}` 时把该请求 route group 的 key 登记到所选副本的 GPU 视图。上报事件的副本用短 TTL（首 token `spec_confirm_s` 3 s；完成后可见性窗口 `gpu_visibility_s` 默认 2 s，`--gpu-visibility-ms`），覆盖其 `stored` 到达前的间隙；从未上报事件的副本按 `spec_ttl_s` 与容量做 LRU。`stored` 确认条目（不再过期），`removed`/`cleared` 删除，`snapshot` 只替换已确认条目、保留推测条目至 TTL。`finished{failed|cancelled}` 与 hold 中结束的请求不登记。
 - 打分：所有候选按预估 TTFT 取最小（B19），带宽与 prefill 速率由 `node_stats`（promote/rdma_pull 的 `bytes/busy_us`）和 `replica_load`（`transfer` 计数器、`step_prefill_tokens/step_ms`）在线 EWMA 校准，先验来自配置（host→GPU 先验 `--h2d-ms-per-ktok` 默认 0.06，即单卡约 31 GB/s）。
 - 远端仅磁盘块按“可拉取”计价，每个源的分担另加其预计仅磁盘部分在该源提升带宽（`node_stats.promote` 校准）下的提升时间：`t_src = bytes·disk_fraction(src)/disk_bw(src) + bytes/tx_headroom(src)`。
 - stats 键的标签按名字字母序（与 daemon 相同），与代码中列出的顺序无关。
@@ -443,3 +445,15 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` →（每轮）`peer_acqu
 24. **遥测 watch 带存活句柄**：`TelemetrySource::watch()` 返回 `TelemetryWatch {rx, alive}`，被丢弃的 watch 立即回收（原先要等队列满 30 s）。
 25. **finished 对 hold 中请求**：router 以 `error{gone}` 结束 route 流；`RouterClient` 把 finished 发到该 route 的端点，`route` 返回 `Gone`、不回退放置。
 26. **`cached.disk` 由 router 按 `NodeStats` 估算**，目录不区分 tier（接受近似）。
+
+### 集成决定（R3）
+
+27. **远端填充预算按块部分接纳**：`LocalPool::admit_fill(n)` 返回覆盖前导 `min(n, 剩余预算)` 块的 permit（预算为 0 时 `None`），`start_pull` 只拉这部分，其余计 `rejected`；长于预算的 run 由后续 query/gather 分段拉完。`PullStarted.busy_retry_ms` 报告预算截断。替代“整段获得或整段拒绝”。
+28. **query 与并发填充**：`Node::query` 在 `begin_fills`/`begin_promotions` 因对方已开始填充而落空时，对剩余 key 重新 scan，把 `HostFilling` 计入 pending 并登记 `query_ready` 通知（至多 8 次重扫）。
+29. **带 notify 的 lease 过期一律推送 `lease_lost{expired}`**，不再只限仍有 pending 的 lease。
+30. **Busy 语义**：会话 batch 中 `query(prefetch)` 的填充准入因预算满被拒时不回 `WireError::Busy`，而在 `PrefixState.busy_retry_ms`（`serde(default)`）中报告，`ready/pending` 语义不变；SDK 记下被拒 key，在 `busy_retry_ms` 内把该 group 的 prefetch query 截断在它之前（`kvpool_sdk_query_cuts_total`），引擎可等待或重算。`acquire` 不变。C：`kvpool_prefix_t.busy_retry_ms`；Python：`Prefix.busy_retry_ms`。
+31. **router GPU 可见性窗口**：`finished{completed}`（以及首 token `started`）时把该请求 route group 的 key 作为推测 GPU 条目登记到所选副本（events 模式副本 TTL 为 `--gpu-visibility-ms`，默认 2000；首 token 仍为 3 s；推测模式副本照旧长 TTL LRU），真实 `stored` 事件将其确认、`removed/cleared` 删除，snapshot 只替换已确认条目。`failed/cancelled` 与 hold 中结束的请求不登记。新指标 `kvpool_router_gpu_visibility_blocks_total`。同理负载上报可能晚于 `started`/`finished` 到达：已开始或已结束（30 s 内）的请求的条目不再计入该副本排队中的 prefill，否则会话的下一轮会被排在自己的前一轮之后而换副本。
+32. **多模态 extras 规则下沉核心**：`kvpool_core::key::{multimodal_block_extras, multimodal_extra, MultimodalItem}`（SDK 再导出；Python `kvpool.multimodal_block_extras(items, block_tokens, num_tokens=None)`、`kvpool.multimodal_extra`）：满块、与之重叠的条目按 start 稳定排序，每条贡献 `[mm_hash, 块内相对偏移 i64 LE]`，`combine_extra` 合成；空 hash 为错误。两个适配层改为调用它（“无 hash 的条目使 prompt 不可 key”仍是适配层语义）。
+33. **LoadReport 传输计数**：`TransferCounters` 增加 `h2d_failures`/`d2h_failures`（`serde(default)`；h2d = load + stage 失败，d2h = store 失败），Python `LoadReport(..., h2d_jobs, d2h_jobs, h2d_failures, d2h_failures)`，`kvpool_vllm` 从 `TransferEngine.stats()` 填入。Python/C `Reservation` 暴露 `present`/`full`。
+34. **TransferEngine 后台写预触**：`EngineConfig.prefault_write`（默认开）/`prefault_bytes_per_sec`（默认 4 GiB/s，有 job 在途时 1/16），nice 19 线程按段 1 MiB 分块，优先 `MADV_POPULATE_WRITE`，否则每页一次原子无副作用写（`lock or byte [p], 0`），不改变页内容；`remap` 时对新视图重新开始。C：`kvpool_engine_config_t.prefault`（0 开 1 关）/`prefault_bytes_per_sec`；Python：`TransferEngine(..., prefault_write=True, prefault_mib_per_s=4096)`。指标 `kvpool_transfer_prefault_*`。
+35. **网络面（J-rdma 实测缺陷）**：拉取后的数据 CRC 在各 rail 请求完成时并行校验（仍逐块完整 crc32c）；条带改为每 rail 一段连续区间；rail 请求超时按排队字节与实测带宽计算（下限 50 ms，上限 lease/2；对该 peer 首次成功前只受 lease 约束）；启动时单条 rail 失败降级启动；`kvpool_daemon_rail_up` 增加 `index` 标签。
