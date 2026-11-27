@@ -11,12 +11,13 @@
 //!   between threads: each partition has its own short-held lock, and
 //!   generations and usage are atomics readable without any lock;
 //! - [`ClassSlots`] / [`PoolSlots`]: the host and disk slot spaces of every
-//!   slot class, with smooth weighted round-robin over a class's devices.
+//!   slot class, with smooth weighted round-robin over a class's online
+//!   devices.
 //!
 //! Partition locks are leaf locks: nothing else is acquired while one is
 //! held, so callers may allocate or free while holding their own locks.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use parking_lot::Mutex;
 
@@ -219,6 +220,14 @@ pub struct DiskSlots {
     pub dev: u8,
     pub weight: u32,
     pub slots: PartitionedSlots,
+    /// Offline devices are skipped by [`ClassSlots::disk_order`].
+    pub online: AtomicBool,
+}
+
+impl DiskSlots {
+    pub fn is_online(&self) -> bool {
+        self.online.load(Ordering::Acquire)
+    }
 }
 
 /// Host and disk slot spaces of one slot class.
@@ -240,7 +249,7 @@ impl ClassSlots {
             if disks.iter().any(|d| d.dev == dev) {
                 return Err(IndexError::Invalid(format!("device {dev} listed twice in class {}", cfg.id)));
             }
-            disks.push(DiskSlots { dev, weight: weight.max(1), slots: PartitionedSlots::single(nslots) });
+            disks.push(DiskSlots { dev, weight: weight.max(1), slots: PartitionedSlots::single(nslots), online: AtomicBool::new(true) });
         }
         let credit = Mutex::new(vec![0; disks.len()]);
         Ok(ClassSlots { id: cfg.id, slot_bytes: cfg.slot_bytes, data_bytes: cfg.data_bytes, host, disks, credit })
@@ -250,24 +259,29 @@ impl ClassSlots {
         self.disks.iter().position(|d| d.dev == dev)
     }
 
-    /// Order in which to try devices for the next disk copy: the device
-    /// smooth weighted round-robin picks first (so copies spread in weight
-    /// ratio and a chain read back keeps every device equally busy), then
-    /// the others in configuration order as fallbacks.
+    /// Whether any device of the class is online.
+    pub fn has_online_disk(&self) -> bool {
+        self.disks.iter().any(DiskSlots::is_online)
+    }
+
+    /// Order in which to try online devices for the next disk copy: the
+    /// device smooth weighted round-robin picks first (so copies spread in
+    /// weight ratio and a chain read back keeps every device equally busy),
+    /// then the others in configuration order as fallbacks.
     pub fn disk_order(&self) -> Vec<usize> {
-        let n = self.disks.len();
-        if n == 0 {
+        let up: Vec<usize> = (0..self.disks.len()).filter(|&i| self.disks[i].is_online()).collect();
+        if up.is_empty() {
             return Vec::new();
         }
         let mut credit = self.credit.lock();
-        let total: i64 = self.disks.iter().map(|d| d.weight as i64).sum();
-        for (c, d) in credit.iter_mut().zip(&self.disks) {
-            *c += d.weight as i64;
+        let total: i64 = up.iter().map(|&i| self.disks[i].weight as i64).sum();
+        for &i in &up {
+            credit[i] += self.disks[i].weight as i64;
         }
-        let first = (0..n).max_by_key(|&i| (credit[i], std::cmp::Reverse(i))).expect("devices");
+        let first = *up.iter().max_by_key(|&&i| (credit[i], std::cmp::Reverse(i))).expect("devices");
         credit[first] -= total;
         drop(credit);
-        std::iter::once(first).chain((0..n).filter(|&i| i != first)).collect()
+        std::iter::once(first).chain(up.into_iter().filter(|&i| i != first)).collect()
     }
 }
 
@@ -371,5 +385,9 @@ mod tests {
             n[order[0]] += 1;
         }
         assert_eq!(n, [100, 300]);
+        c.disks[1].online.store(false, Ordering::Release);
+        assert!((0..10).all(|_| c.disk_order() == vec![0]), "offline devices are never chosen");
+        c.disks[0].online.store(false, Ordering::Release);
+        assert!(c.disk_order().is_empty() && !c.has_online_disk());
     }
 }

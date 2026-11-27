@@ -44,6 +44,15 @@
 //! on its second hit). When a block is forcibly removed (`drop_copy` of a
 //! damaged copy), its whole held subtree becomes unreachable and is reclaimed
 //! with it, so chains never have holes.
+//!
+//! # Lost slots and devices
+//!
+//! A remote fill whose destination may still be written by the transport
+//! (an RDMA request whose release failed) is ended with
+//! [`BlockIndex::retire_fill`]: readers see a failed fill, and the slot is
+//! retired, never handed out again. A disk device taken out of service with
+//! [`BlockIndex::set_device_online`] receives no new copies and its copies
+//! are treated as damaged.
 
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +165,17 @@ pub struct FillOutcome {
     pub waiters: Vec<(SessionId, LeaseId)>,
 }
 
+/// Outcome of [`BlockIndex::publish`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishOutcome {
+    /// Keys that became held, in ticket order.
+    pub published: Vec<BlockKey>,
+    /// Leases that pinned any of the ticket's blocks while they were being
+    /// written, sorted and without duplicates. Their ready prefix may have
+    /// grown (published blocks) or been cut (blocks that were freed).
+    pub waiters: Vec<(SessionId, LeaseId)>,
+}
+
 /// State of a lease. `ready` are the leading keys readable now, in key order;
 /// `pending` counts the pinned keys after them (filling, or ready behind a
 /// filling one). Keys after `ready + pending` are not pinned.
@@ -252,8 +272,10 @@ pub struct Flip {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlipBatch {
-    /// Shard sequence after the last flip returned (or the current sequence
-    /// when none were returned).
+    /// Sequence up to which the consumer has now seen every flip: the
+    /// sequence of the last flip returned; when none were returned, the
+    /// sequence just before the oldest flip still buffered, or the current
+    /// sequence when nothing is buffered.
     pub seq: u64,
     /// Flips were dropped because the backlog overflowed since the last
     /// call; consumers must resynchronize the shard from a snapshot.
@@ -301,14 +323,40 @@ pub struct IndexStats {
 pub struct ClassStats {
     pub class: ClassId,
     pub host_capacity: u32,
+    /// Host slots allocated, retired ones included.
     pub host_used: u32,
     /// `(numa, used, capacity)`.
     pub host_numa: Vec<(u16, u32, u32)>,
     pub host_filling: u32,
     pub host_pinned: u32,
     pub host_protected: u32,
+    /// Totals over every device of the class.
     pub disk_capacity: u32,
     pub disk_used: u32,
+    /// Per device, in configuration order.
+    pub disks: Vec<DiskUsage>,
+    /// Host slots permanently out of service ([`BlockIndex::retire_fill`]).
+    pub retired_slots: u32,
+    /// Copies evicted from each tier (on demand and by `tick`).
+    pub evicted_host: Evictions,
+    pub evicted_disk: Evictions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub dev: u8,
+    pub capacity: u32,
+    pub used: u32,
+    pub online: bool,
+}
+
+/// Evictions of one tier of one class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Evictions {
+    /// Copies dropped while the block kept another copy.
+    pub copies: u64,
+    /// Last copies (the block stopped being held).
+    pub last_copies: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -361,6 +409,15 @@ pub trait BlockIndex: Send + Sync {
     /// the verified slot header (a pull may start mid-chain).
     fn finish_fill(&self, key: BlockKey, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome;
 
+    /// Ends a remote fill whose host slot may still be written behind the
+    /// index's back (an RDMA request whose release failed). Readers see a
+    /// failed fill: the block is not published and the returned waiters'
+    /// leases are cut at it. The slot is retired instead of freed: it stays
+    /// allocated (and counted in `host_used`) for the rest of the process
+    /// and is never handed out again. Keys that are not a remote fill in
+    /// progress are left alone (empty outcome).
+    fn retire_fill(&self, key: BlockKey, now: NowMs) -> FillOutcome;
+
     // ---- read leases ---------------------------------------------------
 
     /// Pins the leading keys that are host-ready or filling (never starts a
@@ -400,8 +457,9 @@ pub trait BlockIndex: Send + Sync {
     fn take_reservation(&self, holder: SessionId, reservation: ReservationId, now: NowMs) -> Result<CommitTicket, IndexError>;
 
     /// Publishes the ticket's blocks where `ok[i]` is true and frees the
-    /// others. Returns the keys that became held.
-    fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> Vec<BlockKey>;
+    /// others. Returns the keys that became held and the leases that were
+    /// waiting on any of the ticket's blocks.
+    fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> PublishOutcome;
 
     /// Frees every slot of a reservation.
     fn abort_reservation(&self, holder: SessionId, reservation: ReservationId) -> Result<(), IndexError>;
@@ -434,6 +492,18 @@ pub trait BlockIndex: Send + Sync {
     /// invisible at once and are freed on unpin). Returns blocks removed.
     fn drop_copy(&self, key: BlockKey, tier: CopyTier, now: NowMs) -> usize;
 
+    /// Takes device `dev` of `class` out of service or puts it back. While
+    /// offline the device gets no disk slot allocations (new copies go to the
+    /// class's other devices, and a class without an online device offers no
+    /// write-back candidates), and its copies count as unreadable: each is
+    /// dropped like a damaged copy ([`BlockIndex::drop_copy`]), so a block
+    /// whose last copy it held is reclaimed with its held subtree and `scan`
+    /// never reports the device. Promotions and write-backs in flight on it
+    /// may still be finished; they fail or have no effect. Putting a device
+    /// back online makes its (now free) slots allocatable again. Returns the
+    /// blocks removed.
+    fn set_device_online(&self, class: ClassId, dev: u8, online: bool, now: NowMs) -> Result<usize, IndexError>;
+
     /// Registers blocks found on device `dev` of `class` at startup, before
     /// serving; `generations` is the generation of every slot of the file.
     fn recover(&self, class: ClassId, dev: u8, blocks: Vec<RecoveredBlock>, generations: Vec<u32>) -> Result<(), IndexError>;
@@ -448,6 +518,8 @@ pub trait BlockIndex: Send + Sync {
     // ---- directory -----------------------------------------------------
 
     /// Moves up to `max` buffered flips of `shard` into `out`, oldest first.
+    /// The returned sequence never claims a flip that is still buffered (see
+    /// [`FlipBatch::seq`]); `max == 0` only reads it.
     fn take_flips(&self, shard: u16, max: usize, out: &mut Vec<Flip>) -> FlipBatch;
 
     /// Copies a shard's held keys under its lock (only for the copy).

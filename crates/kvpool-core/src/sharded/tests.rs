@@ -216,7 +216,8 @@ impl ShardedIndex {
             assert_eq!(*live, n, "live children of {p:?}");
         }
         for (c, cs) in self.slots.classes.iter().enumerate() {
-            assert_eq!(cs.host.used() as usize, host_slots[c].len(), "host slots leaked or shared");
+            let retired = self.classes[c].retired.load(Ordering::Relaxed) as usize;
+            assert_eq!(cs.host.used() as usize, host_slots[c].len() + retired, "host slots leaked or shared");
             for (d, ds) in cs.disks.iter().enumerate() {
                 assert_eq!(ds.slots.used() as usize, disk_slots[c][d].len(), "disk slots leaked or shared");
             }
@@ -411,7 +412,7 @@ fn dead_entries_are_reused_and_old_leases_stay_cut() {
     let r = idx.reserve(SessionId(1), ReservationId(1), C, &[(k, BlockKey::NONE)], None, 1000, 2).unwrap();
     assert!(matches!(r[0], ReserveSlot::Reserved(_)), "a dead block can be stored again while a reader holds its old pin");
     let t = idx.take_reservation(SessionId(1), ReservationId(1), 2).unwrap();
-    assert_eq!(idx.publish(t, &[true], 2), vec![k]);
+    assert_eq!(idx.publish(t, &[true], 2).published, vec![k]);
     let g = idx.lease(SessionId(2), LeaseId(1), 3).unwrap();
     assert_eq!((g.ready.len(), g.pending), (0, 0), "the lease cut by the failed fill stays cut");
     assert_eq!(idx.stats().classes[0].host_used, 2, "the failed fill's slot waits for the reader");
@@ -551,6 +552,8 @@ enum Op {
     Fill { c: usize, from: usize, len: usize, fail: Option<usize> },
     StartFill { c: usize, from: usize, len: usize },
     FinishFill { pick: usize, ok: bool },
+    Retire { pick: usize },
+    Device { dev: u8, online: bool },
     Acquire { c: usize, len: usize, sess: u64, ttl: u32 },
     Release { pick: usize, from: u32 },
     Lease { pick: usize },
@@ -583,6 +586,7 @@ fn ops(full: bool) -> impl Strategy<Value = Vec<Op>> {
         (1, (c.clone(), 0..LEN, any::<bool>()).prop_map(|(c, i, disk)| Op::Drop { c, i, disk }).boxed()),
         (2, (0u64..800).prop_map(|dt| Op::Tick { dt }).boxed()),
         (1, sess.clone().prop_map(|sess| Op::Close { sess }).boxed()),
+        (1, (0..2u8, any::<bool>()).prop_map(|(dev, online)| Op::Device { dev, online }).boxed()),
     ];
     if full {
         arms.extend([
@@ -591,6 +595,7 @@ fn ops(full: bool) -> impl Strategy<Value = Vec<Op>> {
             (1, (0..8usize).prop_map(|pick| Op::Abort { pick }).boxed()),
             (2, (c.clone(), 0..LEN, len.clone()).prop_map(|(c, from, len)| Op::StartFill { c, from, len }).boxed()),
             (2, (0..8usize, any::<bool>()).prop_map(|(pick, ok)| Op::FinishFill { pick, ok }).boxed()),
+            (1, (0..8usize).prop_map(|pick| Op::Retire { pick }).boxed()),
         ]);
     }
     proptest::collection::vec(Union::new_weighted(arms), 1..80)
@@ -707,6 +712,23 @@ impl Run {
                 }
                 let (k, p) = self.fills.remove(pick % self.fills.len());
                 self.idx.finish_fill(k, p, ok, now);
+            }
+            Op::Retire { pick } => {
+                if self.fills.is_empty() {
+                    return;
+                }
+                let (k, _) = self.fills.remove(pick % self.fills.len());
+                assert!(!self.idx.retire_fill(k, now).published);
+                assert!(self.idx.scan(&[k]).is_empty() || self.idx.held_prefix(&[k]) == 1, "a retired fill is never readable");
+            }
+            Op::Device { dev, online } => {
+                self.idx.set_device_online(C, dev, online, now).unwrap();
+                if !online {
+                    let keys: Vec<BlockKey> = (0..CHAINS).flat_map(|c| Self::chain_keys(c, LEN)).collect();
+                    for k in keys {
+                        assert!(!self.idx.scan(&[k]).contains(&Presence::Disk { dev }), "{k:?} still reported on offline device {dev}");
+                    }
+                }
             }
             Op::Acquire { c, len, sess, ttl } => {
                 let lid = self.id();

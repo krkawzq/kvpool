@@ -59,6 +59,14 @@
 //! and a lease cut once stays cut. Pinned entries are never replaced (a dead
 //! entry stays until its last pin is gone), so incarnations are stable for
 //! the lifetime of a pin.
+//!
+//! # Retired slots and offline devices
+//!
+//! A retired fill's host slot is detached from its entry without being
+//! released, so the allocator never hands it out again; only a per-class
+//! counter remembers it. Taking a device offline marks it in the allocator
+//! (no new disk slots) and drops its copies shard by shard, dooming blocks
+//! that lose their last copy and then their subtrees, like `drop_copy`.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -397,6 +405,9 @@ struct ClassMeta {
     has_disks: bool,
     protected: AtomicU32,
     protected_budget: u32,
+    /// Evictions: host copies, host last copies, disk copies, disk last copies.
+    evicted: [AtomicU64; 4],
+    retired: AtomicU32,
 }
 
 #[derive(Debug)]
@@ -521,6 +532,8 @@ impl ShardedIndex {
                     } else {
                         (cfg.protected_fraction as f64 * c.host.capacity() as f64).floor() as u32
                     },
+                    evicted: Default::default(),
+                    retired: AtomicU32::new(0),
                 };
                 hint += 1 + c.disks.len();
                 m
@@ -1205,6 +1218,8 @@ impl ShardedIndex {
             Tier::Host => !e.disk_ready(),
             Tier::Disk(_) => !e.host_ready(),
         };
+        let counter = 2 * matches!(tier, Tier::Disk(_)) as usize + last as usize;
+        self.classes[e.class as usize].evicted[counter].fetch_add(1, Ordering::Relaxed);
         if last {
             self.evicted_last.fetch_add(1, Ordering::Relaxed);
             self.remove_entry(st, s, key, ctx);
@@ -1316,7 +1331,8 @@ impl ShardedIndex {
             let st = self.lock(s);
             let mut taken = 0;
             let mut last = None;
-            for &(t, k) in st.wb.range((lo, hi)).take(per_shard) {
+            let offerable = |k: &BlockKey| self.slots.classes[st.entries[k].class as usize].has_online_disk();
+            for &(t, k) in st.wb.range((lo, hi)).filter(|(_, k)| offerable(k)).take(per_shard) {
                 let e = &st.entries[&k];
                 let c = &self.slots.classes[e.class as usize];
                 all.push(((t, k), WritebackCandidate { key: k, parent: e.parent, class: c.id, hits: e.hits, depth: e.depth, host_usage: c.host.usage() }));
@@ -1509,6 +1525,34 @@ impl BlockIndex for ShardedIndex {
                     FillOutcome::default()
                 }
             }
+        };
+        drop(st);
+        self.finish(ctx);
+        out
+    }
+
+    fn retire_fill(&self, key: BlockKey, now: NowMs) -> FillOutcome {
+        let _ = now;
+        let s = key.shard() as usize;
+        let mut ctx = Ctx::default();
+        let mut st = self.lock(s);
+        let filling = st.entries.get(&key).is_some_and(|e| e.fill == DAEMON_FILL && !e.promoting && e.host.is_some_and(|h| !h.ready));
+        let out = if filling {
+            let waiters = waiters(&st.entries[&key]);
+            let class = self.modify(&mut st, s, key, &mut ctx, |e| {
+                e.fill = NO_FILL;
+                e.host_inc = e.host_inc.wrapping_add(1);
+                // The slot leaves the entry without being released.
+                e.host = None;
+                e.class
+            });
+            if let Some(c) = class {
+                self.classes[c as usize].retired.fetch_add(1, Ordering::Relaxed);
+            }
+            self.maybe_remove(&mut st, s, key, &mut ctx);
+            FillOutcome { published: false, waiters }
+        } else {
+            FillOutcome::default()
         };
         drop(st);
         self.finish(ctx);
@@ -1761,21 +1805,28 @@ impl BlockIndex for ShardedIndex {
         Ok(CommitTicket { ticket: r.token, items: items.into_iter().flatten().collect() })
     }
 
-    fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> Vec<BlockKey> {
+    fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> PublishOutcome {
         let _ = now;
         let items = &ticket.items;
         let mut done = vec![false; items.len()];
+        let mut all_waiters = Vec::new();
         let mut ctx = Ctx::default();
         let order = by_shard(items.len(), |i| items[i].key);
         self.visit(&order, &mut ctx, |st, s, i, ctx| {
+            let key = items[i].key;
+            if let Some(e) = st.entries.get(&key).filter(|e| e.fill == ticket.ticket) {
+                all_waiters.extend_from_slice(e.pinners());
+            }
             if ok.get(i).copied().unwrap_or(false) {
-                done[i] = self.publish_fill(st, s, items[i].key, ticket.ticket, ctx).published;
+                done[i] = self.publish_fill(st, s, key, ticket.ticket, ctx).published;
             } else {
-                self.abandon_fill(st, s, items[i].key, ticket.ticket, ctx);
+                self.abandon_fill(st, s, key, ticket.ticket, ctx);
             }
         });
         self.finish(ctx);
-        items.iter().zip(done).filter(|(_, d)| *d).map(|(it, _)| it.key).collect()
+        all_waiters.sort_unstable();
+        all_waiters.dedup();
+        PublishOutcome { published: items.iter().zip(done).filter(|(_, d)| *d).map(|(it, _)| it.key).collect(), waiters: all_waiters }
     }
 
     fn abort_reservation(&self, holder: SessionId, reservation: ReservationId) -> Result<(), IndexError> {
@@ -1846,7 +1897,7 @@ impl BlockIndex for ShardedIndex {
     }
 
     fn take_writebacks(&self, max: usize, admit: &mut dyn FnMut(&WritebackCandidate) -> bool, now: NowMs) -> Vec<WriteBack> {
-        if max == 0 || !self.classes.iter().any(|c| c.has_disks) {
+        if max == 0 || !self.slots.classes.iter().any(|c| c.has_online_disk()) {
             return Vec::new();
         }
         // Candidates are offered in recency order starting after the last one
@@ -1895,7 +1946,10 @@ impl BlockIndex for ShardedIndex {
             let Some((d, disk)) = self.alloc_disk(cls, now, &mut ctx) else { break };
             let s = c.key.shard() as usize;
             let mut st = self.lock(s);
-            let ok = st.entries.get(&c.key).is_some_and(|e| e.host_ready() && e.disk.is_none() && e.fill == NO_FILL && !e.doomed && e.class == cls);
+            // Checked under the shard lock: a device taken offline after the
+            // allocation has swept, or will sweep, this shard.
+            let online = self.slots.classes[cls as usize].disks[d as usize].is_online();
+            let ok = online && st.entries.get(&c.key).is_some_and(|e| e.host_ready() && e.disk.is_none() && e.fill == NO_FILL && !e.doomed && e.class == cls);
             if !ok {
                 drop(st);
                 self.free(Deferred { class: cls, disk: Some(d), slot: disk.slot });
@@ -1976,6 +2030,44 @@ impl BlockIndex for ShardedIndex {
         };
         self.finish(ctx);
         n
+    }
+
+    fn set_device_online(&self, class: ClassId, dev: u8, online: bool, now: NowMs) -> Result<usize, IndexError> {
+        let _ = now;
+        let c = self.class_index(class).ok_or(IndexError::UnknownClass(class))?;
+        let cs = &self.slots.classes[c as usize];
+        let d = cs.disk_index(dev).ok_or_else(|| IndexError::Invalid(format!("no device {dev}")))?;
+        let was = cs.disks[d].online.swap(online, Ordering::AcqRel);
+        if online || !was {
+            return Ok(0);
+        }
+        // No slot of the device is allocated from here on, so the sweep sees
+        // every copy it can hold.
+        let devix = d as u8;
+        let mut ctx = Ctx::default();
+        let mut frontier = Vec::new();
+        let mut doomed = 0;
+        for s in 0..NSHARDS {
+            let mut st = self.lock(s);
+            let on_dev: Vec<BlockKey> =
+                st.entries.iter().filter(|(_, e)| e.class == c && !e.doomed && e.disk.is_some_and(|x| x.dev_idx == devix)).map(|(k, _)| *k).collect();
+            for key in on_dev {
+                if st.entries[&key].host_ready() {
+                    self.modify(&mut st, s, key, &mut ctx, |e| {
+                        if let Some(x) = e.disk.take() {
+                            e.defer(Some(x.dev_idx), x.slot);
+                        }
+                    });
+                    self.maybe_remove(&mut st, s, key, &mut ctx);
+                } else if let Some(kids) = self.doom_local(&mut st, s, key, &mut ctx) {
+                    doomed += 1;
+                    frontier.extend(kids);
+                }
+            }
+        }
+        let n = doomed + self.doom_subtrees(frontier, &mut ctx);
+        self.finish(ctx);
+        Ok(n)
     }
 
     fn recover(&self, class: ClassId, dev: u8, blocks: Vec<RecoveredBlock>, generations: Vec<u32>) -> Result<(), IndexError> {
@@ -2142,17 +2234,25 @@ impl BlockIndex for ShardedIndex {
             .slots
             .classes
             .iter()
+            .zip(&self.classes)
             .zip(per)
-            .map(|(c, (filling, pinned, protected))| ClassStats {
-                class: c.id,
-                host_capacity: c.host.capacity(),
-                host_used: c.host.used(),
-                host_numa: c.host.partition_usage(),
-                host_filling: filling,
-                host_pinned: pinned,
-                host_protected: protected,
-                disk_capacity: c.disks.iter().map(|d| d.slots.capacity()).sum(),
-                disk_used: c.disks.iter().map(|d| d.slots.used()).sum(),
+            .map(|((c, m), (filling, pinned, protected))| {
+                let ev = |i: usize| m.evicted[i].load(Ordering::Relaxed);
+                ClassStats {
+                    class: c.id,
+                    host_capacity: c.host.capacity(),
+                    host_used: c.host.used(),
+                    host_numa: c.host.partition_usage(),
+                    host_filling: filling,
+                    host_pinned: pinned,
+                    host_protected: protected,
+                    disk_capacity: c.disks.iter().map(|d| d.slots.capacity()).sum(),
+                    disk_used: c.disks.iter().map(|d| d.slots.used()).sum(),
+                    disks: c.disks.iter().map(|d| DiskUsage { dev: d.dev, capacity: d.slots.capacity(), used: d.slots.used(), online: d.is_online() }).collect(),
+                    retired_slots: m.retired.load(Ordering::Relaxed),
+                    evicted_host: Evictions { copies: ev(0), last_copies: ev(1) },
+                    evicted_disk: Evictions { copies: ev(2), last_copies: ev(3) },
+                }
             })
             .collect();
         classes.sort_by_key(|c| c.class);
