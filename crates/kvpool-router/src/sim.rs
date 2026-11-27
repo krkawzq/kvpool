@@ -445,7 +445,11 @@ impl Harness {
     }
 
     pub fn finished(&mut self, id: &str) -> Vec<Output> {
-        self.router.finished(self.now, None, id, Lifecycle::Completed);
+        self.finished_as(id, Lifecycle::Completed)
+    }
+
+    pub fn finished_as(&mut self, id: &str, outcome: Lifecycle) -> Vec<Output> {
+        self.router.finished(self.now, None, id, outcome);
         self.collect()
     }
 }
@@ -832,7 +836,7 @@ pub fn failover() -> Result<Outcome> {
     a.advance(a.router.cfg.active_window_s + 0.1);
     ensure!(!a.router.is_active(a.now) && a.router.is_held("w"), "inactive after the window, w still held");
     a.take();
-    let rel = a.finished("p");
+    let rel = a.finished_as("p", Lifecycle::Failed);
     let w = one_routed(&rel)?;
     ensure!(w.id == "w" && w.cached.total() == 16 * 64 && !w.gathering && gathers_of(&rel).is_empty(), "an inactive router sends no gather: {rel:?}");
     Ok(Outcome {

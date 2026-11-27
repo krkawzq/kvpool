@@ -8,16 +8,25 @@
 //!   without a snapshot) makes the view *suspect*: every entry is then priced
 //!   like a speculative one, events keep being applied, and the caller sends
 //!   `gpu_resync` until a snapshot replaces the view;
-//! - **speculation**: at a request's first token its prompt blocks are
-//!   assumed resident. A replica that never reported events lives on these
-//!   alone (LRU-bounded by its capacity, long TTL). A replica that does report
-//!   events gets them too, with a short TTL, covering the time until its own
-//!   `stored` events arrive.
+//! - **speculation**: at a request's first token, and again when it
+//!   completes, its prompt blocks are assumed resident. A replica that never
+//!   reported events lives on these alone (LRU-bounded by its capacity, long
+//!   TTL). A replica that does report events gets them too, with short TTLs
+//!   (the first-token one, and a visibility window after completion), covering
+//!   the time until its own `stored` events arrive: a follow-up request routed
+//!   right after the completion finds the blocks without waiting for them.
+//!
+//! Events and speculative entries: `stored` confirms an entry (it no longer
+//! expires); `removed` and `cleared` drop it like a confirmed one; a
+//! `snapshot` replaces the confirmed entries and keeps speculative ones, as it
+//! may predate them (it travels in the same ordered stream as the `stored`
+//! that would confirm them): they expire on their TTL unless confirmed.
 //!
 //! Every change of membership or kind is returned as a [`Change`] so the
 //! cluster-wide key index stays in step.
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 
 use kvpool_core::GpuEvent;
 
@@ -70,8 +79,9 @@ pub struct GpuView {
     entries: KeyMap<Entry>,
     /// Use order of speculative-mode entries; stale stamps are skipped.
     lru: VecDeque<(u64, u64)>,
-    /// Expiry order of speculative entries (one TTL per mode, so FIFO).
-    expiry: VecDeque<(Time, u64, u64)>,
+    /// Expiry of speculative entries, earliest first (TTLs differ per call);
+    /// stale stamps are skipped.
+    expiry: BinaryHeap<Reverse<(Time, u64, u64)>>,
     next_stamp: u64,
     capacity: usize,
 }
@@ -86,7 +96,7 @@ impl GpuView {
             gaps: 0,
             entries: key_map(),
             lru: VecDeque::new(),
-            expiry: VecDeque::new(),
+            expiry: BinaryHeap::new(),
             next_stamp: 0,
             capacity: capacity_blocks.max(1) as usize,
         }
@@ -114,7 +124,7 @@ impl GpuView {
     }
 
     pub fn next_expiry(&self) -> Option<Time> {
-        self.expiry.front().map(|e| e.0)
+        self.expiry.peek().map(|e| e.0 .0)
     }
 
     fn stamp(&mut self) -> u64 {
@@ -122,9 +132,11 @@ impl GpuView {
         self.next_stamp
     }
 
-    /// A prompt reached its first token here: its blocks are (assumed)
-    /// resident. The head of the chain is touched last, so in speculative
-    /// mode a prompt's tail is evicted before its prefix, as engines do.
+    /// A prompt's blocks are (assumed) resident here from `now` for `ttl`;
+    /// the latest call for a key sets its expiry, and confirmed entries are
+    /// left as they are. The head of the chain is touched last, so in
+    /// speculative mode a prompt's tail is evicted before its prefix, as
+    /// engines do.
     pub fn speculate(&mut self, now: Time, keys: &[u64], ttl: Time, out: &mut Vec<Change>) {
         let lru = self.mode == Mode::Speculative;
         for &k in keys.iter().rev() {
@@ -137,7 +149,7 @@ impl GpuView {
                     out.push(Change::Set { key: k, speculative: true });
                 }
             }
-            self.expiry.push_back((now + ttl, k, stamp));
+            self.expiry.push(Reverse((now + ttl, k, stamp)));
             if lru {
                 self.lru.push_back((k, stamp));
             }
@@ -158,17 +170,17 @@ impl GpuView {
         }
         if self.expiry.len() > 2 * self.entries.len() + 1024 {
             let entries = &self.entries;
-            self.expiry.retain(|(_, k, s)| entries.get(k).is_some_and(|e| e.stamp == *s && !e.confirmed));
+            self.expiry.retain(|Reverse((_, k, s))| entries.get(k).is_some_and(|e| e.stamp == *s && !e.confirmed));
         }
     }
 
     /// Drops speculative entries whose TTL passed; returns the next expiry.
     pub fn expire(&mut self, now: Time, out: &mut Vec<Change>) -> Option<Time> {
-        while let Some(&(at, k, stamp)) = self.expiry.front() {
+        while let Some(&Reverse((at, k, stamp))) = self.expiry.peek() {
             if at > now {
                 return Some(at);
             }
-            self.expiry.pop_front();
+            self.expiry.pop();
             if self.entries.get(&k).is_some_and(|e| e.stamp == stamp && !e.confirmed) {
                 self.entries.remove(&k);
                 out.push(Change::Remove(k));
@@ -231,6 +243,7 @@ impl GpuView {
                     self.expiry.clear();
                 }
                 GpuEvent::Snapshot { group: g, keys } if *g == group => {
+                    // Speculative entries stay: see the module notes.
                     let set: HashSet<u64> = keys.iter().map(|k| k.short()).collect();
                     let gone: Vec<u64> = self.entries.iter().filter(|(k, e)| e.confirmed && !set.contains(k)).map(|(k, _)| *k).collect();
                     for k in gone {
@@ -338,5 +351,34 @@ mod tests {
         assert_eq!(g.get(1), Some((true, 0)));
         g.expire(100, &mut out);
         assert!(g.contains(1) && !g.contains(50));
+    }
+
+    #[test]
+    fn the_latest_ttl_of_a_key_sets_its_expiry() {
+        let mut g = GpuView::new(100);
+        let mut out = Vec::new();
+        g.apply(0, 1, &[GpuEvent::Snapshot { group: 8, keys: KeyList::default() }], 8, &mut out);
+        g.speculate(0, &[1, 2], 3_000, &mut out);
+        g.speculate(100, &[2, 3], 1_000, &mut out);
+        assert_eq!(g.next_expiry(), Some(1_100), "a shorter TTL queued later expires first");
+        g.expire(1_100, &mut out);
+        assert!(g.contains(1) && !g.contains(2) && !g.contains(3));
+        g.expire(3_000, &mut out);
+        assert!(g.is_empty());
+    }
+
+    #[test]
+    fn snapshots_keep_speculative_entries_and_removals_drop_them() {
+        let mut g = GpuView::new(100);
+        let mut out = Vec::new();
+        g.apply(0, 1, &[GpuEvent::Snapshot { group: 8, keys: kl(1..2) }], 8, &mut out);
+        g.speculate(10, &[4, 5, 6], 1_000, &mut out);
+        g.apply(20, 2, &[GpuEvent::Snapshot { group: 8, keys: kl(4..5) }], 8, &mut out);
+        assert!(!g.contains(1), "confirmed entries missing from the snapshot go");
+        assert_eq!((g.get(4), g.get(5).map(|e| e.0)), (Some((true, 10)), Some(false)));
+        g.apply(30, 3, &[GpuEvent::Removed { group: 8, keys: kl(5..6) }], 8, &mut out);
+        assert!(!g.contains(5) && g.contains(6));
+        g.expire(2_000, &mut out);
+        assert!(g.contains(4) && !g.contains(6), "only the unconfirmed entry expires");
     }
 }

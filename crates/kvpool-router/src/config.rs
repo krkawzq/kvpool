@@ -150,6 +150,10 @@ pub struct Config {
     /// Lifetime of first-token entries of a replica that reports events,
     /// until its own `stored` events confirm them.
     pub spec_confirm_s: f64,
+    /// Lifetime of the entries a completed request adds to the GPU view of a
+    /// replica that reports events: the next turn is often routed before the
+    /// replica's `stored` events arrive.
+    pub gpu_visibility_s: f64,
     /// A `gpu_resync` that brought no snapshot is repeated after this long.
     pub gpu_resync_retry_s: f64,
     /// A directory `resync` that brought no snapshot is repeated after this long.
@@ -206,6 +210,7 @@ impl Default for Config {
             inflight_ttl_s: 3600.0,
             spec_ttl_s: 600.0,
             spec_confirm_s: 3.0,
+            gpu_visibility_s: 2.0,
             gpu_resync_retry_s: 5.0,
             dir_resync_retry_s: 5.0,
             default_gpu_capacity_blocks: 9_000_000 / 64,

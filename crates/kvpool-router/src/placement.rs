@@ -24,6 +24,10 @@
 //!    reports show it; its uncached blocks count as being computed until its
 //!    first token, when its prompt joins the replica's GPU view. A gather
 //!    plan is sent to the replica's node when this router is active.
+//! 7. Completion (`finished{completed}`) puts the prompt in the replica's GPU
+//!    view again, for `gpu_visibility_s` on a replica that reports GPU
+//!    events: the next turn of a conversation is often routed before the
+//!    replica's `stored` events arrive.
 //!
 //! Every event costs O(log n) in timers plus work proportional to what the
 //! event touches (its keys, its replica's bookings); nothing scans all
@@ -39,7 +43,7 @@ use kvpool_proto::{DaemonRequest, DaemonResponse, FrontResponse, StatsReply, Wir
 
 use crate::calib::{prefill_s, work_tokens};
 use crate::config::{Config, Policy, SchemaInfo};
-use crate::gpu::{EventsOutcome, Mode};
+use crate::gpu::{Change, EventsOutcome, Mode};
 use crate::ha::Activity;
 use crate::metrics::{Exposition, Histogram, ERROR_S_BUCKETS, LATENCY_BUCKETS, TOKEN_ERROR_BUCKETS};
 use crate::score::{stripes, Estimate, PriceCtx, Scan};
@@ -84,7 +88,8 @@ struct Booking {
     id: String,
     replica: ReplicaId,
     inc: u64,
-    /// Short keys of the prompt until its first token.
+    /// Short keys of the prompt: what it computes until its first token and
+    /// what joins the replica's GPU view at first token and at completion.
     keys: Vec<u64>,
     usable: usize,
     prompt: u32,
@@ -153,6 +158,8 @@ pub struct Counters {
     pub bookings_dropped: u64,
     pub implicit_starts: u64,
     pub gpu_resyncs: u64,
+    /// GPU view entries added at completion (not already resident).
+    pub gpu_visibility_blocks: u64,
 }
 
 pub struct Router {
@@ -424,7 +431,9 @@ impl Router {
     }
 
     /// Completion, failure or cancellation, of a placed or a held request.
-    pub fn finished(&mut self, now: Time, origin: Option<Origin>, id: &str, _outcome: Outcome) {
+    /// A completed placed request's prompt joins its replica's GPU view;
+    /// failed or cancelled ones, and held ones, add nothing.
+    pub fn finished(&mut self, now: Time, origin: Option<Origin>, id: &str, outcome: Outcome) {
         if let Some(o) = origin {
             self.send(o, false, FrontResponse::Ok);
         }
@@ -437,7 +446,13 @@ impl Router {
                     self.send(hs.p.origin, false, FrontResponse::Error(WireError::Gone));
                 }
             }
-            Some(Entry::Placed(slot, gen)) if self.bookings.get(slot, gen).is_some() => self.release(slot),
+            Some(Entry::Placed(slot, gen)) if self.bookings.get(slot, gen).is_some() => {
+                if outcome == Outcome::Completed {
+                    let added = self.speculate_prompt(now, slot, self.cfg.gpu_visibility_s);
+                    self.counters.gpu_visibility_blocks += added as u64;
+                }
+                self.release(slot);
+            }
             _ => {}
         }
         self.finish(now);
@@ -735,7 +750,7 @@ impl Router {
 
     fn start_computing(&mut self, slot: u32) {
         let Some(b) = self.bookings.at_mut(slot) else { return };
-        if b.computing || b.usable >= b.keys.len() {
+        if b.computing || b.phase == Phase::Decoding || b.usable >= b.keys.len() {
             return;
         }
         b.computing = true;
@@ -766,7 +781,7 @@ impl Router {
     fn mark_started(&mut self, now: Time, slot: u32, explicit: bool) {
         self.stop_computing(slot);
         let Some(b) = self.bookings.at(slot) else { return };
-        let (r, inc, err) = (b.replica, b.inc, diff_s(now, b.placed_at) - b.est_ttft_s);
+        let err = diff_s(now, b.placed_at) - b.est_ttft_s;
         if explicit {
             self.ttft_err_hist.observe(err);
             if b.traced {
@@ -781,16 +796,30 @@ impl Router {
         let b = self.bookings.at_mut(slot).expect("live booking");
         b.phase = Phase::Decoding;
         b.dropped = false;
-        let keys = std::mem::take(&mut b.keys);
         let new = b.agg();
         agg_update(&mut self.view, new, 1.0);
-        if keys.is_empty() || self.view.replica(r).is_none_or(|rep| rep.inc != inc) {
-            return;
+        self.speculate_prompt(now, slot, self.cfg.spec_confirm_s);
+    }
+
+    /// The booking's prompt is (assumed) resident on its replica from `now`:
+    /// for `events_ttl_s` on a replica that reports GPU events (until its
+    /// `stored` events confirm it), for `spec_ttl_s` within its capacity on
+    /// one that does not. Returns the entries added.
+    fn speculate_prompt(&mut self, now: Time, slot: u32, events_ttl_s: f64) -> usize {
+        let Some(b) = self.bookings.at_mut(slot) else { return 0 };
+        let (r, inc) = (b.replica, b.inc);
+        if b.keys.is_empty() || self.view.replica(r).is_none_or(|rep| rep.inc != inc) {
+            return 0;
         }
-        let ttl = if self.view.rep(r).gpu.mode == Mode::Events { self.cfg.spec_confirm_s } else { self.cfg.spec_ttl_s };
-        let ttl = secs(ttl);
-        self.view.with_gpu(r, |g, out| g.speculate(now, &keys, ttl, out));
+        let keys = std::mem::take(&mut b.keys);
+        let ttl = secs(if self.view.rep(r).gpu.mode == Mode::Events { events_ttl_s } else { self.cfg.spec_ttl_s });
+        let added = self.view.with_gpu(r, |g, out| {
+            g.speculate(now, &keys, ttl, out);
+            out.iter().filter(|c| matches!(c, Change::Set { .. })).count()
+        });
+        self.bookings.at_mut(slot).expect("live booking").keys = keys;
         self.arm_gpu_timer(r);
+        added
     }
 
     fn arm_gpu_timer(&mut self, r: ReplicaId) {
@@ -1284,6 +1313,7 @@ impl Router {
         }
         e.histogram("kvpool_router_gpu_view_error_tokens", &[], &self.gpu_err_hist);
         e.counter("kvpool_router_gpu_resync_requests_total", &[], c.gpu_resyncs as f64);
+        e.counter("kvpool_router_gpu_visibility_blocks_total", &[], c.gpu_visibility_blocks as f64);
         e.counter("kvpool_router_bookings_dropped_total", &[], c.bookings_dropped as f64);
         e.counter("kvpool_router_implicit_starts_total", &[], c.implicit_starts as f64);
         for n in &self.view.nodes {

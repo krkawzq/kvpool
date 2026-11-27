@@ -123,7 +123,7 @@ fn a_failed_predecessor_releases_the_hold() {
     let k = chain(5, 40);
     one_routed(&h.route("q", k.clone())).unwrap();
     assert_eq!(held_of(&h.route("r", k.clone())).len(), 1);
-    let o = h.finished("q");
+    let o = h.finished_as("q", Outcome::Failed);
     let d = one_routed(&o).unwrap();
     assert_eq!((d.id.as_str(), d.cached.total()), ("r", 0));
     // `r` computes the prefix itself now, so a third request waits for it.
@@ -358,6 +358,7 @@ fn stats_use_the_registry_names() {
         "kvpool_router_gpu_view_mode{mode=\"speculative\",replica=\"n0/r0\"}",
         "kvpool_router_gpu_event_gaps_total{replica=\"n0/r0\"}",
         "kvpool_router_gpu_view_error_tokens_count",
+        "kvpool_router_gpu_visibility_blocks_total",
         "kvpool_router_directory_entries{node=\"n0\"}",
         "kvpool_router_dir_resyncs_total{node=\"n0\"}",
         "kvpool_router_daemon_connected{node=\"n0\"}",
@@ -381,6 +382,76 @@ fn speculative_entries_follow_first_tokens_and_expire() {
     h.advance(11.0);
     assert!(h.router.view.rep(id).gpu.is_empty(), "speculative entries expire");
     assert_eq!(h.router.view.gpu_index_len(), 0);
+}
+
+/// Both replicas report GPU events (empty views).
+fn events_harness() -> Harness {
+    let mut h = Harness::new(Config::default(), 1, 2);
+    for j in 0..2 {
+        h.gpu_events(&rn(0, j), vec![GpuEvent::Snapshot { group: 8, keys: KeyList::default() }]);
+    }
+    h
+}
+
+fn gpu_len(h: &Harness, r: &ReplicaName) -> usize {
+    h.router.view.rep(h.router.view.by_name(r).unwrap()).gpu.len()
+}
+
+#[test]
+fn a_completed_prompt_is_visible_on_its_replica_before_its_events_arrive() {
+    let mut h = events_harness();
+    let k = chain(30, 20);
+    let d = one_routed(&h.route("t1", k.clone())).unwrap();
+    let r = d.replica.name.clone();
+    h.started("t1");
+    // A decode longer than the first-token window.
+    h.advance(h.router.cfg.spec_confirm_s + 0.5);
+    assert_eq!(gpu_len(&h, &r), 0);
+    h.finished("t1");
+    assert_eq!(gpu_len(&h, &r), 20);
+    assert_eq!(h.router.counters.gpu_visibility_blocks, 20);
+    let next = [k.clone(), chain(31, 4)].concat();
+    let d = one_routed(&h.route("t2", next.clone())).unwrap();
+    assert_eq!((d.replica.name.clone(), d.cached.gpu), (r.clone(), 20 * 64), "the next turn follows the prompt");
+    h.finished_as("t2", Outcome::Cancelled);
+    // No `stored` event: the window closes.
+    h.advance(h.router.cfg.gpu_visibility_s + 0.1);
+    assert_eq!(gpu_len(&h, &r), 0);
+    assert_eq!(h.router.view.gpu_index_len(), 0);
+    assert_eq!(one_routed(&h.route("t3", next)).unwrap().cached.gpu, 0);
+}
+
+#[test]
+fn stored_events_confirm_a_completed_prompt() {
+    let mut h = events_harness();
+    let k = chain(32, 20);
+    let r = one_routed(&h.route("t1", k.clone())).unwrap().replica.name;
+    h.started("t1");
+    h.finished("t1");
+    h.gpu_events(&r, vec![GpuEvent::Stored { group: 8, parent: BlockKey::NONE, keys: KeyList(k.clone()) }]);
+    h.advance(h.router.cfg.spec_confirm_s + h.router.cfg.gpu_visibility_s + 1.0);
+    let g = &h.router.view.rep(h.router.view.by_name(&r).unwrap()).gpu;
+    assert_eq!((g.len(), g.confirmed_len()), (20, 20));
+    let d = one_routed(&h.route("t2", k)).unwrap();
+    assert_eq!((d.replica.name, d.cached.gpu), (r, 20 * 64));
+}
+
+#[test]
+fn failed_cancelled_and_held_requests_add_nothing_at_finish() {
+    let mut h = events_harness();
+    let k = chain(33, 40);
+    let r = one_routed(&h.route("q", k.clone())).unwrap().replica.name;
+    assert_eq!(held_of(&h.route("w", k.clone())).len(), 1);
+    // The held request ends: the stream closes, nothing joins a GPU view.
+    assert!(matches!(errors_of(&h.finished("w")).as_slice(), [WireError::Gone]));
+    h.finished_as("q", Outcome::Failed);
+    let mut req = Harness::request("c", chain(34, 10), 10 * 64);
+    req.candidates = vec![r.clone()];
+    one_routed(&h.route_req(req)).unwrap();
+    h.finished_as("c", Outcome::Cancelled);
+    assert_eq!((gpu_len(&h, &rn(0, 0)), gpu_len(&h, &rn(0, 1))), (0, 0));
+    assert_eq!(h.router.counters.gpu_visibility_blocks, 0);
+    assert_eq!(one_routed(&h.route("s", k)).unwrap().cached.gpu, 0);
 }
 
 #[test]

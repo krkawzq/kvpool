@@ -86,6 +86,11 @@ struct Args {
     /// First token to blocks visible in the node's directory.
     #[arg(long, default_value_t = 1.0)]
     publish_delay_s: f64,
+    /// After a request completes, its prompt counts as GPU resident on a
+    /// replica that reports GPU events for this long, until the replica's
+    /// own events confirm it.
+    #[arg(long, default_value_t = 2000.0)]
+    gpu_visibility_ms: f64,
     /// GPU capacity of replicas that register without one, in blocks.
     #[arg(long, default_value_t = 140_625)]
     default_gpu_capacity_blocks: u64,
@@ -108,6 +113,7 @@ fn main() -> Result<()> {
     let a = Args::parse();
     anyhow::ensure!(a.pull_gbps > 0.0 && a.nic_gbps > 0.0 && a.disk_gbps > 0.0, "bandwidths must be positive");
     anyhow::ensure!(a.prefill_ms_per_ktok > 0.0 && a.h2d_ms_per_ktok > 0.0, "rates must be positive");
+    anyhow::ensure!(a.gpu_visibility_ms >= 0.0, "--gpu-visibility-ms must not be negative");
     let schemas = a.schemas.iter().map(load_schema).collect::<Result<Vec<_>>>()?;
     let mut daemons = Vec::new();
     for d in &a.daemons {
@@ -133,6 +139,7 @@ fn main() -> Result<()> {
         hold_slack_s: a.hold_slack_s,
         max_hold_s: a.max_hold_s,
         publish_delay_s: a.publish_delay_s,
+        gpu_visibility_s: a.gpu_visibility_ms / 1000.0,
         default_gpu_capacity_blocks: a.default_gpu_capacity_blocks,
         trace_sample: a.trace_sample,
         ..Config::default()
