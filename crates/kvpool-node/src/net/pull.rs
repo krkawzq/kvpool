@@ -37,8 +37,6 @@ use crate::iface::{FillPermit, LocalPool, PullOrigin, PullRequest, PullStarted};
 
 /// Bandwidth assumed for ETAs before the first pull completes (10 GB/s).
 const DEFAULT_BYTES_PER_MS: u64 = 10_000_000;
-/// One pull in this many emits a `kvpool::trace` record.
-const TRACE_EVERY: u64 = 100;
 
 pub(crate) struct PullSettings {
     pub node: String,
@@ -47,6 +45,8 @@ pub(crate) struct PullSettings {
     pub workers: usize,
     pub queue_jobs: usize,
     pub rail_backoff_ms: (u32, u32),
+    /// One pull in this many emits a `kvpool::trace` record (0: none).
+    pub trace_every: u64,
 }
 
 struct Fill {
@@ -70,7 +70,8 @@ enum Block {
     Done(BlockKey),
     Failed(Scope),
     /// Its destination may still be written by a request whose release
-    /// failed; the fill is never finished, so the slot is never reused.
+    /// failed; the fill is retired (`BlockIndex::retire_fill`): waiters are
+    /// told at once and the slot is never reused.
     Quarantined,
 }
 
@@ -369,10 +370,21 @@ impl Puller {
         self.counters.pull_busy.exit();
         link.pull_seconds.observe(t0.elapsed());
         let n = self.jobs_done.fetch_add(1, Ordering::Relaxed);
-        if n % TRACE_EVERY == 0 {
+        if self.cfg.trace_every > 0 && n % self.cfg.trace_every == 0 {
             self.counters.pulls_sampled.fetch_add(1, Ordering::Relaxed);
-            debug!(target: "kvpool::trace", peer = job.addr, blocks = job.fills.len(), ok = blocks.iter().filter(|b| matches!(b, Block::Done(_))).count(),
-                acquire_ms = trace.0, rdma_ms = trace.1, release_ms = trace.2, "pull");
+            let rec = serde_json::json!({
+                "event": "pull",
+                "node": self.cfg.node,
+                "peer": job.addr,
+                "origin": match job.origin { PullOrigin::Query => "query", PullOrigin::Gather => "gather" },
+                "blocks": job.fills.len(),
+                "ok": blocks.iter().filter(|b| matches!(b, Block::Done(_))).count(),
+                "rdma_bytes": job.bytes,
+                "acquire_ms": trace.0,
+                "rdma_ms": trace.1,
+                "release_ms": trace.2,
+            });
+            info!(target: "kvpool::trace", "{rec}");
         }
         self.finish(job, blocks);
     }
@@ -403,7 +415,10 @@ impl Puller {
                     }
                     outcomes.push((f.key, index.finish_fill(f.key, f.parent, false, now)));
                 }
-                Block::Quarantined => failed += 1,
+                Block::Quarantined => {
+                    failed += 1;
+                    outcomes.push((f.key, index.retire_fill(f.key, now)));
+                }
             }
         }
         self.counters.fill(job.origin, FillResult::Ok, ok);

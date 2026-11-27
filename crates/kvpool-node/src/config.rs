@@ -135,6 +135,20 @@ pub struct NodeConfig {
     pub allow_any_host: bool,
     /// Threads serving non-batch requests.
     pub server_threads: usize,
+    /// Fraction of promotions and pulls recorded under `kvpool::trace`.
+    pub trace_sample: f64,
+    /// On SIGTERM, how long in-flight write-backs, promotions and pulls may
+    /// take to finish before the daemon exits anyway.
+    pub shutdown_timeout_ms: u32,
+}
+
+/// One event in this many is sampled for a rate in [0, 1]; 0 disables.
+pub fn sample_every(rate: f64) -> u64 {
+    if rate.is_finite() && rate > 0.0 {
+        (1.0 / rate.min(1.0)).round() as u64
+    } else {
+        0
+    }
 }
 
 impl NodeConfig {
@@ -164,6 +178,8 @@ impl NodeConfig {
             trusted_hosts: Vec::new(),
             allow_any_host: false,
             server_threads: 4,
+            trace_sample: 0.01,
+            shutdown_timeout_ms: 10_000,
         }
     }
 
@@ -184,6 +200,7 @@ impl NodeConfig {
         ensure!(self.fill_inflight_blocks > 0, "fill budget must be positive");
         ensure!(self.limits.max_inflight > 0 && self.limits.max_batch_ops > 0 && self.limits.max_keys_per_op > 0, "limits must be positive");
         ensure!(self.index.low_watermark <= self.index.high_watermark, "low watermark above high watermark");
+        ensure!((0.0..=1.0).contains(&self.trace_sample), "trace sample rate must be in [0, 1]");
         Ok(())
     }
 }
@@ -406,6 +423,13 @@ pub struct Args {
     pub subscriber_backlog: usize,
     #[arg(long, default_value_t = 8)]
     pub server_threads: usize,
+    /// Fraction of pulls and promotions logged under the `kvpool::trace`
+    /// target (as one JSON object per record); 0 disables.
+    #[arg(long, default_value_t = 0.01)]
+    pub trace_sample: f64,
+    /// On SIGTERM or SIGINT, the longest wait for in-flight transfers.
+    #[arg(long, default_value_t = 10_000)]
+    pub shutdown_timeout_ms: u32,
 }
 
 fn gib(x: f64) -> Result<u64> {
@@ -492,6 +516,8 @@ impl Args {
         cfg.trusted_hosts = self.trusted_hosts.clone();
         cfg.allow_any_host = self.allow_any_host;
         cfg.server_threads = self.server_threads.max(1);
+        cfg.trace_sample = self.trace_sample;
+        cfg.shutdown_timeout_ms = self.shutdown_timeout_ms;
         cfg.net = NetConfig {
             rails: self.rails.clone(),
             peers: self.peers.clone(),
@@ -500,6 +526,7 @@ impl Args {
             read_lease_ttl_ms: self.read_lease_ttl_ms,
             peer_backoff_ms: (self.peer_backoff_min_ms, self.peer_backoff_max_ms),
             subscriber_backlog: self.subscriber_backlog,
+            trace_sample: self.trace_sample,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -560,5 +587,6 @@ mod tests {
         assert_eq!((d.bytes, d.weight), (1 << 29, 1));
         assert!(parse_disk("/nvme/kv").is_err());
         assert_eq!("2m".parse::<HugeTlb>(), Ok(HugeTlb::Size(2 << 20)));
+        assert_eq!((sample_every(0.01), sample_every(1.0), sample_every(0.0), sample_every(f64::NAN)), (100, 1, 0, 0));
     }
 }

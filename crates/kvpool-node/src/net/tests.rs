@@ -1,4 +1,4 @@
-//! Network-plane tests over a fake local pool (reference index, heap
+//! Network-plane tests over a fake local pool (sharded index, heap
 //! memory) and a minimal peer-port server standing in for C1's server.
 
 use std::collections::VecDeque;
@@ -12,8 +12,7 @@ use parking_lot::{Condvar, Mutex};
 
 use kvpool_core::header::SlotHeader;
 use kvpool_core::index::{ClassConfig, CopyTier, FillOutcome, HostPartition, Presence, ReserveSlot, SlotRef};
-use kvpool_core::reference::ReferenceIndex;
-use kvpool_core::{AlignedBuf, BlockIndex, BlockKey, ClassId, GroupKind, GroupSpec, IndexConfig, KeyList, LeaseId, NowMs, PoolEpoch, Replication, ReservationId, Schema, SessionId};
+use kvpool_core::{AlignedBuf, BlockIndex, ShardedIndex, BlockKey, ClassId, GroupKind, GroupSpec, IndexConfig, KeyList, LeaseId, NowMs, PoolEpoch, Replication, ReservationId, Schema, SessionId};
 use kvpool_proto::frame::{encode_frame, read_frame, write_frame};
 use kvpool_proto::hello::{Limits, ServerKind};
 use kvpool_proto::peer::{PeerAcquire, PeerRelease};
@@ -137,7 +136,7 @@ impl FakePool {
         Arc::new(FakePool {
             name: name.into(),
             schema: schema(),
-            index: Arc::new(ReferenceIndex::new(cfg)),
+            index: Arc::new(ShardedIndex::new(cfg)),
             mem: AlignedBuf::new((SLOT * NSLOTS as u64) as usize),
             budget: Arc::new(AtomicUsize::new(1024)),
             done: Mutex::new(Vec::new()),
@@ -594,7 +593,9 @@ fn a_failing_rail_is_skipped_and_its_blocks_reread() {
 fn a_timed_out_rail_does_not_fail_the_pull() {
     let (a, b) = pair(&["loopback0", "loopback1"]);
     let mut c = cfg(&["loopback0", "loopback1"], vec![a.addr()]);
-    c.read_lease_ttl_ms = 300;
+    // Long enough that the stalled rail's timeout, the re-read and the
+    // release fit inside the lease on a loaded host.
+    c.read_lease_ttl_ms = 1_200;
     drop(b);
     let b = Node::start(&unique("b"), listener(), c);
     let blocks = chain(7, 4);
@@ -610,25 +611,29 @@ fn a_timed_out_rail_does_not_fail_the_pull() {
 }
 
 #[test]
-fn a_release_failure_quarantines_its_slots_and_downs_the_rail() {
+fn a_release_failure_retires_its_slots_and_downs_the_rail() {
     let (a, b) = pair(&["loopback0", "loopback1"]);
     let blocks = chain(8, 4);
     a.pool.store(&blocks);
     loopback::faults(&b.pool.name, 1).fail_release.store(true, Ordering::Relaxed);
+    let used = b.pool.index.stats().classes[0].host_used;
     pull(&b, &a, &blocks).unwrap();
-    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 2);
-    std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(b.pool.fills(), 2, "quarantined fills are never finished");
+    // Every fill is reported at once, the retired ones as failures.
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 4);
+    let published = b.pool.done.lock().iter().filter(|(_, o)| o.published).count();
+    assert_eq!(published, 2);
     let keys = keys_of(&blocks);
-    let scan = b.pool.index.scan(&keys);
-    assert_eq!(scan.iter().filter(|p| matches!(p, Presence::HostFilling)).count(), 2, "their slots stay allocated");
+    assert!(!b.pool.index.scan(&keys).iter().any(|p| matches!(p, Presence::HostFilling)), "no fill is left hanging");
+    let c = &b.pool.index.stats().classes[0];
+    assert_eq!(c.retired_slots, 2);
+    assert_eq!(c.host_used, used + 4, "retired slots stay allocated");
     assert!(!b.plane.rails.get(1).unwrap().up());
     assert_eq!(b.plane.net_stats().rails_up, 1);
     // The remaining rail keeps working.
     let more = chain(9, 3);
     a.pool.store(&more);
     pull(&b, &a, &more).unwrap();
-    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 5);
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 7);
     assert_eq!(b.pool.host_ready(&keys_of(&more)), 3);
 }
 

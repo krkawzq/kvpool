@@ -20,9 +20,10 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::config::{DiskSpec, NodeConfig};
 use crate::iface::{LocalPool, NetStats, PullRequest, PullStarted, RemotePlane, RemoteRun, StreamSink, SubscriptionId, TelemetrySource};
-use crate::node::{Node, OpenOptions};
+use crate::node::{Node, OpenOptions, Remote};
 use crate::server::Server;
-use crate::slot::{crc32c, seal, verify, Expect};
+use crate::slot::{seal, verify, Expect};
+use kvpool_core::header::checksum;
 
 const GROUP: u32 = 0;
 /// One page per slot.
@@ -199,7 +200,7 @@ impl Daemon {
             index: Box::new(crate::node::default_index),
             remote: Box::new(move |local, _| {
                 let _ = r.local.set(local);
-                Ok(r as Arc<dyn RemotePlane>)
+                Ok(Remote::new(r as Arc<dyn RemotePlane>))
             }),
         };
         let node = Node::open(cfg, opts).unwrap();
@@ -512,7 +513,7 @@ fn reserve_commit_query_acquire_release() {
     for (i, k) in keys.iter().enumerate().filter(|(i, _)| *i != 2) {
         let slot = unsafe { d.node.host().slot(class, v.slots[i].unwrap()).unwrap() };
         let h = verify(slot, &Expect { fingerprint: FP, key: *k, data_bytes: DATA as usize, generation: None, check_data: true }).expect("sealed");
-        assert_eq!((h.parent, h.crc), (parents(&keys)[i], Some(crc32c(&slot[..DATA as usize]))));
+        assert_eq!((h.parent, h.crc), (parents(&keys)[i], Some(checksum(&slot[..DATA as usize]))));
     }
     let p = query(&mut c, &keys, false, 0);
     assert_eq!((p.ready, p.pending, p.tiers.host), (2, 0, 2), "the failed position ends the prefix");
@@ -573,7 +574,7 @@ fn ids_groups_and_epochs_are_checked_per_op() {
     assert_eq!(r, vec![OpResult::Error(WireError::EpochChanged { current: d.node.epoch() }); 2]);
     assert!(matches!(c.batch_at(Some(d.node.epoch()), vec![Op::Ping])[0], OpResult::Pong));
     let DaemonResponse::Stats(st) = c.call(DaemonRequest::Stats) else { panic!() };
-    assert!(st.counters["kvpool_daemon_op_errors_total{op=\"query\",code=\"epoch_changed\"}"] >= 1.0);
+    assert!(st.counters["kvpool_daemon_op_errors_total{code=\"epoch_changed\",op=\"query\"}"] >= 1.0);
     d.stop();
 }
 
@@ -921,6 +922,10 @@ fn a_failed_device_goes_offline_alone() {
     assert!(d.node.disks().device(0).unwrap().errors().1 >= 1);
     assert_eq!(d.node.disks().device(1).unwrap().errors(), (0, 0));
     assert_eq!(d.node.local_pool().telemetry().node_stats().devices_up, 1);
+    let disks = d.node.index().stats().classes[0].disks.clone();
+    assert!(!disks[0].online && disks[0].used == 0 && disks[1].online, "the index stopped using device 0: {disks:?}");
+    assert_eq!(disks[1].used as usize, keys.len());
+    assert!(text.contains("kvpool_daemon_disk_used_slots{node=\"node\",class=\"0\",dev=\"0\"} 0"), "{text}");
     make_disk_only(&d, &keys);
     let p = query(&mut c, &keys, true, 3);
     assert_eq!(p.ready, 0);

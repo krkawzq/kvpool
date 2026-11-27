@@ -21,7 +21,7 @@ use kvpool_proto::session::{Batch, BatchReply, LeaseView, Op, OpResult, PrefixSt
 use kvpool_proto::stream::{ClassUsage, Gather, Gathered, NodeStats};
 use kvpool_proto::{StatsReply, WireError};
 use parking_lot::{Mutex, RwLock};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::config::{plan_classes, ClassPlan, NodeConfig};
 use crate::disk::DiskSet;
@@ -33,16 +33,41 @@ use crate::promote::{Budget, PromoteAdmission};
 use crate::session::{EvalGate, LeaseWatch, Out, Outbox, QueryWait, Reservation, Session, Transport, WaitId, Waiters};
 use crate::slot::{seal, verify, Expect};
 use crate::telemetry::{unix_ms, Telemetry, XferMeter};
-use crate::writeback::{Retry, Wake, WritebackPolicy};
+use crate::writeback::{Wake, WritebackPolicy};
 
 pub type IndexFactory = Box<dyn FnOnce(IndexConfig) -> Arc<dyn BlockIndex>>;
-pub type RemoteFactory = Box<dyn FnOnce(Arc<dyn LocalPool>, NetConfig) -> Result<Arc<dyn RemotePlane>>>;
+pub type RemoteFactory = Box<dyn FnOnce(Arc<dyn LocalPool>, NetConfig) -> Result<Remote>>;
+/// Labelled network-plane metrics (`NetPlane::metrics`): registry names with
+/// their labels, e.g. `kvpool_daemon_rail_up{rail="mlx5_0"}`.
+pub type NetMetrics = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
+
+/// The network plane as the node keeps it.
+pub struct Remote {
+    pub plane: Arc<dyn RemotePlane>,
+    /// Per-peer and per-rail metrics, when the plane provides them.
+    pub metrics: Option<NetMetrics>,
+}
+
+impl Remote {
+    pub fn new(plane: Arc<dyn RemotePlane>) -> Self {
+        Remote { plane, metrics: None }
+    }
+}
 
 /// The index the daemon runs on: every component reaches it only through
 /// `Arc<dyn BlockIndex>`, so this constructor is the one place that picks
-/// the implementation (currently the single-lock reference index).
+/// the implementation.
 pub fn default_index(cfg: IndexConfig) -> Arc<dyn BlockIndex> {
-    Arc::new(kvpool_core::reference::ReferenceIndex::new(cfg))
+    Arc::new(kvpool_core::ShardedIndex::new(cfg))
+}
+
+/// Starts the real network plane ([`crate::net::start_plane`]) and exports
+/// its metrics.
+pub fn default_remote(local: Arc<dyn LocalPool>, cfg: NetConfig) -> Result<Remote> {
+    let plane = crate::net::start_plane(local, cfg)?;
+    let weak = Arc::downgrade(&plane);
+    let metrics: NetMetrics = Arc::new(move || weak.upgrade().map(|p| p.metrics()).unwrap_or_default());
+    Ok(Remote { plane, metrics: Some(metrics) })
 }
 
 pub struct OpenOptions {
@@ -52,7 +77,7 @@ pub struct OpenOptions {
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions { index: Box::new(default_index), remote: Box::new(crate::net::start) }
+        OpenOptions { index: Box::new(default_index), remote: Box::new(default_remote) }
     }
 }
 
@@ -71,6 +96,7 @@ pub struct Node {
     pub(crate) host: Arc<HostPool>,
     pub(crate) disks: DiskSet,
     remote: OnceLock<Arc<dyn RemotePlane>>,
+    net_metrics: OnceLock<NetMetrics>,
     pub(crate) telemetry: Arc<Telemetry>,
     sessions: RwLock<HashMap<SessionId, Arc<Session>>>,
     next_session: AtomicU64,
@@ -81,8 +107,15 @@ pub struct Node {
     pub(crate) wb_policy: WritebackPolicy,
     pub(crate) wb_wake: Arc<Wake>,
     pub(crate) wb_inflight: AtomicUsize,
-    pub(crate) wb_failed: AtomicBool,
-    pub(crate) wb_retry: Mutex<Retry>,
+    /// Remote fill budget shared with the network plane.
+    fills: Arc<Budget>,
+    /// Devices the index still counts as online.
+    dev_online: Vec<AtomicBool>,
+    /// Set by [`Node::drain`]: no new write-backs start.
+    pub(crate) draining: AtomicBool,
+    /// One promotion in this many emits a `kvpool::trace` record (0: none).
+    pub(crate) trace_every: u64,
+    pub(crate) promotions_done: AtomicU64,
     pub(crate) metrics: Metrics,
     pub(crate) xfer_promote: XferMeter,
     pub(crate) xfer_writeback: XferMeter,
@@ -183,6 +216,7 @@ impl Node {
         let group_class = plans.iter().flat_map(|p| p.groups.iter().map(move |&g| (g, p.id))).collect();
         let telemetry = Arc::new(Telemetry::new(cfg.node_name.clone(), cfg.schema.fingerprint));
         let fills = Budget::new(cfg.fill_inflight_blocks);
+        let dev_online = (0..disks.len()).map(|_| AtomicBool::new(true)).collect();
         let node = Arc::new(Node {
             epoch,
             schema: cfg.schema.clone(),
@@ -191,6 +225,7 @@ impl Node {
             host,
             disks,
             remote: OnceLock::new(),
+            net_metrics: OnceLock::new(),
             telemetry: telemetry.clone(),
             sessions: RwLock::new(HashMap::new()),
             next_session: AtomicU64::new(1),
@@ -200,8 +235,11 @@ impl Node {
             wb_policy: WritebackPolicy { cfg: cfg.writeback },
             wb_wake: Arc::new(Wake::default()),
             wb_inflight: AtomicUsize::new(0),
-            wb_failed: AtomicBool::new(false),
-            wb_retry: Mutex::new(Retry::default()),
+            fills: fills.clone(),
+            dev_online,
+            draining: AtomicBool::new(false),
+            trace_every: crate::config::sample_every(cfg.trace_sample),
+            promotions_done: AtomicU64::new(0),
             metrics: Metrics::default(),
             xfer_promote: XferMeter::default(),
             xfer_writeback: XferMeter::default(),
@@ -216,6 +254,8 @@ impl Node {
         if node.host.is_populated() {
             node.offer_fixed_buffers();
         }
+        // Devices whose scan failed are offline from the start.
+        node.sync_devices();
         node.refresh_stats();
         let local = Arc::new(LocalView {
             node: Arc::downgrade(&node),
@@ -234,7 +274,10 @@ impl Node {
         let weak = Arc::downgrade(&node);
         telemetry.set_stats(Box::new(move || weak.upgrade().map(|n| n.local_node_stats()).unwrap_or_default()));
         let remote = (opts.remote)(local, node.cfg.net.clone()).context("start network plane")?;
-        let _ = node.remote.set(remote);
+        let _ = node.remote.set(remote.plane);
+        if let Some(m) = remote.metrics {
+            let _ = node.net_metrics.set(m);
+        }
         let weak = Arc::downgrade(&node);
         std::thread::Builder::new().name("tick".into()).spawn(move || tick_loop(weak))?;
         let weak = Arc::downgrade(&node);
@@ -291,6 +334,26 @@ impl Node {
         self.shutdown.load(Ordering::Acquire)
     }
 
+    /// Stops starting write-backs and waits until the write-backs,
+    /// promotions and remote fills in flight have finished, at most
+    /// `timeout`. Returns whether everything finished.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        self.draining.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        loop {
+            let busy = self.wb_inflight.load(Ordering::Acquire) > 0
+                || self.promote.budget.available() < self.cfg.promote.inflight_blocks as i64
+                || self.fills.available() < self.cfg.fill_inflight_blocks as i64;
+            if !busy {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Stops background work and the network plane.
     pub fn shutdown(&self) {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
@@ -318,6 +381,26 @@ impl Node {
 
     fn dev_up(&self, dev: u8) -> bool {
         self.disks.device(dev).is_some_and(|d| d.is_up())
+    }
+
+    /// Takes devices that went offline out of the index (once each): they
+    /// get no new copies and their blocks stop being readable.
+    pub(crate) fn sync_devices(&self) {
+        for d in self.disks.devices() {
+            let dev = d.dev();
+            if d.is_up() || !self.dev_online[dev as usize].swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            let now = self.now_ms();
+            let mut removed = 0;
+            for p in &self.plans {
+                match self.index.set_device_online(p.id, dev, false, now) {
+                    Ok(n) => removed += n,
+                    Err(e) => warn!(dev, class = p.id.0, error = %e, "cannot take the device out of the index"),
+                }
+            }
+            warn!(dev, dir = %d.dir().display(), blocks_lost = removed, "disk device out of service");
+        }
     }
 
     fn host_usage(&self, class: ClassId) -> f32 {
@@ -699,12 +782,12 @@ impl Node {
             oks.push(good);
         }
         let keys: Vec<BlockKey> = ticket.items.iter().map(|i| i.key).collect();
-        let published = self.index.publish(ticket, &oks, now);
-        self.resolve(&keys, &[]);
-        if !published.is_empty() {
+        let out = self.index.publish(ticket, &oks, now);
+        self.resolve(&keys, &out.waiters);
+        if !out.published.is_empty() {
             self.wb_wake.notify();
         }
-        Ok(OpResult::Committed { published: published.len() as u32 })
+        Ok(OpResult::Committed { published: out.published.len() as u32 })
     }
 
     /// Checksums a reserved slot the session filled and writes its header.
@@ -821,6 +904,7 @@ impl Node {
     }
 
     fn tick(&self) {
+        self.sync_devices();
         let now = self.now_ms();
         let rep = self.index.tick(now);
         self.metrics.lease_expired.fetch_add(rep.expired_leases.len() as u64, Ordering::Relaxed);
@@ -956,7 +1040,15 @@ impl Node {
             s.gauge("kvpool_daemon_host_filling_slots", "Host slots being filled", &[l("class", class.clone())], c.host_filling as f64);
             s.gauge("kvpool_daemon_host_pinned_slots", "Host slots pinned by leases", &[l("class", class.clone())], c.host_pinned as f64);
             s.gauge("kvpool_daemon_host_protected_slots", "Host slots in the protected LRU segment", &[l("class", class.clone())], c.host_protected as f64);
-            s.gauge("kvpool_daemon_disk_used_slots", "Disk slots in use (all devices)", &[l("class", class.clone())], c.disk_used as f64);
+            s.gauge("kvpool_daemon_retired_slots", "Host slots retired after a failed RDMA release", &[l("class", class.clone())], c.retired_slots as f64);
+            for d in &c.disks {
+                s.gauge("kvpool_daemon_disk_used_slots", "Disk slots in use", &[l("class", class.clone()), l("dev", d.dev.to_string())], d.used as f64);
+            }
+            let ev = "Copies evicted";
+            for (tier, e) in [("host", c.evicted_host), ("disk", c.evicted_disk)] {
+                s.counter("kvpool_daemon_evictions_total", ev, &[l("class", class.clone()), l("tier", tier.into()), l("kind", "copy".into())], e.copies as f64);
+                s.counter("kvpool_daemon_evictions_total", ev, &[l("class", class.clone()), l("tier", tier.into()), l("kind", "last_copy".into())], e.last_copies as f64);
+            }
         }
         for d in self.disks.devices() {
             let dev = d.dev().to_string();
@@ -969,10 +1061,7 @@ impl Node {
             s.counter("kvpool_daemon_disk_io_errors_total", "Disk I/O errors", &[l("dev", dev), l("op", "write".into())], w as f64);
         }
         s.gauge("kvpool_daemon_blocks_held", "Blocks held", &[], st.held as f64);
-        let ev = "Evictions";
-        s.counter("kvpool_daemon_evictions_total", ev, &[l("tier", "host".into()), l("kind", "copy".into())], st.evicted_host_copies as f64);
-        s.counter("kvpool_daemon_evictions_total", ev, &[l("tier", "any".into()), l("kind", "last_copy".into())], st.evicted_last_copies as f64);
-        s.counter("kvpool_daemon_evictions_total", ev, &[l("tier", "any".into()), l("kind", "subtree".into())], st.subtree_reclaimed as f64);
+        s.counter("kvpool_daemon_subtree_reclaimed_total", "Descendants reclaimed with a damaged or lost block", &[], st.subtree_reclaimed as f64);
         s.counter("kvpool_daemon_writeback_candidates_total", "Write-back candidates offered to admission", &[], m.writeback_candidates.load(Ordering::Relaxed) as f64);
         s.counters("kvpool_daemon_writeback_admitted_total", "Write-back admissions", &m.writeback_admitted);
         s.counters("kvpool_daemon_writeback_blocks_total", "Write-backs finished", &m.writeback_blocks);
@@ -1006,12 +1095,20 @@ impl Node {
         s.gauge("kvpool_daemon_replicas", "Registered replicas", &[l("state", "detached".into())], detached as f64);
         if let Some(r) = self.remote() {
             let n = r.net_stats();
-            s.counter("kvpool_daemon_rdma_pull_bytes_total", "Bytes read from peers (all peers)", &[], n.pull.bytes as f64);
-            s.counter("kvpool_daemon_rdma_granted_bytes_total", "Bytes granted to peer reads", &[], n.granted_bytes as f64);
-            s.counter("kvpool_daemon_rdma_read_bytes_total", "Bytes peers reported read", &[], n.read_bytes as f64);
             s.gauge("kvpool_daemon_rails_up", "RDMA rails online", &[], n.rails_up as f64);
             s.gauge("kvpool_daemon_peers_up", "Peers reachable", &[], n.peers_up as f64);
-            s.gauge("kvpool_daemon_directory_entries", "Peer directory entries", &[], n.directory_entries as f64);
+            match self.net_metrics.get() {
+                Some(m) => {
+                    for (name, v) in m() {
+                        s.raw(&name, v);
+                    }
+                }
+                None => {
+                    s.counter("kvpool_daemon_rdma_granted_bytes_total", "Bytes granted to peer reads", &[], n.granted_bytes as f64);
+                    s.counter("kvpool_daemon_rdma_read_bytes_total", "Bytes peers reported read", &[], n.read_bytes as f64);
+                    s.gauge("kvpool_daemon_directory_entries", "Peer directory entries", &[], n.directory_entries as f64);
+                }
+            }
         }
         s
     }

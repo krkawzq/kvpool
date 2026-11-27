@@ -5,9 +5,13 @@
 //! the integrator.
 //!
 //! Ownership and start-up: C1's `Node` owns the index, the host pool and the
-//! disks and implements [`LocalPool`]. It then calls [`crate::net::start`]
-//! with an `Arc<dyn LocalPool>` and keeps the returned
-//! `Arc<dyn RemotePlane>`. Neither side holds a lock while calling the other.
+//! disks and implements [`LocalPool`]. It then calls
+//! [`crate::net::start_plane`] with an `Arc<dyn LocalPool>` and keeps the
+//! returned plane as `Arc<dyn RemotePlane>`; metrics labelled by peer and
+//! rail are not part of [`RemotePlane`] and come from the concrete plane's
+//! `NetPlane::metrics()` (registry names with labels), which the node merges
+//! into `/metrics` and the stats reply. Neither side holds a lock while
+//! calling the other.
 //!
 //! Connections: C1's server accepts every connection (Unix and TCP), runs
 //! the hello exchange and dispatches by request:
@@ -73,8 +77,9 @@ pub trait LocalPool: Send + Sync {
     /// Admits `blocks` incoming remote fills, or `None` when the fill budget
     /// is exhausted (the caller answers `busy` / counts a rejection).
     fn admit_fill(&self, blocks: usize) -> Option<Box<dyn FillPermit>>;
-    /// Called after C2 finished fills with `BlockIndex::finish_fill`, so C1
-    /// can push lease updates and query completions to waiting sessions.
+    /// Called after C2 finished fills with `BlockIndex::finish_fill` (or
+    /// retired them with `BlockIndex::retire_fill`), so C1 can push lease
+    /// updates and query completions to waiting sessions.
     fn fills_done(&self, outcomes: Vec<(BlockKey, FillOutcome)>);
     /// Telemetry frames for router subscriptions.
     fn telemetry(&self) -> Arc<dyn TelemetrySource>;
@@ -151,7 +156,8 @@ pub struct NetStats {
 /// C1's server). `send` never blocks; it fails once the connection is gone.
 pub trait StreamSink: Send + Sync {
     fn send(&self, frame: DaemonResponse) -> Result<(), SinkClosed>;
-    /// Frames queued and not yet written to the socket.
+    /// Frames queued on the connection and not yet written to the socket
+    /// (everything the connection sends, not only this stream's frames).
     fn backlog(&self) -> usize;
 }
 

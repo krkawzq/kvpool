@@ -175,6 +175,10 @@ impl Node {
                     }
                     let ok: Vec<bool> = part.iter().map(|p| res.is_ok() && node.promoted_slot_holds(p)).collect();
                     node.finish_promotions(&part, &ok, started);
+                    if res.is_err() {
+                        node.sync_devices();
+                    }
+                    node.trace_promotion(dev, &ok, started);
                 });
                 match self.disks.device(dev) {
                     // SAFETY: each host slot is a DAEMON fill owned by this
@@ -184,6 +188,23 @@ impl Node {
                 }
             }
         }
+    }
+
+    /// Sampled `kvpool::trace` record of one promotion job.
+    fn trace_promotion(&self, dev: u8, ok: &[bool], started: Instant) {
+        let n = self.promotions_done.fetch_add(1, Ordering::Relaxed);
+        if self.trace_every == 0 || n % self.trace_every != 0 {
+            return;
+        }
+        let rec = serde_json::json!({
+            "event": "promote",
+            "node": self.cfg.node_name,
+            "dev": dev,
+            "blocks": ok.len(),
+            "ok": ok.iter().filter(|x| **x).count(),
+            "ms": started.elapsed().as_secs_f64() * 1e3,
+        });
+        tracing::info!(target: "kvpool::trace", "{rec}");
     }
 
     fn promoted_slot_holds(&self, p: &Promotion) -> bool {

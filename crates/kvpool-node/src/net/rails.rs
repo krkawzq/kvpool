@@ -269,7 +269,7 @@ fn finish(rail: &Rail, a: Active, result: Result<(), String>) {
     let outcome = match (result, released) {
         (_, Err(e)) => {
             rail.poisoned.store(true, Ordering::Release);
-            error!(rail = rail.device(), error = %format!("{e:#}"), "RDMA request release failed; rail taken out of service and its destination slots quarantined");
+            error!(rail = rail.device(), error = %format!("{e:#}"), "RDMA request release failed; rail taken out of service and its destination slots retired");
             RailResult::Poisoned(format!("release on {}: {e:#}", rail.device()))
         }
         (Ok(()), Ok(())) => {

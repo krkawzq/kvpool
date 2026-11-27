@@ -12,10 +12,13 @@
 //! A subscriber applies a delta only if `base_seq` equals the shard's
 //! current sequence; a delta with `seq <=` the current sequence is stale and
 //! skipped; any other `base_seq` is a gap, and the subscriber sends `resync`
-//! for that shard (other shards continue). When a subscriber falls behind
-//! the daemon's per-shard backlog, the daemon sends `dir_reset` and a fresh
-//! snapshot of the shard instead of closing the connection. `heartbeat`
-//! carries every shard's current sequence, so silent gaps are detected too.
+//! for that shard (other shards continue). When a subscriber's connection
+//! backlog (frames queued and not yet written, over the whole connection)
+//! exceeds the daemon's `subscriber_backlog`, the daemon stops sending it
+//! deltas, and once it has drained sends `dir_reset` and a fresh snapshot of
+//! every shard that missed one, instead of closing the connection.
+//! `heartbeat` carries, per shard, the sequence sent to this subscriber so
+//! far, so silent gaps are detected too.
 
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +75,7 @@ pub struct DirDelta {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResetReason {
-    /// The subscriber fell behind the shard's backlog.
+    /// The subscriber's connection backlog exceeded the bound.
     Backlog,
     /// The subscriber asked with `resync`.
     Requested,
@@ -91,8 +94,11 @@ pub struct Heartbeat {
     pub node: String,
     pub epoch: PoolEpoch,
     pub at_ms: u64,
-    /// Current sequence of every subscribed shard, in shard order
-    /// (all shards when the subscription covers all of them).
+    /// Per subscribed shard, in shard order (all shards when the
+    /// subscription covers all of them): the sequence this subscriber has
+    /// been sent up to. A subscriber whose own sequence is lower lost a
+    /// frame and resynchronises the shard; a lagging subscriber's shards
+    /// stay behind the node's until it is reset.
     pub seqs: Vec<u64>,
 }
 

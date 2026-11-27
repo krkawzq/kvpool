@@ -1,8 +1,10 @@
 //! Metrics (package C1): the daemon's counters and histograms, rendered as
 //! Prometheus text on the metrics port and as the `stats` reply. Names are
 //! those of `docs/v2/metrics.md`; in the stats reply a sample without labels
-//! is keyed by its name and a labelled one by `name{label="v",...}` (the
-//! common `node` label is left out there).
+//! is keyed by its name and a labelled one by `name{label="v",...}` with the
+//! labels in alphabetical order (the common `node` label is left out there).
+//! The network plane's samples arrive already named (`name{labels}`) and are
+//! added with [`MetricSet::raw`].
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -150,12 +152,17 @@ pub enum Kind {
 /// `(labels, (bound, cumulative count) per bucket, count, sum)`.
 type HistSample = (Vec<(String, String)>, Vec<(f64, u64)>, u64, f64);
 
+/// `(sample name, labels, value)`; for histograms the name carries the
+/// `_bucket`/`_sum`/`_count` suffix.
+type RawSample = (String, Vec<(String, String)>, f64);
+
 struct Family {
     name: String,
     kind: Kind,
     help: &'static str,
     samples: Vec<(Vec<(String, String)>, f64)>,
     hist: Vec<HistSample>,
+    raw: Vec<RawSample>,
 }
 
 /// A snapshot of every metric, built per scrape or stats request.
@@ -173,7 +180,7 @@ impl MetricSet {
         if let Some(i) = self.families.iter().position(|f| f.name == name) {
             return &mut self.families[i];
         }
-        self.families.push(Family { name: name.into(), kind, help, samples: Vec::new(), hist: Vec::new() });
+        self.families.push(Family { name: name.into(), kind, help, samples: Vec::new(), hist: Vec::new(), raw: Vec::new() });
         self.families.last_mut().unwrap()
     }
 
@@ -194,6 +201,24 @@ impl MetricSet {
         let buckets: Vec<_> = buckets.collect();
         let entry = (own(labels), buckets, h.count(), h.sum_nanos.load(Ordering::Relaxed) as f64 / 1e9);
         self.family(name, Kind::Histogram, help).hist.push(entry);
+    }
+
+    /// Adds a sample written as `name{label="v",...}`. Names ending in
+    /// `_total` are counters; `_bucket`, `_sum` and `_count` of a `_seconds`
+    /// metric join that histogram; anything else is a gauge.
+    pub fn raw(&mut self, sample: &str, v: f64) {
+        let Some((name, labels)) = parse_sample(sample) else {
+            warn!(sample, "unparsable metric sample dropped");
+            return;
+        };
+        let hist = ["_bucket", "_sum", "_count"].iter().find_map(|sfx| name.strip_suffix(sfx)).filter(|b| b.ends_with("_seconds"));
+        let (family, kind) = match hist {
+            Some(base) => (base.to_string(), Kind::Histogram),
+            None if name.ends_with("_total") => (name.clone(), Kind::Counter),
+            None => (name.clone(), Kind::Gauge),
+        };
+        let help = help_of(&family);
+        self.family(&family, kind, help).raw.push((name, labels, v));
     }
 
     pub fn counters(&mut self, name: &str, help: &'static str, c: &CounterVec) {
@@ -237,6 +262,9 @@ impl MetricSet {
                 let _ = writeln!(out, "{}_sum{} {}", f.name, fmt_labels(labels, None), num(*sum));
                 let _ = writeln!(out, "{}_count{} {count}", f.name, fmt_labels(labels, None));
             }
+            for (name, labels, v) in &f.raw {
+                let _ = writeln!(out, "{name}{} {}", fmt_labels(labels, None), num(*v));
+            }
         }
         out
     }
@@ -247,7 +275,8 @@ impl MetricSet {
             if labels.is_empty() {
                 name.to_string()
             } else {
-                let l: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{}\"", escape(v))).collect();
+                let mut l: Vec<String> = labels.iter().map(|(k, v)| format!("{k}=\"{}\"", escape(v))).collect();
+                l.sort();
                 format!("{name}{{{}}}", l.join(","))
             }
         };
@@ -260,8 +289,65 @@ impl MetricSet {
                 m.insert(key(&format!("{}_count", f.name), labels), *count as f64);
                 m.insert(key(&format!("{}_sum", f.name), labels), *sum);
             }
+            for (name, labels, v) in f.raw.iter().filter(|r| !r.0.ends_with("_bucket")) {
+                m.insert(key(name, labels), *v);
+            }
         }
         m
+    }
+}
+
+/// Splits `name{k="v",...}` into the name and its labels.
+fn parse_sample(s: &str) -> Option<(String, Vec<(String, String)>)> {
+    let Some((name, rest)) = s.split_once('{') else { return Some((s.to_string(), Vec::new())) };
+    let body = rest.strip_suffix('}')?;
+    let mut labels = Vec::new();
+    let mut chars = body.chars().peekable();
+    while chars.peek().is_some() {
+        let k: String = chars.by_ref().take_while(|&c| c != '=').collect();
+        if chars.next()? != '"' {
+            return None;
+        }
+        let mut v = String::new();
+        loop {
+            match chars.next()? {
+                '\\' => v.push(match chars.next()? {
+                    'n' => '\n',
+                    c => c,
+                }),
+                '"' => break,
+                c => v.push(c),
+            }
+        }
+        labels.push((k.trim().to_string(), v));
+        match chars.next() {
+            None | Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+    Some((name.to_string(), labels))
+}
+
+/// Help text of the network-plane families.
+fn help_of(family: &str) -> &'static str {
+    match family {
+        "kvpool_daemon_fills_total" => "Remote fills",
+        "kvpool_daemon_rdma_pull_failures_total" => "Pull failures by scope",
+        "kvpool_daemon_rdma_granted_bytes_total" => "Bytes granted to peer reads",
+        "kvpool_daemon_rdma_read_bytes_total" => "Bytes peers reported read",
+        "kvpool_daemon_rail_up" => "RDMA rail online",
+        "kvpool_daemon_peer_up" => "Peer usable",
+        "kvpool_daemon_peer_backoff_seconds" => "Current peer back-off",
+        "kvpool_daemon_rdma_pull_bytes_total" => "Bytes read from a peer",
+        "kvpool_daemon_rdma_pull_seconds" => "Pull latency (acquire to release)",
+        "kvpool_daemon_dir_resyncs_total" => "Shard resyncs of a peer's directory",
+        "kvpool_daemon_dir_flips_total" => "Holding flips published",
+        "kvpool_daemon_dir_subscribers" => "Directory subscribers",
+        "kvpool_daemon_dir_resets_total" => "Subscriber shard resets",
+        "kvpool_daemon_dir_snapshot_lock_seconds" => "Shard snapshot lock time",
+        "kvpool_daemon_directory_entries" => "Peer directory entries",
+        "kvpool_daemon_peer_read_leases" => "Live read leases granted to peers",
+        _ => "Network plane",
     }
 }
 
@@ -342,6 +428,29 @@ mod tests {
         assert_eq!(s["kvpool_daemon_blocks_held"], 5.0);
         assert_eq!(s["kvpool_daemon_requests_total{op=\"query\"}"], 3.0);
         assert_eq!(s["kvpool_daemon_batch_seconds_count"], 2.0);
+    }
+
+    #[test]
+    fn named_samples_join_their_families_and_stats_keys_sort_labels() {
+        let mut m = MetricSet::default();
+        m.counter("kvpool_daemon_op_errors_total", "errors", &[("op", "query".into()), ("code", "busy".into())], 1.0);
+        m.raw("kvpool_daemon_rail_up{rail=\"mlx5_0\"}", 1.0);
+        m.raw("kvpool_daemon_rdma_pull_bytes_total{peer=\"10.0.0.2:7701\"}", 64.0);
+        m.raw("kvpool_daemon_rdma_pull_seconds_bucket{peer=\"p\",le=\"0.001\"}", 2.0);
+        m.raw("kvpool_daemon_rdma_pull_seconds_count{peer=\"p\"}", 2.0);
+        m.raw("kvpool_daemon_peer_read_leases", 3.0);
+        let text = m.render(&[("node", "n0".into())]);
+        assert!(text.contains("# TYPE kvpool_daemon_rail_up gauge\nkvpool_daemon_rail_up{node=\"n0\",rail=\"mlx5_0\"} 1\n"), "{text}");
+        assert!(text.contains("# TYPE kvpool_daemon_rdma_pull_bytes_total counter\n"));
+        assert!(text.contains("# TYPE kvpool_daemon_rdma_pull_seconds histogram\nkvpool_daemon_rdma_pull_seconds_bucket{node=\"n0\",peer=\"p\",le=\"0.001\"} 2\n"), "{text}");
+        let s = m.stats_map();
+        assert_eq!(s["kvpool_daemon_op_errors_total{code=\"busy\",op=\"query\"}"], 1.0);
+        assert_eq!(s["kvpool_daemon_rdma_pull_bytes_total{peer=\"10.0.0.2:7701\"}"], 64.0);
+        assert_eq!(s["kvpool_daemon_rdma_pull_seconds_count{peer=\"p\"}"], 2.0);
+        assert_eq!(s["kvpool_daemon_peer_read_leases"], 3.0);
+        assert!(!s.keys().any(|k| k.contains("_bucket")));
+        assert_eq!(parse_sample("x{a=\"1\",b=\"q\\\"z\"}"), Some(("x".into(), vec![("a".into(), "1".into()), ("b".into(), "q\"z".into())])));
+        assert_eq!(parse_sample("x{a=1}"), None);
     }
 
     #[test]

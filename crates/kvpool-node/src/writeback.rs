@@ -10,7 +10,9 @@
 //! The copy writes the slot's data straight from the host pool and the last
 //! page from a staging buffer, because the disk copy's header names the disk
 //! slot's generation. The loop polls the index with a back-off while there
-//! is nothing to admit and after failed batches.
+//! is nothing to admit. A failed write takes its device offline (see
+//! `disk`), and the node then takes the device out of the index, so the
+//! blocks are offered again and written to the remaining devices.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -21,7 +23,7 @@ use kvpool_core::header::SlotHeader;
 use kvpool_core::index::{CopyTier, WriteBack, WritebackCandidate};
 use kvpool_core::{AlignedBuf, ClassId, PAGE};
 use parking_lot::{Condvar, Mutex};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::config::WritebackConfig;
 use crate::disk::SlotIo;
@@ -101,7 +103,6 @@ impl Wake {
 
 const IDLE_MIN: Duration = Duration::from_millis(20);
 const IDLE_MAX: Duration = Duration::from_millis(500);
-const RETRY_MAX: Duration = Duration::from_secs(1);
 
 pub(crate) fn run(weak: Weak<Node>) {
     let mut idle = IDLE_MIN;
@@ -111,7 +112,8 @@ pub(crate) fn run(weak: Weak<Node>) {
             return;
         }
         let wake = node.wb_wake.clone();
-        if node.disks.devices_up() == 0 || node.wb_inflight.load(Ordering::Acquire) >= node.cfg.writeback.inflight_batches {
+        let paused = node.draining.load(Ordering::Acquire) || node.disks.devices_up() == 0;
+        if paused || node.wb_inflight.load(Ordering::Acquire) >= node.cfg.writeback.inflight_batches {
             drop(node);
             wake.wait(IDLE_MIN);
             continue;
@@ -126,45 +128,10 @@ pub(crate) fn run(weak: Weak<Node>) {
         } else {
             idle = (idle * 2).min(IDLE_MAX);
         }
-        let wait = if node.wb_failed.swap(false, Ordering::AcqRel) {
-            node.wb_retry.lock().bump()
-        } else {
-            node.wb_retry.lock().reset();
-            if found {
-                Duration::ZERO
-            } else {
-                idle
-            }
-        };
         drop(node);
-        if !wait.is_zero() {
-            wake.wait(wait);
+        if !found {
+            wake.wait(idle);
         }
-    }
-}
-
-/// Back-off after failed batches.
-pub struct Retry {
-    delay: Duration,
-}
-
-impl Default for Retry {
-    fn default() -> Self {
-        Retry { delay: Duration::ZERO }
-    }
-}
-
-impl Retry {
-    fn bump(&mut self) -> Duration {
-        self.delay = (self.delay * 2).clamp(IDLE_MIN, RETRY_MAX);
-        self.delay
-    }
-
-    fn reset(&mut self) {
-        if self.delay > Duration::ZERO {
-            info!("write-back recovered");
-        }
-        self.delay = Duration::ZERO;
     }
 }
 
@@ -222,7 +189,7 @@ impl Node {
                 node.metrics.writeback_blocks.add(if ok { "ok" } else { "error" }, n);
                 node.metrics.writeback_bytes.fetch_add(bytes, Ordering::Relaxed);
                 if !ok {
-                    node.wb_failed.store(true, Ordering::Release);
+                    node.sync_devices();
                 }
                 drop(good);
                 node.wb_inflight.fetch_sub(1, Ordering::AcqRel);

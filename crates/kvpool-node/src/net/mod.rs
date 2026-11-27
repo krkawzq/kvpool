@@ -16,7 +16,13 @@
 //!
 //! Rail names in [`NetConfig::rails`]: `loopback...` selects the in-process
 //! backend; anything else is a UCX device for NIXL (`ucx` lets UCX pick,
-//! e.g. TCP on hosts without RDMA NICs) and needs the `nixl` feature.
+//! e.g. TCP on hosts without RDMA NICs; `mlx5_N` pins one NIC) and needs
+//! the `nixl` feature.
+//!
+//! The node starts the plane with [`start_plane`] and keeps the concrete
+//! [`NetPlane`] for its labelled metrics ([`NetPlane::metrics`], exported
+//! on `/metrics` and in the stats reply); [`start`] is the same plane behind
+//! the `RemotePlane` interface only.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -58,8 +64,11 @@ pub struct NetConfig {
     pub read_lease_ttl_ms: u32,
     /// Peer back-off after transport failures: initial and cap.
     pub peer_backoff_ms: (u32, u32),
-    /// Delta frames queued per subscriber shard before it is reset.
+    /// Frames queued on a subscriber's connection before its deltas stop
+    /// and its shards are reset once it drains.
     pub subscriber_backlog: usize,
+    /// Fraction of pulls recorded under `kvpool::trace`; 0 disables.
+    pub trace_sample: f64,
 }
 
 /// Zero fields of a `NetConfig` take these values.
@@ -126,6 +135,7 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
         workers,
         queue_jobs: workers * 8,
         rail_backoff_ms: cfg.peer_backoff_ms,
+        trace_every: crate::config::sample_every(cfg.trace_sample),
     };
     let puller = pull::Puller::start(local.clone(), rails.clone(), health.clone(), counters.clone(), settings)?;
     let dir = Directory::new(&node, &cfg.peers, health.clone());

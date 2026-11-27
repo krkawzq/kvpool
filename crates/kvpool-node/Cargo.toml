@@ -25,8 +25,7 @@ default = []
 nixl = []
 
 [dependencies]
-# `reference` provides the index `node::default_index` constructs.
-kvpool-core = { workspace = true, features = ["reference"] }
+kvpool-core.workspace = true
 kvpool-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -41,5 +40,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The conformance suite and the reference index, for cross-checks in tests.
 kvpool-core = { workspace = true, features = ["reference"] }
 tempfile.workspace = true
