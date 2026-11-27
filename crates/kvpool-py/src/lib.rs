@@ -681,7 +681,15 @@ impl LeaseState {
 
     #[getter]
     fn slots(&self) -> Vec<u32> {
-        self.inner.slots.clone()
+        self.inner.slots.to_vec()
+    }
+
+    /// Slots of the ready keys `[start, end)` (clamped to `ready`), without
+    /// copying the others.
+    fn slots_range(&self, start: usize, end: usize) -> Vec<u32> {
+        let s = &self.inner.slots;
+        let end = end.min(s.len());
+        s[start.min(end)..end].to_vec()
     }
 
     #[getter]
@@ -977,7 +985,7 @@ impl CacheSession {
     #[staticmethod]
     #[pyo3(signature = (
         socket, schema, role = "scheduler", *, client_name = String::new(), numa = None, default_deadline_ms = 5.0,
-        connect_timeout_ms = 1000.0, reconnect_max_ms = 1000.0, lease_ttl_ms = 30_000, reservation_ttl_ms = 30_000,
+        deadline_per_key_us = 5.0, max_deadline_ms = 50.0, connect_timeout_ms = 1000.0, reconnect_max_ms = 1000.0, lease_ttl_ms = 30_000, reservation_ttl_ms = 30_000,
         replica = None, want_pool = None, populate = false, map_populate = true
     ))]
     fn connect(
@@ -988,6 +996,8 @@ impl CacheSession {
         client_name: String,
         numa: Option<u16>,
         default_deadline_ms: f64,
+        deadline_per_key_us: f64,
+        max_deadline_ms: f64,
         connect_timeout_ms: f64,
         reconnect_max_ms: f64,
         lease_ttl_ms: u32,
@@ -1005,6 +1015,8 @@ impl CacheSession {
         let mut cfg = SessionConfig::new(socket, schema.get().inner.clone(), role, client_name);
         cfg.numa = numa;
         cfg.default_deadline = duration_ms(default_deadline_ms, "default_deadline_ms")?;
+        cfg.deadline_per_key = duration_ms(deadline_per_key_us / 1000.0, "deadline_per_key_us")?;
+        cfg.max_deadline = duration_ms(max_deadline_ms, "max_deadline_ms")?;
         cfg.connect_timeout = duration_ms(connect_timeout_ms, "connect_timeout_ms")?;
         cfg.reconnect_backoff_max = duration_ms(reconnect_max_ms, "reconnect_max_ms")?;
         cfg.lease_ttl = Duration::from_millis(lease_ttl_ms as u64);

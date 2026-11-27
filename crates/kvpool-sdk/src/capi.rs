@@ -353,6 +353,8 @@ pub struct kvpool_session_config_t {
     pub want_pool: u32,
     pub populate: u32,
     pub no_map_populate: u32,
+    pub deadline_per_key_ns: u32,
+    pub max_deadline_us: u32,
 }
 
 #[repr(C)]
@@ -444,6 +446,12 @@ pub(crate) unsafe fn session_config(c: &kvpool_session_config_t) -> Result<Sessi
     cfg.want_pool = c.want_pool != 0;
     cfg.populate = c.populate != 0;
     cfg.map_populate = c.no_map_populate == 0;
+    if c.deadline_per_key_ns != 0 {
+        cfg.deadline_per_key = Duration::from_nanos(c.deadline_per_key_ns as u64);
+    }
+    if c.max_deadline_us != 0 {
+        cfg.max_deadline = Duration::from_micros(c.max_deadline_us as u64);
+    }
     Ok(cfg)
 }
 

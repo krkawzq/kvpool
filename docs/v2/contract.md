@@ -281,7 +281,7 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 
 调用模型、失败模型、epoch、线程见 `session.rs` 模块文档，要点：
 
-- **同步带截止时间**：`query`、`acquire`、`reserve`、`Batch::send`；默认 5 ms；超时返回 `CallStatus::Timeout` 的未命中，会话不断开。一次往返同时捎带所有排队的延迟操作。
+- **同步带截止时间**：`query`、`acquire`、`reserve`、`Batch::send`；截止时间 = 调用自己的（默认 5 ms）+ `SessionConfig.deadline_per_key`（默认 5 µs）× 本次往返的 key 数（同步 op 与捎带的延迟 op 的 key 合计），延长部分封顶在 `max(调用截止时间, SessionConfig.max_deadline)`（默认 50 ms）：daemon 处理一批的时间与 key 数成正比，长前缀不应在短前缀不会超时的负载下超时（J-model：256k 前缀 8192 key 在固定 5 ms 下约 2.5% 超时）。超时返回 `CallStatus::Timeout` 的未命中，会话不断开；是否下一步重问由引擎决定（vLLM 适配层回 `RETRY`，见 §11.42）。一次往返同时捎带所有排队的延迟操作。C：`kvpool_session_config_t.deadline_per_key_ns`/`max_deadline_us`（0 取默认）；Python：`CacheSession.connect(..., deadline_per_key_us=5.0, max_deadline_ms=50.0)`。
 - **延迟操作**：`release`、`commit`、`touch`、`pin_prefix`、`extend`、`report`；在下一次同步调用或 `flush()` 时发出（`flush` 不等待 daemon）。引擎每步末 `flush()` 一次，满足“每步 ≤ 1 次往返”。一批超过帧上限（64 MiB）时按序拆成多个 batch 帧（daemon 按序执行同一连接的 batch，op 顺序不变；同步调用的 op 在最后一帧）；单个 op 本身超过帧上限无法发送，记 warn 并计入 `kvpool_sdk_deferred_errors_total{op}`。
 - **超时后的授予**：id 由 SDK 选，迟到的 grant 自动释放（lease）或丢弃（reservation）。
 - **Busy**：按 `retry_after_ms` 对该 group 本地退避，期间调用直接返回 `Busy` 未命中，并计入指标。query 的填充预算拒绝经 `Prefix.busy_retry_ms` 报告（状态仍为 `Ok`）：SDK 记下被拒的 key（`keys[ready + pending]`），在 `busy_retry_ms` 内该 group 的 prefetch query 截断在它之前（`kvpool_sdk_query_cuts_total`），被截断的回答也带剩余的 `busy_retry_ms`；不带 prefetch 的 query 不受影响；`acquire` 不变。C：`kvpool_prefix_t.busy_retry_ms`；Python：`Prefix.busy_retry_ms`。
@@ -291,8 +291,8 @@ router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer �
 - **断开即释放**：daemon 在连接关闭时释放该会话的全部 pin 与 reservation，因此 SDK 在检测到断开时**立即**把全部 lease/reservation 标为 lost（`Gone`，`LeaseLost`/`ReservationLost` + `StateChanged`），不等重连后才判断 epoch；排队的延迟 op 丢弃。
 - **epoch**（B7）：重连得到新 epoch 时触发 `StateChanged`（旧 lease/reservation 已在断开时以 `Gone` 丢失）；worker 会话的 `pool()` 返回新 `PoolHandle`，传输引擎必须 `remap` 后才能使用新 epoch 的槽位。scheduler 与 worker 的 hello 回复都带 `pool`（SDK 以此取 epoch）。
 - 副本注册、负载上报、GPU 事件与缓存操作走同一会话（不再有独立的 replica/load 连接）。
-- `Lease.state`（Python）/`lease_state(id)` 返回会话本地维护的最新状态（由回复与事件更新），不发 RPC。
-- **池映射**：worker 默认以 `MAP_POPULATE` 映射池（`SessionConfig.map_populate`，C `no_map_populate`，Python `map_populate=True`），首次传输不再逐页缺页（实测首轮 h2d 24.7 → 31.2 GB/s）；代价是每次（重）连接按池大小建页表，`connect` 在 hello 后按约 1 GiB/s 放宽等待。5.10 内核上 MAP_POPULATE 对共享映射只建只读页表，首次写入（store）仍逐页写缺页；需要时可让 daemon `--prefault-host`。
+- `Lease.state`（Python）/`lease_state(id)` 返回会话本地维护的最新状态（由回复与事件更新），不发 RPC；快照与会话共享槽位数组（`LeaseSnapshot.slots: Arc<[u32]>`），取一次不复制槽位。Python `LeaseState.slots` 复制整个列表，`LeaseState.slots_range(start, end)` 只取一段（越过 `ready` 截断）；引擎不应逐块调用 `.slots`（4096 块的 lease 逐块取是 O(n²)）。
+- **池映射**：worker 会话的首次连接尝试（`connect` 等待的那一次）默认以 `MAP_POPULATE` 映射池（`SessionConfig.map_populate`，C `no_map_populate`，Python `map_populate=True`），首次传输不再逐页缺页（实测首轮 h2d 24.7 → 31.2 GB/s）；代价是按池大小建页表（128 GiB 约 10 s），`connect` 在 hello 后按约 1 GiB/s 放宽等待。5.10 内核上 MAP_POPULATE 对共享映射只建只读页表，首次写入（store）仍逐页写缺页；需要时可让 daemon `--prefault-host`。**重连**（daemon 重启，引擎在服务中）一律不带 `MAP_POPULATE`：populate 期间进程的 mmap 锁一直被占，其他线程的 mmap/munmap 以及排在其后的缺页全部停住；新 epoch 在 hello 回复后即可用，页表由传输引擎 `remap` 后的后台写预触（§11.34）建立。旧 epoch 的映射在最后一个持有者释放后由后台线程按 1 GiB 分段 `munmap`（一次解除 128 GiB 已建页表的映射需数秒且持 mmap 锁），不在 `remap` 调用方或拷贝线程里同步解除。
 
 ### 5.2 `RouterClient` 与 `Fallback`
 
@@ -469,3 +469,11 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` →（每轮）`peer_acqu
 38. **`retire_fill` 覆盖提升**：磁盘 ring 带在途 I/O 损坏时（`IoError::Stuck`，替代 `process::abort`），该批提升的 host 槽位退役，设备下线（§7）。
 39. **`after_stream` 无依赖用 `None`**：Rust `Option<u64>`、C `KVPOOL_NO_STREAM`、Python `None`；0 是 legacy 默认流（§6）。适配层的测试替身签名需随之改为 `after_stream: int | None = None`。
 40. **SDK/router**：注册暂时失败重连重试；超帧上限的延迟 op 分帧；wakeup 合并与上限（`SessionConfig.max_wakeups`，`kvpool_sdk_wakeups_dropped_total`）；RouterClient 锁外单飞建连（§5.1、§5.2）。router 跨节点同名副本按 (node, generation) 与 attached/新旧判定，缓冲 delta 缺口立即 resync（§4.6、§8）。
+
+### 集成决定（R6，J-model 真实模型验证的发现）
+
+41. **截止时间按 key 数放大**：`SessionConfig.deadline_per_key`（5 µs）/`max_deadline`（50 ms），对同步调用一律生效（§5.1）。`LeaseSnapshot.slots` 改为 `Arc<[u32]>`，Python 增加 `LeaseState.slots_range`（§5.1）。
+42. **vLLM lookup 超时不判未命中**：一批 query+acquire 超时时，该请求该组的首个 key 回 `LookupResult.RETRY`（vLLM 推迟该请求，下一步重问），同一步其余 key 回 `MISS`；连续超时超过 `kvpool_lookup_retries`（默认 3）次才按未命中处理（记入 `miss_recheck_ms`）。lease 状态每步每 lease 至多读一次（lookup），load 时每 lease 读一次并只取用到的槽位段（`slots_range`）；key 的块位置按请求缓存。
+43. **重连不 populate、旧映射后台解除**（§5.1 池映射）。
+44. **worker 等待新 epoch**：scheduler 可能先于 worker 重连到重启后的 daemon 并在新 epoch 上预留。worker 收到自己尚未映射的 epoch 的 store（或非分片 load）时，若 worker 会话正处于断开/重连中，则挂起至多 `kvpool_epoch_wait_ms`（默认 5000），映射到该 epoch 后提交，否则失败；分片 load 需各 rank 一致，不等待，照旧失败并重算。
+45. **传输耗时**：`TransferResult.transfer_time` 为 job 提交到最后一个 part 结束（分片 load：stage + all-gather + scatter），不再只取最后一个 part。vLLM 的 `vllm:kv_offload_{load,store}_{bytes,time,size}` 即此口径；带 `transfer_type` 标签的旧名 `vllm:kv_offload_total_bytes/total_time/size` 只对 `CPUOffloadingSpec` 更新，KvPoolSpec 下恒为 0（vllm-wzq `docs/wzq/kvpool-v2.md`）。

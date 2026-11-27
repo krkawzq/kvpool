@@ -1,7 +1,7 @@
 //! Worker-side mapping of the daemon's host pool.
 
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use kvpool_core::pool::{MappedClass, MappedSegment};
 use kvpool_core::{HostPoolView, PoolEpoch};
@@ -9,17 +9,59 @@ use kvpool_proto::hello::PoolInfo;
 
 use crate::SdkError;
 
+/// Bytes one `munmap` call removes. Unmapping holds the process's mmap lock
+/// (for writing while the range is detached, then for reading while its
+/// pages are zapped); in steps of this size no other thread's `mmap`,
+/// `munmap` or page fault waits long for it.
+const UNMAP_STEP: usize = 1 << 30;
+
 /// Every `mmap` of one epoch; unmapped when the last owner reference goes.
 struct Mapping {
     regions: Vec<(usize, usize)>,
 }
 
+/// Unmaps `regions` in `UNMAP_STEP` pieces.
+///
+/// # Safety
+///
+/// Each region must be a live mapping of exactly that range, used by no one
+/// and unmapped by no one else.
+unsafe fn unmap(regions: &[(usize, usize)]) {
+    for &(addr, len) in regions {
+        let mut off = 0;
+        while off < len {
+            let step = UNMAP_STEP.min(len - off);
+            // SAFETY: a piece of a region the caller hands over; page-aligned
+            // since `UNMAP_STEP` is a multiple of the page size.
+            unsafe { libc::munmap((addr + off) as *mut libc::c_void, step) };
+            off += step;
+        }
+    }
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
-        for &(addr, len) in &self.regions {
-            // SAFETY: each region was returned by a successful mmap of `len`
-            // bytes and is unmapped exactly once, here.
-            unsafe { libc::munmap(addr as *mut libc::c_void, len) };
+        let regions = std::mem::take(&mut self.regions);
+        if regions.is_empty() {
+            return;
+        }
+        // The last user may be a thread the engine cannot afford to stall
+        // (the remapping caller, a copy thread): a large populated mapping
+        // takes seconds to unmap. Inline only if no thread can be started.
+        let held = Arc::new(Mutex::new(Some(regions)));
+        let theirs = held.clone();
+        let spawned = std::thread::Builder::new().name("kvpool-munmap".into()).spawn(move || {
+            if let Some(r) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // SAFETY: regions of successful mmaps whose last owner is
+                // gone; taken out once, so unmapped once.
+                unsafe { unmap(&r) }
+            }
+        });
+        if spawned.is_err() {
+            if let Some(r) = held.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                // SAFETY: as above.
+                unsafe { unmap(&r) }
+            }
         }
     }
 }

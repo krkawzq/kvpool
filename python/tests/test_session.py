@@ -34,6 +34,8 @@ def test_query_acquire_release(daemon: FakeServer, schema: kvpool.Schema) -> Non
         assert (lease.ready, lease.status, len(lease.slots), lease.epoch) == (4, "ok", 4, 1)
         st = lease.state
         assert st is not None and st.ready == 4 and st.lost is None
+        assert st.slots_range(1, 3) == lease.slots[1:3]
+        assert st.slots_range(2, 99) == lease.slots[2:] and st.slots_range(5, 9) == []
         assert daemon.stats()["leases"] == 1
         s.release(lease)
         assert lease.state is None
@@ -67,6 +69,15 @@ def test_deadline_and_late_grant(daemon: FakeServer, schema: kvpool.Schema) -> N
         assert s.state == "connected"
         assert wait_for(lambda: daemon.stats()["ops"].get("release", 0) == 1)
         assert s.stats()['kvpool_sdk_timeouts_total{op="acquire"}'] == 1
+
+
+def test_deadline_grows_with_the_keys(daemon: FakeServer, schema: kvpool.Schema) -> None:
+    k = keys_of(schema, 40, 33)
+    daemon.cmd("put " + k.hex())
+    with connect(daemon, schema, default_deadline_ms=5.0, deadline_per_key_us=2000.0, max_deadline_ms=1000.0) as s:
+        daemon.cmd("delay 40")
+        assert s.acquire(8, k[: 4 * 16]).status == "timeout"
+        assert s.acquire(8, k).status == "ok"
 
 
 def test_busy_backs_off(daemon: FakeServer, schema: kvpool.Schema) -> None:

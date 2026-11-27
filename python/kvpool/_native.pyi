@@ -254,7 +254,10 @@ class LeaseState:
     @property
     def pending(self) -> int: ...
     @property
-    def slots(self) -> list[int]: ...
+    def slots(self) -> list[int]:
+        """Slots of the ``ready`` leading keys (a copy)."""
+    def slots_range(self, start: int, end: int) -> list[int]:
+        """Slots of the ready keys ``[start, end)``, clamped to ``ready``."""
     @property
     def expires_in_ms(self) -> int: ...
     @property
@@ -341,6 +344,8 @@ class CacheSession:
         client_name: str = "",
         numa: int | None = None,
         default_deadline_ms: float = 5.0,
+        deadline_per_key_us: float = 5.0,
+        max_deadline_ms: float = 50.0,
         connect_timeout_ms: float = 1000.0,
         reconnect_max_ms: float = 1000.0,
         lease_ttl_ms: int = 30_000,
@@ -353,10 +358,15 @@ class CacheSession:
         """Raises only for invalid configuration, ``SchemaMismatch`` and
         ``VersionMismatch``; an unreachable daemon gives a detached session.
 
-        Workers map the pool with ``MAP_POPULATE`` unless ``map_populate`` is
-        false: first transfers do not fault per page, at the cost of time
-        proportional to the pool size at every (re)connection, which
-        ``connect`` waits for beyond ``connect_timeout_ms``. ``populate`` asks
+        A synchronous call waits its deadline (``deadline_ms`` or
+        ``default_deadline_ms``) plus ``deadline_per_key_us`` per key of the
+        round trip; the extension stops at ``max(deadline, max_deadline_ms)``.
+
+        Workers map the pool with ``MAP_POPULATE`` on the connection attempt
+        ``connect`` waits for, unless ``map_populate`` is false: first
+        transfers do not fault per page, at the cost of time proportional to
+        the pool size, which ``connect`` waits for beyond
+        ``connect_timeout_ms``. Reconnections map without it. ``populate`` asks
         the daemon to touch every pool page before it answers."""
     @property
     def state(self) -> Literal["connecting", "connected", "detached", "closed"]: ...

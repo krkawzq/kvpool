@@ -127,3 +127,11 @@
 适配层需要配合（R4 未改适配层）：
 - [ ] `adapters/kvpool-vllm/tests/test_worker.py` 的引擎替身 load/store/stage/scatter 的 `after_stream: int = 0` 改为 `int | None = None`（与 `_native.pyi` 一致）——**归 F/K2 结论处理**；`worker.py` 传 `current_stream().cuda_stream` 无需改，0 现在正确依赖 legacy 流
 - [ ] 可选：C ABI / PyO3 暴露 `SessionConfig.max_wakeups`（默认值已够用）
+
+## R6（J-model 真实模型验证的发现）
+1. [x] lookup / `prepare_load` O(n²)：lease 状态每步每 lease 读一次，load 只取 `slots_range`，`complete_load` 每 lease 判一次 pin；SDK `LeaseSnapshot.slots: Arc<[u32]>`、`LeaseState.slots_range`（契约 §5.1、§11.41–42）
+2. [x] 5 ms 截止时间误判未命中：SDK 截止时间按 key 数放大并封顶；适配层超时回 `RETRY`、连续 `kvpool_lookup_retries` 次后才判未命中（§11.41–42）
+3. [x] 可观测性：`transfer_time` 为整次传输（§11.45）；`kv_offload` 旧名指标恒 0 的原因是 vLLM 只对 `CPUOffloadingSpec` 更新带 `transfer_type` 的旧名，平铺名正常（vllm-wzq 文档）；`kvpool_vllm` 日志挂在 `vllm.` 前缀下，随 vLLM 的日志配置输出
+4. [x] scheduler 侧开销：按请求缓存 key 位置、逐块路径只做字典查找；GPU 事件整段处理；`bench/sched_overhead.py`
+5. [x] daemon 重启恢复：重连不 populate、旧映射后台分段解除；worker 等待新 epoch（§11.43–44）
+6. [ ] SDK 的 Rust `tracing` 日志在 Python 进程中没有订阅者（未接到 Python logging）——可选

@@ -4,10 +4,13 @@
 //!
 //! - **Synchronous with a deadline** (`query`, `acquire`, `reserve`,
 //!   `Batch::send`): one round trip that also carries every queued deferred
-//!   op. The caller waits at most the deadline (default 5 ms); past it the
-//!   call returns a miss with [`CallStatus::Timeout`] and the session stays
-//!   up. Lease and reservation ids are chosen by the SDK, so a late grant is
-//!   released automatically.
+//!   op. The caller waits at most the deadline: the call's own (default
+//!   5 ms) plus `deadline_per_key` (default 5 µs) per key of the round trip,
+//!   the extension capped so the wait stays within the larger of the call's
+//!   deadline and `max_deadline` (default 50 ms). Past it the call returns
+//!   a miss with [`CallStatus::Timeout`] and the session stays up. Lease and
+//!   reservation ids are chosen by the SDK, so a late grant is released
+//!   automatically.
 //! - **Deferred** (`release`, `commit`, `touch`, `pin_prefix`, `extend`,
 //!   `report`): queued locally and sent with the next synchronous call or at
 //!   `flush()`, whichever comes first; `flush()` never waits for the daemon.
@@ -62,21 +65,31 @@
 //!
 //! # Pool mapping
 //!
-//! Worker sessions map the pool with `MAP_POPULATE` by default
+//! The first connection attempt of a worker session (the one `connect`
+//! waits for) maps the pool with `MAP_POPULATE` by default
 //! (`SessionConfig::map_populate`): the page tables of this process exist
 //! before the first transfer, so the engine's copy threads do not take a
 //! page fault per 4 KiB page on first touch, which otherwise cuts the
 //! transfer bandwidth of the first pass over the pool (loads from untouched
 //! slots: about 25 instead of 31 GB/s on an H200 host). `MAP_POPULATE` maps
 //! the pages of a shared mapping read-only, so the first store into a slot
-//! still takes a write fault per page. The cost is paid at every
-//! (re)connection: building the page tables takes time proportional to the
-//! pool size (about 0.2 s for 8 GiB the daemon has allocated), and pages the
-//! daemon has not allocated yet are allocated then (about 3 s for 8 GiB).
-//! The handshake allows for it: once the hello reply names the pool,
-//! `connect` keeps waiting for the mapping beyond `connect_timeout`, by an
-//! allowance of one second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the pool likewise extends the
-//! wait up to the hello timeout of a populating daemon (300 s).
+//! still takes a write fault per page. Building the page tables takes time
+//! proportional to the pool size (about 0.2 s for 8 GiB the daemon has
+//! allocated, about 10 s for 128 GiB), and pages the daemon has not
+//! allocated yet are allocated then (about 3 s for 8 GiB). The handshake
+//! allows for it: once the hello reply names the pool, `connect` keeps
+//! waiting for the mapping beyond `connect_timeout`, by an allowance of one
+//! second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the
+//! pool likewise extends the wait up to the hello timeout of a populating
+//! daemon (300 s).
+//!
+//! Reconnections (a daemon restart, while the engine serves) map without
+//! `MAP_POPULATE`, so the new epoch is usable as soon as the hello is
+//! answered; the transfer engine's background write prefault builds the
+//! page tables after `remap`. An old epoch's mapping is unmapped by a
+//! background thread in 1 GiB steps once its last user lets go of it: one
+//! `munmap` of a large populated mapping takes seconds and holds the mmap
+//! lock against every other mapping change of the process.
 //!
 //! # Threads
 //!
@@ -119,6 +132,14 @@ pub struct SessionConfig {
     pub numa: Option<u16>,
     /// Deadline of a synchronous call that does not name one.
     pub default_deadline: Duration,
+    /// Added to a synchronous call's deadline per key the round trip
+    /// carries (its own ops and the deferred ones sent with it): the daemon
+    /// answers a batch in time proportional to its keys, so a long prefix
+    /// must not time out where a short one would not.
+    pub deadline_per_key: Duration,
+    /// Cap of the per-key extension: a call waits at most the larger of its
+    /// own deadline and this.
+    pub max_deadline: Duration,
     /// How long `connect` waits for the first hello before returning a
     /// detached session.
     pub connect_timeout: Duration,
@@ -150,6 +171,8 @@ impl SessionConfig {
             client_name: client_name.into(),
             numa: None,
             default_deadline: Duration::from_millis(5),
+            deadline_per_key: Duration::from_micros(5),
+            max_deadline: Duration::from_millis(50),
             connect_timeout: Duration::from_secs(1),
             reconnect_backoff_max: Duration::from_secs(1),
             lease_ttl: Duration::from_secs(30),
@@ -265,7 +288,9 @@ pub struct LeaseSnapshot {
     pub epoch: PoolEpoch,
     pub ready: u32,
     pub pending: u32,
-    pub slots: Vec<u32>,
+    /// Slots of the `ready` leading keys. Shared, so taking a snapshot
+    /// (`CacheSession::lease_state`) does not copy them.
+    pub slots: Arc<[u32]>,
     pub expires_in_ms: u32,
     /// Set once the lease ended without a release: `Gone` when the
     /// connection broke (or the daemon dropped it), `Expired` past its TTL.
@@ -827,7 +852,7 @@ impl Inner {
                                 epoch: view.epoch,
                                 ready: view.ready,
                                 pending: view.pending,
-                                slots: view.slots.clone(),
+                                slots: view.slots.as_slice().into(),
                                 expires_in_ms: view.expires_in_ms,
                                 lost: None,
                             };
@@ -915,7 +940,7 @@ impl Inner {
                 }
                 e.snap.ready = view.ready;
                 e.snap.pending = view.pending;
-                e.snap.slots = view.slots;
+                e.snap.slots = view.slots.into();
                 e.snap.expires_in_ms = view.expires_in_ms;
                 e.expires_at = Instant::now() + Duration::from_millis(view.expires_in_ms as u64);
                 self.push_wakeup(&mut sh, Wakeup::LeaseUpdated(view.lease));
@@ -978,6 +1003,21 @@ fn reason_label(e: &WireError) -> &'static str {
         WireError::EpochChanged { .. } => "epoch_changed",
         _ => "error",
     }
+}
+
+/// Keys an op asks the daemon to look at.
+fn op_keys(op: &Op) -> usize {
+    match op {
+        Op::Query { keys, .. } | Op::Acquire { keys, .. } | Op::Reserve { keys, .. } | Op::Touch { keys, .. } | Op::PinPrefix { keys, .. } => keys.len(),
+        _ => 0,
+    }
+}
+
+/// `base` extended by `deadline_per_key` per key, up to the larger of
+/// `base` and `max_deadline`.
+fn scaled_deadline(base: Duration, keys: usize, cfg: &SessionConfig) -> Duration {
+    let extra = cfg.deadline_per_key.saturating_mul(u32::try_from(keys).unwrap_or(u32::MAX));
+    base.saturating_add(extra).min(base.max(cfg.max_deadline))
 }
 
 // ---- connection -------------------------------------------------------------
@@ -1072,11 +1112,16 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
     };
     let pool = if cfg.want_pool {
         let info = reply.pool.as_ref().ok_or_else(|| HandshakeError::Retry("daemon sent no pool".into()))?;
-        if cfg.map_populate {
+        // Only the attempt `connect` waits for populates: a reconnection
+        // happens while the engine serves, and MAP_POPULATE holds the
+        // process's mmap lock for the whole pass, stalling every other
+        // mapping change and, behind it, every page fault of the process.
+        let populate = cfg.map_populate && first;
+        if populate {
             let bytes: u64 = info.classes.iter().map(|c| c.nslots as u64 * c.slot_bytes).sum();
             extend_handshake(inner, Instant::now() + cfg.connect_timeout + map_allowance(bytes));
         }
-        Some(PoolHandle::attach_with(info, fds, cfg.map_populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
+        Some(PoolHandle::attach_with(info, fds, populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
     } else {
         None
     };
@@ -1512,7 +1557,7 @@ impl CacheSession {
                 let s = &mut e.snap;
                 if from < s.ready {
                     s.ready = from;
-                    s.slots.truncate(from as usize);
+                    s.slots = s.slots[..(from as usize).min(s.slots.len())].into();
                     s.pending = 0;
                 } else {
                     s.pending = s.pending.min(from - s.ready);
@@ -1659,7 +1704,7 @@ impl CacheSession {
     fn call(&self, items: Vec<BatchItem>, deadline: Option<Duration>, label: &'static str) -> Vec<BatchResult> {
         let inner = self.inner();
         let start = Instant::now();
-        let deadline = deadline.unwrap_or(inner.cfg.default_deadline);
+        let base = deadline.unwrap_or(inner.cfg.default_deadline);
         let n = items.len();
         let mut out: Vec<Option<BatchResult>> = (0..n).map(|_| None).collect();
         let mut sync_ops = Vec::new();
@@ -1684,6 +1729,8 @@ impl CacheSession {
             (sh.conn, sh.epoch, std::mem::take(&mut sh.deferred))
         };
         let (mut ops, mut metas): (Vec<Op>, Vec<OpMeta>) = deferred.into_iter().unzip();
+        let keys: usize = ops.iter().chain(&sync_ops).map(op_keys).sum();
+        let deadline = scaled_deadline(base, keys, &inner.cfg);
         let mut first_sync = ops.len();
         ops.extend(sync_ops);
         metas.extend(sync_metas.iter().cloned());

@@ -147,10 +147,15 @@ typedef struct kvpool_session_config {
     uint32_t want_pool;                 /* workers: map the pool */
     uint32_t populate;                  /* workers: the daemon touches every pool page before hello completes */
     /* Workers: 1 maps the pool without MAP_POPULATE. By default the mapping
-     * is populated so first transfers do not fault per page; this costs time
-     * proportional to the pool size at every (re)connection, which
-     * kvpool_session_connect waits for beyond connect_timeout_ms. */
+     * of the first connection attempt is populated so first transfers do not
+     * fault per page; this costs time proportional to the pool size, which
+     * kvpool_session_connect waits for beyond connect_timeout_ms.
+     * Reconnections never populate (the transfer engine prefaults). */
     uint32_t no_map_populate;
+    /* A synchronous call waits its deadline plus this per key of the round
+     * trip, the extension capped at max(deadline, max_deadline_us). */
+    uint32_t deadline_per_key_ns;       /* 0: 5000 */
+    uint32_t max_deadline_us;           /* 0: 50000 */
 } kvpool_session_config_t;
 
 typedef enum kvpool_session_state {

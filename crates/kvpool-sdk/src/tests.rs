@@ -175,6 +175,36 @@ fn deadline_answers_a_miss_and_late_grants_are_released() {
 }
 
 #[test]
+fn deadlines_grow_with_the_keys_of_the_round_trip_up_to_the_cap() {
+    let d = FakeDaemon::start(sock("per-key"), schema(), 128);
+    let short = keys(4, 31);
+    let long = keys(64, 32);
+    d.state().put(&short);
+    d.state().put(&long);
+    let mut cfg = config(&d, Role::Scheduler);
+    cfg.default_deadline = Duration::from_millis(5);
+    cfg.deadline_per_key = Duration::from_millis(2);
+    cfg.max_deadline = Duration::from_millis(1000);
+    let s = CacheSession::connect(cfg.clone()).unwrap();
+    d.state().reply_delay = Duration::from_millis(40);
+    let opts = AcquireOptions::default();
+    // 5 + 4 × 2 ms is shorter than the daemon's 40 ms.
+    assert_eq!(s.acquire(8, &short, &opts).status, CallStatus::Timeout);
+    // 5 + 64 × 2 ms is not.
+    let l = s.acquire(8, &long, &opts);
+    assert_eq!((l.status.clone(), l.ready), (CallStatus::Ok, 64));
+    s.release(l.id, 0);
+    s.close();
+
+    cfg.max_deadline = Duration::from_millis(15);
+    let s = CacheSession::connect(cfg).unwrap();
+    assert_eq!(s.acquire(8, &long, &opts).status, CallStatus::Timeout, "the extension stops at max_deadline");
+    // A call's own deadline above the cap is kept.
+    let opts = AcquireOptions { deadline: Some(Duration::from_millis(1000)), ..AcquireOptions::default() };
+    assert_eq!(s.acquire(8, &long, &opts).status, CallStatus::Ok);
+}
+
+#[test]
 fn busy_backs_off_the_group_only() {
     let d = FakeDaemon::start(sock("busy"), schema(), 64);
     let k = keys(4, 4);
@@ -596,6 +626,33 @@ fn workers_map_the_pool_populated_unless_disabled() {
     }
 }
 
+/// Whether any page of `[addr, addr + len)` is still mapped.
+fn mapped(addr: u64, len: usize) -> bool {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let mut v = vec![0u8; len.div_ceil(page)];
+    // SAFETY: mincore only reports on the range; ENOMEM means unmapped.
+    unsafe { libc::mincore(addr as *mut libc::c_void, len, v.as_mut_ptr()) == 0 }
+}
+
+#[test]
+fn a_reconnection_maps_the_new_pool_lazily_and_unmaps_the_old_one() {
+    let d = FakeDaemon::start(sock("remap-lazy"), schema(), 16);
+    let s = CacheSession::connect(config(&d, Role::Worker)).unwrap();
+    let old = s.pool().unwrap().view();
+    let (resident, pages) = resident_pages(&old);
+    assert_eq!(resident, pages, "the first connection populates");
+    let seg = &old.classes[0].segments[0];
+    let (addr, len) = (seg.base_ptr, seg.len as usize);
+
+    d.restart();
+    assert!(wait_until(WAIT, || s.epoch() == Some(kvpool_core::PoolEpoch(2))));
+    let new = s.pool().unwrap().view();
+    assert_eq!(resident_pages(&new).0, 0, "a reconnection maps without populating");
+    assert!(mapped(addr, len), "the old view keeps its mapping");
+    drop(old);
+    assert!(wait_until(WAIT, || !mapped(addr, len)), "the old mapping goes once its last view does");
+}
+
 #[test]
 fn an_absent_daemon_gives_a_detached_session_that_attaches_later() {
     let path = sock("late-daemon");
@@ -960,6 +1017,8 @@ mod capi_tests {
             want_pool: 0,
             populate: 0,
             no_map_populate: 0,
+            deadline_per_key_ns: 0,
+            max_deadline_us: 0,
         };
         let mut s: *mut kvpool_session_t = std::ptr::null_mut();
         unsafe {
@@ -1048,6 +1107,8 @@ mod capi_tests {
                 want_pool: 0,
                 populate: 0,
                 no_map_populate: 0,
+                deadline_per_key_ns: 0,
+                max_deadline_us: 0,
             };
             assert_eq!(kvpool_session_connect(&cfg, &mut s), kvpool_status_t::KVPOOL_INVALID_ARGUMENT);
             assert!(last_error().contains("socket_path"));
@@ -1141,6 +1202,8 @@ mod capi_tests {
             want_pool: 1,
             populate: 0,
             no_map_populate: 0,
+            deadline_per_key_ns: 0,
+            max_deadline_us: 0,
         };
         assert!(unsafe { session_config(&cfg) }.unwrap().map_populate, "MAP_POPULATE by default");
         cfg.no_map_populate = 1;
@@ -1212,6 +1275,8 @@ mod capi_tests {
             want_pool: u32::from(worker),
             populate: 0,
             no_map_populate: 0,
+            deadline_per_key_ns: 0,
+            max_deadline_us: 0,
         };
         let mut raw = std::ptr::null_mut();
         assert_eq!(unsafe { kvpool_session_connect(&cfg, &mut raw) }, kvpool_status_t::KVPOOL_OK, "{}", last_error());
