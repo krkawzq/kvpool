@@ -68,6 +68,8 @@
 | `kvpool_daemon_dir_resets_total` | counter | `reason`(`backlog`/`requested`/`overflow`) | 分片重置（发布方） | C2 |
 | `kvpool_daemon_dir_resyncs_total` | counter | `peer` | 本节点作为订阅方的分片重同步 | C2 |
 | `kvpool_daemon_directory_entries` | gauge | | peer 目录条目 | C2 |
+| `kvpool_daemon_peer_promoting_blocks_total` | counter | | 源端：peer 读 lease 之后正在提升/填充、报告为 `promoting` 的块（远端仅磁盘块先提升再拉取） | C2（提升由 C1 执行，计入 `kvpool_daemon_promotions_total`） |
+| `kvpool_daemon_rdma_pull_reacquires_total` | counter | | 拉取方：因源端报告 `promoting` 而再次 `peer_acquire` 的轮次 | C2 |
 
 ## SDK 会话与 router 客户端（E）
 
@@ -86,6 +88,10 @@
 | `kvpool_sdk_deferred_ops_total` | counter | `op` | 延迟 op |
 | `kvpool_sdk_leases` | gauge | | 本地存活 lease |
 | `kvpool_sdk_leases_lost_total` | counter | `reason` | 非释放结束的 lease |
+| `kvpool_sdk_reservations` | gauge | | 本地存活 reservation |
+| `kvpool_sdk_late_grants_total` | counter | `kind`(`lease`/`reservation`) | 超时后才到达的授予（lease 自动释放，reservation 丢弃） |
+| `kvpool_sdk_dropped_ops_total` | counter | | 连接断开时丢弃的排队延迟 op |
+| `kvpool_sdk_deferred_errors_total` | counter | `op` | 延迟 op 的错误回复 |
 | `kvpool_sdk_route_seconds` | histogram | | `route` 延迟（不含 hold） |
 | `kvpool_sdk_route_hold_seconds` | histogram | | 被 hold 的时长 |
 | `kvpool_sdk_route_fallback_total` | counter | `reason`(`timeout`/`unreachable`/`rejected`/`no_router`) | 回退放置 |
@@ -97,6 +103,7 @@
 | 名字 | 类型 | 标签 | 含义 |
 |---|---|---|---|
 | `kvpool_transfer_bytes_total` | counter | `dir`(`h2d`/`d2h`) | 传输字节 |
+| `kvpool_transfer_jobs_total` | counter | `dir` | 完成的 job（load/stage 计 `h2d`，store 计 `d2h`；scatter 为设备内拷贝，见 `kvpool_transfer_job_seconds{kind}`） |
 | `kvpool_transfer_busy_seconds_total` | counter | `dir` | 有 job 在途的时间（有效带宽 = bytes / busy） |
 | `kvpool_transfer_bandwidth_bytes_per_second` | histogram | `dir` | 每个 job 的有效带宽 |
 | `kvpool_transfer_job_seconds` | histogram | `kind`(`load`/`store`/`stage`/`scatter`) | job 延迟 |
@@ -122,6 +129,10 @@
 | `kvpool_router_held` | gauge | | 被 hold 的请求 |
 | `kvpool_router_hold_seconds` | histogram | | hold 时长 |
 | `kvpool_router_hold_expired_total` | counter | | hold 截止到期 |
+| `kvpool_router_hold_released_total` | counter | | 等待的块出现（前驱首 token 或目录发布）而释放并放置的 hold |
+| `kvpool_router_hold_cancelled_total` | counter | | 对 hold 中请求的 `finished` 或连接关闭结束的 hold（route 流以 `error{gone}` 结束） |
+| `kvpool_router_bookings_dropped_total` | counter | | 放置后副本的负载上报一直未出现该请求、对账时不再计入负载的预约 |
+| `kvpool_router_implicit_starts_total` | counter | | 未收到 `started`、由负载上报推断已进入 decode 的请求 |
 | `kvpool_router_gathers_total` | counter | `result`(`ok`/`error`) | gather 请求 |
 | `kvpool_router_gather_blocks_total` | counter | `kind`(`promote`/`pull`) | gather 块数 |
 | `kvpool_router_calibrated_bandwidth_bytes_per_second` | gauge | `node`, `path`(`h2d`/`disk`/`rdma`) | 校准后的带宽 |
@@ -136,6 +147,8 @@
 | `kvpool_router_gpu_view_error_tokens` | histogram | | 预估 GPU 命中 − 实际复用（由 `replica_load` 对账） |
 | `kvpool_router_directory_entries` | gauge | `node` | 目录条目 |
 | `kvpool_router_dir_resyncs_total` | counter | `node` | 分片重同步 |
+| `kvpool_router_dir_resets_total` | counter | `node`, `reason`(`backlog`/`requested`/`overflow`) | 收到的 `dir_reset` |
+| `kvpool_router_gpu_resync_requests_total` | counter | | 发出的 `gpu_resync`（GPU 事件缺口） |
 | `kvpool_router_daemon_connected` | gauge | `node` | daemon 订阅在线 |
 
 ## 采样 trace
