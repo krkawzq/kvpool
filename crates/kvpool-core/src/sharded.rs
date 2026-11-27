@@ -722,7 +722,9 @@ impl ShardedIndex {
         let Some(e) = st.entries.get(&key) else { return Facets::default() };
         let leaf = st.kids.get(&key).is_none_or(|k| k.live == 0);
         let (host_ready, disk_ready) = (e.host_ready(), e.disk_ready());
-        let free = e.pins == 0 && !e.doomed && e.soft_until == 0;
+        // An entry an earlier life's writer still owns a slot of stays until
+        // that writer reports, so it is not evicted meanwhile.
+        let free = e.pins == 0 && !e.doomed && e.soft_until == 0 && !e.has_stale();
         let seg = 1 + e.protected as u8;
         Facets {
             exists: true,
@@ -1060,9 +1062,12 @@ impl ShardedIndex {
     /// pinned), quarantined until `until` when non-zero, and leases that
     /// pinned it are cut. A stale fill of `token` only gives its slot back.
     fn abandon_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, token: u64, until: NowMs, ctx: &mut Ctx) {
-        let Some(e) = st.entries.get_mut(&key) else { return };
+        let Some(e) = st.entries.get(&key) else { return };
         if e.fill != token {
-            if let Some(Stale::Fill { class, slot, .. }) = e.take_stale(|x| matches!(*x, Stale::Fill { token: t, .. } if t == token)) {
+            let before = self.facets_of(st, key);
+            let taken = st.entries.get_mut(&key).and_then(|e| e.take_stale(|x| matches!(*x, Stale::Fill { token: t, .. } if t == token)));
+            if let Some(Stale::Fill { class, slot, .. }) = taken {
+                self.sync(st, s, key, before, ctx);
                 self.free(Deferred { class, disk: None, slot, until });
                 self.maybe_remove(st, s, key, ctx);
             }
@@ -1228,11 +1233,13 @@ impl ShardedIndex {
     /// or retired. False when there is none.
     fn end_stale_fill(&self, st: &mut ShardState, s: usize, key: BlockKey, slot: SlotRef, retire: bool, ctx: &mut Ctx) -> bool {
         let Some(cls) = self.class_index(slot.class) else { return false };
+        let before = self.facets_of(st, key);
         let Some(e) = st.entries.get_mut(&key) else { return false };
         let pick = |x: &Stale| matches!(*x, Stale::Fill { token, class, slot: sl, generation } if is_daemon(token) && class == cls && sl == slot.slot && generation == slot.generation);
         if e.take_stale(pick).is_none() {
             return false;
         }
+        self.sync(st, s, key, before, ctx);
         if retire {
             self.classes[cls as usize].retired.fetch_add(1, Ordering::Relaxed);
         } else {

@@ -92,6 +92,7 @@ pub fn run_all(make: Factory<'_>) {
     promotions_overtaken_by_a_new_life_settle_only_themselves(make);
     abandoned_reservations_are_quarantined(make);
     stuck_promotions_retire_their_host_slots(make);
+    a_block_stays_while_an_earlier_filler_owns_a_slot(make);
 }
 
 pub fn leases_pin_ready_and_pending_blocks(make: Factory<'_>) {
@@ -657,4 +658,22 @@ pub fn stuck_promotions_retire_their_host_slots(make: Factory<'_>) {
             assert!(s.slot != p[0].host.slot && s.slot != p[1].host.slot, "a retired slot was handed out");
         }
     }
+}
+
+/// A block stored again while the puller of its earlier life still writes
+/// is not evicted until that puller reports (its entry carries the
+/// puller's slot).
+pub fn a_block_stays_while_an_earlier_filler_owns_a_slot(make: Factory<'_>) {
+    let idx = make(config(2, 0));
+    store(&*idx, S1, 1, &chain(1, 0), 0);
+    let old = idx.begin_fills(C, &[(BlockKey(2), BlockKey(1))], None, 1).unwrap()[0].unwrap();
+    idx.drop_copy(BlockKey(1), CopyTier::Host, 2);
+    assert_eq!(store(&*idx, S1, 2, &[(BlockKey(2), BlockKey::NONE)], 3), vec![BlockKey(2)]);
+    let r = idx.reserve(S1, ReservationId(3), C, &chain(1, 10), None, 1000, 4).unwrap();
+    assert_eq!(r, vec![ReserveSlot::Full], "both slots are taken: the block and the earlier puller's");
+    idx.abort_reservation(S1, ReservationId(3)).unwrap();
+    assert!(!idx.finish_fill(BlockKey(2), old, BlockKey(1), true, 5).published);
+    assert_eq!(idx.held_prefix(&[BlockKey(2)]), 1);
+    let r = idx.reserve(S1, ReservationId(4), C, &chain(1, 10), None, 1000, 6).unwrap();
+    assert!(matches!(r[0], ReserveSlot::Reserved(_)), "the puller's slot is free again: {r:?}");
 }

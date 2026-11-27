@@ -490,6 +490,7 @@ impl Inner {
     fn evictable_host(&self, key: &BlockKey, e: &Entry, now: NowMs) -> bool {
         e.host.is_some_and(|h| h.ready)
             && e.filler.is_none()
+            && e.stale.is_empty()
             && e.pins == 0
             && e.soft_until <= now
             && !e.doomed
@@ -498,6 +499,7 @@ impl Inner {
 
     fn evictable_disk(&self, key: &BlockKey, e: &Entry, now: NowMs) -> bool {
         e.disk.is_some_and(|d| d.ready)
+            && e.stale.is_empty()
             && e.pins == 0
             && e.soft_until <= now
             && !e.doomed
@@ -824,7 +826,7 @@ impl BlockIndex for ReferenceIndex {
                 return FillOutcome::default();
             }
             let filler = Filler::Daemon(slot);
-            if !(e.filler == Some(filler) && !e.promoting) {
+            if e.filler != Some(filler) || e.promoting {
                 return FillOutcome::default();
             }
             if !ok {
