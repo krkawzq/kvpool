@@ -18,7 +18,8 @@ default = []
 nixl = []
 
 [dependencies]
-kvpool-core.workspace = true
+# `reference` provides the index `node::default_index` constructs.
+kvpool-core = { workspace = true, features = ["reference"] }
 kvpool-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -27,6 +28,8 @@ io-uring.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
