@@ -265,6 +265,11 @@ def test_blocks_whose_lease_ended_during_the_load_are_void(daemon: FakeDaemon, s
     if loss == "disconnect":
         daemon.cmd("kill")
         assert wait_for(lambda: daemon.stats()["leases"] == 0)
+        # The session learns of the loss once it reads the closed connection.
+        r = m._state(ctx)
+        assert r is not None
+        lease = next(iter(r.loads.values())).lease
+        assert wait_for(lambda: lease.state is None or lease.state.lost is not None)
     elif loss == "ttl":
         clock.t += settings.lease_ttl_ms / 1e3 + 1
     else:
