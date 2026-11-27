@@ -74,8 +74,11 @@ pub trait LocalPool: Send + Sync {
     /// Checks a slot filled by a pull: header magic, fingerprint, key and
     /// data CRC. Returns the canonical parent from the header.
     fn verify_slot(&self, slot: SlotRef, key: BlockKey) -> Option<BlockKey>;
-    /// Admits `blocks` incoming remote fills, or `None` when the fill budget
-    /// is exhausted (the caller answers `busy` / counts a rejection).
+    /// Admits up to `blocks` incoming remote fills: the permit covers the
+    /// leading `permit.blocks()` (at least 1, at most `blocks`) of them, as
+    /// much as the fill budget has left, so a run longer than the budget is
+    /// pulled in parts. `None` when the budget is exhausted (the caller
+    /// answers `busy` / counts a rejection).
     fn admit_fill(&self, blocks: usize) -> Option<Box<dyn FillPermit>>;
     /// Called after C2 finished fills with `BlockIndex::finish_fill` (or
     /// retired them with `BlockIndex::retire_fill`), so C1 can push lease
@@ -169,6 +172,9 @@ pub struct PullStarted {
     /// with `BlockIndex::begin_fills` and queued for transfer).
     pub started: u32,
     pub eta_ms: u32,
+    /// Non-zero when the fill budget cut the run after `started` blocks:
+    /// the rest may be admitted after about this many milliseconds.
+    pub busy_retry_ms: u32,
 }
 
 /// Network counters for `NodeStats` and the stats reply.

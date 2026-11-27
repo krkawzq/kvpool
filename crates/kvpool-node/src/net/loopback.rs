@@ -29,6 +29,8 @@ pub struct Faults {
     pub fail_release: AtomicBool,
     /// `connect` (loading a peer's metadata) fails.
     pub fail_connect: AtomicBool,
+    /// Opening the rail's device at start-up fails.
+    pub fail_init: AtomicBool,
     /// The next `n` reads flip one data byte of their destination.
     pub corrupt_next: AtomicU32,
     /// `post` sleeps this long first (a slow transfer).

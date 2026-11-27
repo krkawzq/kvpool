@@ -196,6 +196,36 @@ fn busy_backs_off_the_group_only() {
 }
 
 #[test]
+fn a_fill_refused_for_budget_cuts_the_group_queries_before_that_key() {
+    let d = FakeDaemon::start(sock("fillbusy"), schema(), 64);
+    let k = keys(10, 6);
+    d.state().put(&k[..4]);
+    let s = connect(&d);
+    d.state().fill_busy.insert(8, 300);
+    let p = s.query(8, &k, &QueryOptions::default());
+    assert_eq!((p.ready, p.pending, p.busy_retry_ms, p.status.clone()), (4, 0, 300, CallStatus::Ok));
+    d.state().fill_busy.clear();
+    let p = s.query(8, &k, &QueryOptions::default());
+    assert_eq!(d.state().query_lens.last(), Some(&4), "cut before the refused key");
+    assert!(p.status.is_ok() && p.ready == 4 && p.busy_retry_ms > 0 && p.busy_retry_ms <= 300, "{p:?}");
+    assert_eq!(s.query(8, &k[..3], &QueryOptions::default()).busy_retry_ms, 0, "a prefix ending before the key is not cut");
+    assert_eq!(d.state().query_lens.last(), Some(&3));
+    let batches = d.state().batches;
+    let p = s.query(8, &k[4..], &QueryOptions::default());
+    assert!(matches!(p.status, CallStatus::Busy { retry_after_ms } if retry_after_ms <= 300), "{p:?}");
+    assert_eq!(d.state().batches, batches, "a query starting at the refused key is not sent");
+    let p = s.query(8, &k, &QueryOptions { prefetch: false, ..QueryOptions::default() });
+    assert_eq!((p.ready, p.busy_retry_ms, d.state().query_lens.last().copied()), (4, 0, Some(10)), "queries without prefetch start no fill and are not cut");
+    assert_eq!(s.query(9, &keys(4, 60), &QueryOptions::default()).busy_retry_ms, 0, "other groups are unaffected");
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(s.query(8, &k, &QueryOptions::default()).busy_retry_ms, 0);
+    assert_eq!(d.state().query_lens.last(), Some(&10), "the back-off ended");
+    let m = s.metrics();
+    assert_eq!(m["kvpool_sdk_query_cuts_total"], 2.0);
+    assert_eq!(m["kvpool_sdk_busy_total{op=\"query\"}"], 2.0, "the daemon's signal and the unsent query");
+}
+
+#[test]
 fn overloaded_slows_the_whole_session() {
     let d = FakeDaemon::start(sock("overload"), schema(), 64);
     let s = connect(&d);
@@ -810,7 +840,7 @@ mod capi_tests {
             let fresh: Vec<kvpool_key_t> = keys(2, 21).iter().map(|&x| x.into()).collect();
             let fp: Vec<kvpool_key_t> = parents(&keys(2, 21)).iter().map(|&x| x.into()).collect();
             let mut rslots = [7i64; 2];
-            let mut r = kvpool_reservation_t { status: kvpool_status_t::KVPOOL_OK, id: 0, epoch: 0, slots: rslots.as_mut_ptr() };
+            let mut r = kvpool_reservation_t { status: kvpool_status_t::KVPOOL_OK, id: 0, epoch: 0, slots: rslots.as_mut_ptr(), present: 0, full: 0 };
             assert_eq!(kvpool_session_reserve(s, 8, fresh.as_ptr(), fp.as_ptr(), 2, 0, 0, &mut r), kvpool_status_t::KVPOOL_OK);
             assert_eq!(r.status, kvpool_status_t::KVPOOL_OK);
             assert!(rslots.iter().all(|&x| x >= 4));

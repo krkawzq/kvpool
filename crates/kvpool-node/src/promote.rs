@@ -123,9 +123,11 @@ impl PromoteAdmission {
 
     /// Counts a request for each of `candidates` (disk-only blocks in chain
     /// order) and returns how many leading ones may be promoted at
-    /// `host_usage`; that many units of the in-flight budget are taken and
-    /// must be given back as promotions finish (or are not started).
-    pub fn admit(&self, candidates: &[BlockKey], host_usage: f32) -> usize {
+    /// `host_usage`, and how many of those the policy wanted but the
+    /// in-flight budget could not cover. The granted units of the budget
+    /// are taken and must be given back as promotions finish (or are not
+    /// started).
+    pub fn admit(&self, candidates: &[BlockKey], host_usage: f32) -> Admitted {
         for &k in candidates {
             self.sketch.record(k);
         }
@@ -134,8 +136,22 @@ impl PromoteAdmission {
         } else {
             candidates.iter().take_while(|&&k| self.sketch.estimate(k) >= self.cfg.min_frequency).count()
         };
-        self.budget.take_up_to(wanted)
+        let granted = self.budget.take_up_to(wanted);
+        Admitted { granted, over_budget: wanted - granted }
     }
+
+    /// Blocks whose promotion holds budget now.
+    pub fn in_flight(&self) -> usize {
+        (self.cfg.inflight_blocks as i64 - self.budget.available()).max(0) as usize
+    }
+}
+
+/// Answer of [`PromoteAdmission::admit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Admitted {
+    pub granted: usize,
+    /// Wanted by the policy, refused for lack of in-flight budget.
+    pub over_budget: usize,
 }
 
 /// Promotions grouped for submission: blocks per device job.
@@ -262,18 +278,22 @@ mod tests {
         PromoteConfig { inflight_blocks: 10, free_watermark: 0.8, min_frequency: 2, sketch_width: 1024 }
     }
 
+    fn adm(granted: usize, over_budget: usize) -> Admitted {
+        Admitted { granted, over_budget }
+    }
+
     #[test]
     fn cold_blocks_wait_for_a_second_request_under_pressure() {
         let a = PromoteAdmission::new(cfg());
         let keys: Vec<BlockKey> = (1..=4).map(BlockKey).collect();
-        assert_eq!(a.admit(&keys[..2], 0.5), 2, "room left: everything is admitted");
+        assert_eq!(a.admit(&keys[..2], 0.5), adm(2, 0), "room left: everything is admitted");
         a.budget.give(2);
-        assert_eq!(a.admit(&keys[2..], 0.95), 0, "first request under pressure");
-        assert_eq!(a.admit(&keys[2..], 0.95), 2, "second request");
+        assert_eq!(a.admit(&keys[2..], 0.95), adm(0, 0), "first request under pressure: cold, not over budget");
+        assert_eq!(a.admit(&keys[2..], 0.95), adm(2, 0), "second request");
         a.budget.give(2);
         // Key 9 is new: admission stops at the first refusal.
         let mixed = [keys[2], BlockKey(9), keys[3]];
-        assert_eq!(a.admit(&mixed, 0.95), 1);
+        assert_eq!(a.admit(&mixed, 0.95), adm(1, 0));
         a.budget.give(1);
     }
 
@@ -281,10 +301,11 @@ mod tests {
     fn the_budget_bounds_promotions_in_flight() {
         let a = PromoteAdmission::new(cfg());
         let keys: Vec<BlockKey> = (1..=30).map(BlockKey).collect();
-        assert_eq!(a.admit(&keys, 0.0), 10);
-        assert_eq!(a.admit(&keys, 0.0), 0);
+        assert_eq!(a.admit(&keys, 0.0), adm(10, 20));
+        assert_eq!(a.in_flight(), 10);
+        assert_eq!(a.admit(&keys, 0.0), adm(0, 30), "an exhausted budget refuses what the policy wants");
         a.budget.give(3);
-        assert_eq!(a.admit(&keys, 0.0), 3);
+        assert_eq!(a.admit(&keys, 0.0), adm(3, 27));
         assert!(!a.budget.take(1));
         a.budget.give(5);
         assert!(a.budget.take(5) && !a.budget.take(1));

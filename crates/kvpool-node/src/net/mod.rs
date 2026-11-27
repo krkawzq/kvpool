@@ -127,9 +127,28 @@ pub(crate) fn join(h: std::thread::JoinHandle<()>) {
 pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<Arc<NetPlane>> {
     let cfg = normalized(cfg);
     let node = local.node_name().to_string();
-    let backends = backends(&node, &cfg.rails)?;
-    register(&local, &backends)?;
-    let rail_info = backends.iter().map(|b| Ok(RailInfo { device: b.device().to_string(), metadata: b.metadata()? })).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut backends = backends(&node, &cfg.rails);
+    register(&local, &mut backends);
+    let mut rail_info = Vec::with_capacity(backends.len());
+    for (i, (b, dead)) in backends.iter_mut().enumerate() {
+        let metadata = if *dead {
+            Vec::new()
+        } else {
+            match b.metadata() {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(rail = b.device(), index = i, error = %format!("{e:#}"), "rail has no metadata; it stays down");
+                    *b = Arc::new(rails::DeadRail { device: b.device().to_string() });
+                    *dead = true;
+                    Vec::new()
+                }
+            }
+        };
+        rail_info.push(RailInfo { device: b.device().to_string(), metadata });
+    }
+    if !backends.is_empty() && backends.iter().all(|(_, dead)| *dead) {
+        anyhow::bail!("no RDMA rail of {:?} came up", cfg.rails);
+    }
     let rails = Arc::new(rails::RailSet::start(backends, cfg.queue_depth)?);
     let counters = Arc::new(stats::NetCounters::default());
     let health = Arc::new(PeerHealth::new(cfg.peer_backoff_ms.0, cfg.peer_backoff_ms.1));
@@ -172,39 +191,57 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
     Ok(plane)
 }
 
-fn backends(node: &str, names: &[String]) -> anyhow::Result<Vec<Arc<dyn rails::RailBackend>>> {
-    let mut out: Vec<Arc<dyn rails::RailBackend>> = Vec::new();
+/// One backend per configured rail, with whether it failed to open. A rail
+/// that cannot be opened is logged and left down (a [`rails::DeadRail`]);
+/// the daemon runs on the others.
+fn backends(node: &str, names: &[String]) -> Vec<(Arc<dyn rails::RailBackend>, bool)> {
+    let mut out: Vec<(Arc<dyn rails::RailBackend>, bool)> = Vec::new();
     for (i, dev) in names.iter().enumerate() {
-        if dev.starts_with("loopback") {
-            out.push(Arc::new(loopback::Loopback::new(node, i, dev)));
-            continue;
+        match open_rail(node, i, dev) {
+            Ok(b) => out.push((b, false)),
+            Err(e) => {
+                tracing::warn!(rail = dev.as_str(), index = i, error = %format!("{e:#}"), "rail did not come up; it stays down");
+                out.push((Arc::new(rails::DeadRail { device: dev.clone() }), true));
+            }
         }
-        #[cfg(feature = "nixl")]
-        {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-            let name = format!("{node}-{}-{stamp}-r{i}", std::process::id());
-            out.push(Arc::new(nixl::NixlRail::new(&name, dev).with_context(|| format!("NIXL agent on {dev}"))?));
-        }
-        #[cfg(not(feature = "nixl"))]
-        anyhow::bail!("rail {dev} needs kvpool-node built with the `nixl` feature");
     }
-    Ok(out)
+    out
 }
 
-/// Registers every host segment on every rail, rails in parallel (pinning
-/// a large pool per NIC takes seconds).
-fn register(local: &Arc<dyn LocalPool>, backends: &[Arc<dyn rails::RailBackend>]) -> anyhow::Result<()> {
-    if backends.is_empty() {
-        return Ok(());
+fn open_rail(node: &str, i: usize, dev: &str) -> anyhow::Result<Arc<dyn rails::RailBackend>> {
+    if dev.starts_with("loopback") {
+        anyhow::ensure!(!loopback::faults(node, i).fail_init.load(Ordering::Relaxed), "injected device failure");
+        return Ok(Arc::new(loopback::Loopback::new(node, i, dev)));
+    }
+    #[cfg(feature = "nixl")]
+    {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let name = format!("{node}-{}-{stamp}-r{i}", std::process::id());
+        Ok(Arc::new(nixl::NixlRail::new(&name, dev).with_context(|| format!("NIXL agent on {dev}"))?))
+    }
+    #[cfg(not(feature = "nixl"))]
+    anyhow::bail!("rail {dev} needs kvpool-node built with the `nixl` feature")
+}
+
+/// Registers every host segment on every rail that came up, rails in
+/// parallel (pinning a large pool per NIC takes seconds). A rail whose
+/// registration fails is left down.
+fn register(local: &Arc<dyn LocalPool>, backends: &mut [(Arc<dyn rails::RailBackend>, bool)]) {
+    if backends.iter().all(|(_, dead)| *dead) {
+        return;
     }
     let segments = local.host_segments();
     let t = std::time::Instant::now();
-    std::thread::scope(|s| {
+    let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
         let handles: Vec<_> = backends
             .iter()
-            .map(|b| {
+            .map(|(b, dead)| {
                 let segments = &segments;
+                let dead = *dead;
                 s.spawn(move || -> anyhow::Result<()> {
+                    if dead {
+                        return Ok(());
+                    }
                     for seg in segments {
                         // SAFETY: host segments are mapped for the daemon's
                         // lifetime, which outlives the rails.
@@ -214,10 +251,16 @@ fn register(local: &Arc<dyn LocalPool>, backends: &[Arc<dyn rails::RailBackend>]
                 })
             })
             .collect();
-        handles.into_iter().try_for_each(|h| h.join().map_err(|_| anyhow::anyhow!("rail registration panicked"))?)
-    })?;
-    tracing::info!(rails = backends.len(), segments = segments.len(), secs = t.elapsed().as_secs_f64(), "host pool registered on every rail");
-    Ok(())
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("rail registration panicked")))).collect()
+    });
+    for (i, ((b, dead), r)) in backends.iter_mut().zip(results).enumerate() {
+        if let Err(e) = r {
+            tracing::warn!(rail = b.device(), index = i, error = %format!("{e:#}"), "rail registration failed; it stays down");
+            *b = Arc::new(rails::DeadRail { device: b.device().to_string() });
+            *dead = true;
+        }
+    }
+    tracing::info!(rails = backends.iter().filter(|(_, d)| !*d).count(), segments = segments.len(), secs = t.elapsed().as_secs_f64(), "host pool registered on the rails");
 }
 
 fn maintenance(plane: Weak<NetPlane>) {
@@ -277,7 +320,7 @@ impl NetPlane {
         let mut out = Vec::new();
         self.counters.export(&mut out);
         for (r, up) in self.rails.iter().zip(self.rails_up()) {
-            out.push((format!("kvpool_daemon_rail_up{{rail=\"{}\"}}", r.device()), up as u8 as f64));
+            out.push((format!("kvpool_daemon_rail_up{{index=\"{}\",rail=\"{}\"}}", r.index, r.device()), up as u8 as f64));
         }
         let health = self.dir.health();
         for (addr, up) in self.peers_up() {

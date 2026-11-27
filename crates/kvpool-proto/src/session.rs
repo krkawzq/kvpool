@@ -125,6 +125,13 @@ pub struct PrefixState {
     /// Where `ready + pending` keys come from (`host` = ready, the others
     /// are the sources of pending fills).
     pub tiers: TierCounts,
+    /// Non-zero when a prefetching query stopped at a key whose fill
+    /// (promotion or remote pull) was refused because the fill budget was
+    /// exhausted: the keys after `ready + pending` may become reachable,
+    /// so the client backs off that many milliseconds before querying them
+    /// again. `ready` and `pending` keep their meaning.
+    #[serde(default)]
+    pub busy_retry_ms: u32,
 }
 
 /// A lease: `slots` are the host slots of the `ready` leading keys; the next

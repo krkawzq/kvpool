@@ -120,6 +120,8 @@ pub struct Metrics {
     pub writeback_bytes: AtomicU64,
     pub lease_expired: AtomicU64,
     pub reservation_expired: AtomicU64,
+    /// Prefetching queries answered with `busy_retry_ms`.
+    pub query_busy: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -138,6 +140,7 @@ impl Default for Metrics {
             writeback_bytes: AtomicU64::new(0),
             lease_expired: AtomicU64::new(0),
             reservation_expired: AtomicU64::new(0),
+            query_busy: AtomicU64::new(0),
         }
     }
 }

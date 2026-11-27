@@ -8,7 +8,14 @@
 //! stripes over the others. A release failure leaves the DMA state of the
 //! request unknown: the request is leaked, the job reports
 //! [`RailResult::Poisoned`] so its destination slots are never reused, and
-//! the rail is taken out of service for good. Nothing aborts the daemon.
+//! the rail is taken out of service for good. Nothing aborts the daemon: a
+//! rail whose device cannot be opened or registered at start-up is a
+//! [`DeadRail`], out of service from the start, while the others run.
+//!
+//! Each rail keeps an estimate of its bandwidth and the bytes queued on it,
+//! from which pullers size the deadline of a request: a stuck rail is
+//! detected in a few times the expected transfer time, not at a fixed
+//! fraction of the read lease.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -92,6 +99,48 @@ pub(crate) struct RailCounters {
     pub bytes: AtomicU64,
     pub ops: AtomicU64,
     pub failures: AtomicU64,
+    /// Bytes of jobs submitted and not finished yet.
+    pub queued_bytes: AtomicU64,
+    /// Measured bandwidth (EWMA over finished requests, bytes per ms; 0
+    /// until the first one).
+    pub bytes_per_ms: AtomicU64,
+}
+
+/// Bandwidth assumed for a rail before its first request finished.
+const PRIOR_BYTES_PER_MS: u64 = 1_000_000;
+/// A request may take this many times its expected time...
+const TIMEOUT_FACTOR: u64 = 4;
+/// ...plus this much, and never less than the floor.
+const TIMEOUT_SLACK_MS: u64 = 10;
+const TIMEOUT_FLOOR_MS: u64 = 20;
+
+/// A rail that failed to come up; every job on it fails at once.
+pub(crate) struct DeadRail {
+    pub device: String,
+}
+
+impl RailBackend for DeadRail {
+    fn device(&self) -> &str {
+        &self.device
+    }
+
+    unsafe fn register(&self, _base: *mut u8, _len: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn metadata(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn connect(&self, _metadata: &[u8]) -> anyhow::Result<RemoteId> {
+        anyhow::bail!("rail {} did not come up", self.device)
+    }
+
+    fn disconnect(&self, _remote: &RemoteId) {}
+
+    unsafe fn post(&self, _remote: &RemoteId, _ops: &[ReadOp]) -> anyhow::Result<Box<dyn Xfer>> {
+        anyhow::bail!("rail {} did not come up", self.device)
+    }
 }
 
 pub(crate) struct Rail {
@@ -108,6 +157,19 @@ impl Rail {
         !self.poisoned.load(Ordering::Acquire) && self.jobs.lock().is_some()
     }
 
+    /// When a request of `bytes` submitted now should have finished: the
+    /// bytes queued ahead of it plus its own at the rail's bandwidth,
+    /// times a margin, within [floor, `cap`].
+    pub fn deadline(&self, bytes: u64, cap: Instant) -> Instant {
+        let bw = match self.counters.bytes_per_ms.load(Ordering::Relaxed) {
+            0 => PRIOR_BYTES_PER_MS,
+            b => b,
+        };
+        let ahead = self.counters.queued_bytes.load(Ordering::Relaxed);
+        let ms = ((ahead + bytes) / bw.max(1)).saturating_mul(TIMEOUT_FACTOR).saturating_add(TIMEOUT_SLACK_MS).max(TIMEOUT_FLOOR_MS);
+        (Instant::now() + Duration::from_millis(ms)).min(cap)
+    }
+
     pub fn device(&self) -> &str {
         self.backend.device()
     }
@@ -120,16 +182,18 @@ pub(crate) struct RailSet {
 }
 
 impl RailSet {
-    pub fn start(backends: Vec<Arc<dyn RailBackend>>, queue_depth: usize) -> anyhow::Result<RailSet> {
+    /// Starts a worker per backend; rails marked `dead` are out of service
+    /// from the start.
+    pub fn start(backends: Vec<(Arc<dyn RailBackend>, bool)>, queue_depth: usize) -> anyhow::Result<RailSet> {
         let mut rails = Vec::with_capacity(backends.len());
-        for (index, backend) in backends.into_iter().enumerate() {
+        for (index, (backend, dead)) in backends.into_iter().enumerate() {
             let (tx, rx) = crossbeam_channel::bounded(queue_depth.max(1));
             let rail = Arc::new(Rail {
                 index,
                 backend,
                 jobs: Mutex::new(Some(tx)),
                 thread: Mutex::new(None),
-                poisoned: AtomicBool::new(false),
+                poisoned: AtomicBool::new(dead),
                 counters: RailCounters::default(),
             });
             let worker = rail.clone();
@@ -163,7 +227,10 @@ impl RailSet {
         let tx = rail.jobs.lock().clone();
         match tx {
             Some(tx) if !rail.poisoned.load(Ordering::Acquire) => {
+                let bytes: u64 = job.ops.iter().map(|o| o.len).sum();
+                rail.counters.queued_bytes.fetch_add(bytes, Ordering::Relaxed);
                 if let Err(e) = tx.send(job) {
+                    rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
                     let job = e.into_inner();
                     let _ = job.done.send((job.tag, RailResult::Failed(format!("rail {} stopped", rail.device()))));
                 }
@@ -191,6 +258,7 @@ impl RailSet {
 struct Active {
     xfer: Box<dyn Xfer>,
     deadline: Instant,
+    started: Instant,
     bytes: u64,
     done: Sender<(usize, RailResult)>,
     tag: usize,
@@ -247,17 +315,19 @@ fn serve(rail: Arc<Rail>, jobs: Receiver<RailJob>) {
 }
 
 fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
+    let bytes = job.ops.iter().map(|o| o.len).sum();
     if rail.poisoned.load(Ordering::Acquire) {
+        rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
         let _ = job.done.send((job.tag, RailResult::Failed(format!("rail {} is out of service", rail.device()))));
         return;
     }
-    let bytes = job.ops.iter().map(|o| o.len).sum();
     // SAFETY: the puller keeps the destination fills and the source read
     // lease until the completion for this job is sent, which happens only
     // after the request has been released.
     match unsafe { rail.backend.post(&job.remote, &job.ops) } {
-        Ok(xfer) => active.push(Active { xfer, deadline: job.deadline, bytes, done: job.done, tag: job.tag }),
+        Ok(xfer) => active.push(Active { xfer, deadline: job.deadline, started: Instant::now(), bytes, done: job.done, tag: job.tag }),
         Err(e) => {
+            rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
             rail.counters.failures.fetch_add(1, Ordering::Relaxed);
             let _ = job.done.send((job.tag, RailResult::Failed(format!("post on {}: {e:#}", rail.device()))));
         }
@@ -265,6 +335,8 @@ fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
 }
 
 fn finish(rail: &Rail, a: Active, result: Result<(), String>) {
+    rail.counters.queued_bytes.fetch_sub(a.bytes, Ordering::Relaxed);
+    let took_ms = a.started.elapsed().as_secs_f64() * 1e3;
     let released = a.xfer.release();
     let outcome = match (result, released) {
         (_, Err(e)) => {
@@ -275,6 +347,11 @@ fn finish(rail: &Rail, a: Active, result: Result<(), String>) {
         (Ok(()), Ok(())) => {
             rail.counters.bytes.fetch_add(a.bytes, Ordering::Relaxed);
             rail.counters.ops.fetch_add(1, Ordering::Relaxed);
+            // Small requests say little about bandwidth (fixed costs).
+            if a.bytes >= 1 << 20 {
+                let sample = (a.bytes as f64 / took_ms.max(0.001)) as u64;
+                let _ = rail.counters.bytes_per_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(if old == 0 { sample } else { old / 4 * 3 + sample / 4 }.max(1)));
+            }
             RailResult::Done
         }
         (Err(e), Ok(())) => {

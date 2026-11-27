@@ -97,6 +97,11 @@ pub struct DaemonState {
     pub reply_delay: Duration,
     /// Groups answering `busy { retry_after_ms }` to query/acquire/reserve.
     pub busy: HashMap<u32, u32>,
+    /// Groups whose prefetching queries report `busy_retry_ms` (fills past
+    /// the prefix refused for budget).
+    pub fill_busy: HashMap<u32, u32>,
+    /// Key count of every query received.
+    pub query_lens: Vec<usize>,
     pub overloaded: Option<u32>,
     /// Hello answered with this error (and the connection closed).
     pub hello_error: Option<WireError>,
@@ -172,6 +177,7 @@ impl DaemonState {
         match op {
             Op::Query { group, keys, prefetch, notify } => {
                 self.count("query");
+                self.query_lens.push(keys.len());
                 if let Some(e) = self.admission(group) {
                     return OpResult::Error(e);
                 }
@@ -180,7 +186,11 @@ impl DaemonState {
                     self.query_waiters.push((sid, notify));
                 }
                 let tiers = TierCounts { host: ready, remote: pending, ..TierCounts::default() };
-                OpResult::Prefix(PrefixState { ready, pending, eta_ms: if pending > 0 { 5 } else { 0 }, tiers })
+                let busy_retry_ms = match self.fill_busy.get(&group) {
+                    Some(&r) if prefetch && ((ready + pending) as usize) < keys.len() => r,
+                    _ => 0,
+                };
+                OpResult::Prefix(PrefixState { ready, pending, eta_ms: if pending > 0 { 5 } else { 0 }, tiers, busy_retry_ms })
             }
             Op::Acquire { group, lease, keys, ttl_ms, notify } => {
                 self.count("acquire");
@@ -333,6 +343,8 @@ impl FakeDaemon {
             hellos: 0,
             reply_delay: Duration::ZERO,
             busy: HashMap::new(),
+            fill_busy: HashMap::new(),
+            query_lens: Vec::new(),
             overloaded: None,
             hello_error: None,
             hello_silent: false,

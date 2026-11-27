@@ -646,7 +646,7 @@ fn a_query_on_another_node_pulls_the_blocks_over_rdma() {
     assert_eq!(sb.get("kvpool_daemon_fills_total{origin=\"query\",result=\"ok\"}").copied(), Some(keys.len() as f64));
     let sa = da.stats();
     assert!(sa["kvpool_daemon_rdma_granted_bytes_total"] >= pulled && sa["kvpool_daemon_rdma_read_bytes_total"] >= pulled, "{sa:?}");
-    assert!(db.scrape().contains("kvpool_daemon_rail_up{node=\"nb\",rail=\"ucx\"} 1"));
+    assert!(db.scrape().contains("kvpool_daemon_rail_up{node=\"nb\",index=\"0\",rail=\"ucx\"} 1"));
     drop((wa, pa, wb, pb));
     db.stop();
     da.stop();

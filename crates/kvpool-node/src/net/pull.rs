@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -37,6 +37,10 @@ use crate::iface::{FillPermit, LocalPool, PullOrigin, PullRequest, PullStarted};
 
 /// Bandwidth assumed for ETAs before the first pull completes (10 GB/s).
 const DEFAULT_BYTES_PER_MS: u64 = 10_000_000;
+/// Threads a round's data CRC checks are spread over at most, and the
+/// fewest blocks worth a thread of their own.
+const VERIFY_THREADS: usize = 16;
+const VERIFY_MIN_BLOCKS: usize = 16;
 
 pub(crate) struct PullSettings {
     pub node: String,
@@ -319,11 +323,14 @@ impl Puller {
         }
         let Some(mut permit) = self.local.admit_fill(n) else {
             self.counters.fill(req.origin, FillResult::Rejected, n);
-            return Err(WireError::Busy { retry_after_ms: 5 });
+            return Err(WireError::Busy { retry_after_ms: self.busy_retry_ms() });
         };
+        // The budget may cover only a leading part of the run; the rest is
+        // refused now and left to a later query or gather.
+        let admitted = permit.blocks().clamp(1, n);
         let index = self.local.index();
         let now = self.local.now_ms();
-        let slots = index.begin_fills(req.class, &req.blocks, req.numa, now)?;
+        let slots = index.begin_fills(req.class, &req.blocks[..admitted], req.numa, now)?;
         let lead = slots.iter().take_while(|s| s.is_some()).count();
         // Fills after a gap are not part of the leading run; give them back.
         let mut undone = Vec::new();
@@ -337,10 +344,11 @@ impl Puller {
             self.local.fills_done(undone);
         }
         self.counters.fill(req.origin, FillResult::Rejected, n - lead);
+        let busy_retry_ms = if lead == admitted && admitted < n { self.busy_retry_ms() } else { 0 };
         if lead == 0 {
-            return Ok(PullStarted::default());
+            return Ok(PullStarted { busy_retry_ms, ..Default::default() });
         }
-        permit.shrink(n - lead);
+        permit.shrink(permit.blocks() - lead);
         let fills: Vec<Fill> = (0..lead).map(|i| Fill { key: req.blocks[i].0, parent: req.blocks[i].1, slot: slots[i].unwrap() }).collect();
         let bytes = lead as u64 * slot_bytes;
         let job = PullJob { addr: req.addr, origin: req.origin, fills, permit, bytes, slot_bytes };
@@ -359,7 +367,15 @@ impl Puller {
         }
         let bw = self.bytes_per_ms.load(Ordering::Relaxed).max(1);
         let eta_ms = (1 + (ahead + bytes) / bw).min(u32::MAX as u64) as u32;
-        Ok(PullStarted { started: lead as u32, eta_ms })
+        Ok(PullStarted { started: lead as u32, eta_ms, busy_retry_ms })
+    }
+
+    /// When fill budget is likely to be free again: the time the queued
+    /// pulls (which hold it) need at the measured bandwidth, within
+    /// [5 ms, 1 s].
+    fn busy_retry_ms(&self) -> u32 {
+        let bw = self.bytes_per_ms.load(Ordering::Relaxed).max(1);
+        (1 + self.queued_bytes.load(Ordering::Acquire) / bw).clamp(5, 1_000) as u32
     }
 
     /// Undoes a job that was never queued.
@@ -610,10 +626,33 @@ impl Puller {
             link.info.lock().take();
         }
         // Reads must end well inside the lease, leaving time to re-read a
-        // failed rail's blocks and to release.
+        // failed rail's blocks and to release; each rail's request has its
+        // own, much shorter deadline from its expected transfer time.
         let ttl = Duration::from_millis(self.cfg.lease_ttl_ms as u64);
         let deadlines = [t1 + ttl / 2, t1 + ttl * 3 / 4];
-        let reads = if ops.is_empty() { Vec::new() } else { self.read_striped(link, info, rails, &ops, deadlines) };
+        // The data CRC of every block a rail read is checked on worker
+        // threads as soon as that rail finishes, in parallel with the other
+        // rails and with each other, while the lease still pins the source.
+        let parents: Vec<OnceLock<Option<BlockKey>>> = (0..ops.len()).map(|_| OnceLock::new()).collect();
+        let reads = if ops.is_empty() {
+            Vec::new()
+        } else {
+            let chunk = ops.len().div_ceil(VERIFY_THREADS).max(VERIFY_MIN_BLOCKS);
+            std::thread::scope(|scope| {
+                let (local, parents) = (&self.local, &parents);
+                let mut verify = |ids: &[usize]| {
+                    for part in ids.chunks(chunk) {
+                        let part = part.to_vec();
+                        scope.spawn(move || {
+                            for i in part {
+                                let _ = parents[i].set(local.verify_slot(fills[i].slot, fills[i].key));
+                            }
+                        });
+                    }
+                };
+                self.read_striped(link, info, rails, &ops, deadlines, &mut verify)
+            })
+        };
         let t2 = Instant::now();
         trace.1 += ms(t1, t2);
         let read_ok = reads.iter().filter(|r| **r == ReadState::Ok).count() as u64;
@@ -659,9 +698,9 @@ impl Puller {
                 ReadState::Poisoned => Block::Quarantined,
                 ReadState::Failed => Block::Failed(Scope::Rail),
                 ReadState::Ok if !intact => Block::Failed(Scope::Run),
-                ReadState::Ok => match self.local.verify_slot(fills[i].slot, fills[i].key) {
-                    Some(parent) => Block::Done(parent),
-                    None => Block::Failed(Scope::Key),
+                ReadState::Ok => match parents[i].get() {
+                    Some(Some(parent)) => Block::Done(*parent),
+                    _ => Block::Failed(Scope::Key),
                 },
             };
         }
@@ -672,20 +711,21 @@ impl Puller {
         Some(NextRound { granted: reads.len(), promoting: grant.promoting, retry_after_ms: grant.retry_after_ms })
     }
 
-    /// Reads `ops` striped round-robin over `rails` by `deadlines[0]`;
-    /// blocks of a rail that fails are read again once over the rails still
-    /// working, by `deadlines[1]`.
-    fn read_striped(&self, link: &PeerLink, info: &PeerInfo, mut rails: Vec<usize>, ops: &[ReadOp], deadlines: [Instant; 2]) -> Vec<ReadState> {
+    /// Reads `ops` over `rails`, each rail a contiguous range of them (so a
+    /// rail that fails cuts the run at its range, not every few blocks), by
+    /// `deadlines[0]`; blocks of a rail that fails are read again once over
+    /// the rails still working, by `deadlines[1]`. Each rail request has a
+    /// deadline from its size and the rail's bandwidth (see
+    /// `Rail::deadline`), capped by those. `verify` gets the blocks of each
+    /// rail request that succeeded, as it finishes.
+    fn read_striped(&self, link: &PeerLink, info: &PeerInfo, mut rails: Vec<usize>, ops: &[ReadOp], deadlines: [Instant; 2], verify: &mut dyn FnMut(&[usize])) -> Vec<ReadState> {
         let mut state = vec![ReadState::Failed; ops.len()];
         let mut pending: Vec<usize> = (0..ops.len()).collect();
         for deadline in deadlines {
             if pending.is_empty() || rails.is_empty() || Instant::now() >= deadline {
                 break;
             }
-            let mut per: Vec<Vec<usize>> = vec![Vec::new(); rails.len()];
-            for (k, &i) in pending.iter().enumerate() {
-                per[k % rails.len()].push(i);
-            }
+            let per: Vec<Vec<usize>> = contiguous(&pending, rails.len());
             let (tx, rx) = crossbeam_channel::unbounded();
             let mut submitted = 0;
             for (slot, ids) in per.iter().enumerate() {
@@ -694,7 +734,10 @@ impl Puller {
                 }
                 let r = rails[slot];
                 let remote = info.remote[r].clone().expect("usable rails are paired");
-                self.rails.submit(r, RailJob { remote, ops: ids.iter().map(|&i| ops[i]).collect(), deadline, done: tx.clone(), tag: slot });
+                let job_ops: Vec<ReadOp> = ids.iter().map(|&i| ops[i]).collect();
+                let bytes = job_ops.iter().map(|o| o.len).sum();
+                let due = self.rails.get(r).map_or(deadline, |rail| rail.deadline(bytes, deadline));
+                self.rails.submit(r, RailJob { remote, ops: job_ops, deadline: due, done: tx.clone(), tag: slot });
                 submitted += 1;
             }
             drop(tx);
@@ -709,6 +752,7 @@ impl Puller {
                         for &i in &per[slot] {
                             state[i] = ReadState::Ok;
                         }
+                        verify(&per[slot]);
                     }
                     RailResult::Failed(e) => {
                         link.rail_failed(r, self.rails.get(r).map_or("?", |x| x.device()), self.cfg.rail_backoff_ms, &e);
@@ -732,6 +776,21 @@ impl Puller {
         }
         state
     }
+}
+
+/// `ids` split into `n` contiguous ranges of nearly equal length (the
+/// first ones one longer), in order.
+pub(crate) fn contiguous(ids: &[usize], n: usize) -> Vec<Vec<usize>> {
+    let n = n.max(1);
+    let (base, extra) = (ids.len() / n, ids.len() % n);
+    let mut out = Vec::with_capacity(n);
+    let mut at = 0;
+    for k in 0..n {
+        let len = base + usize::from(k < extra);
+        out.push(ids[at..at + len].to_vec());
+        at += len;
+    }
+    out
 }
 
 fn ms(a: Instant, b: Instant) -> f64 {

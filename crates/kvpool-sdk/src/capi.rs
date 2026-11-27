@@ -371,6 +371,7 @@ pub struct kvpool_prefix_t {
     pub pending: u32,
     pub eta_ms: u32,
     pub tiers: kvpool_tiers_t,
+    pub busy_retry_ms: u32,
 }
 
 #[repr(C)]
@@ -390,6 +391,8 @@ pub struct kvpool_reservation_t {
     pub id: u64,
     pub epoch: u64,
     pub slots: *mut i64,
+    pub present: u32,
+    pub full: u32,
 }
 
 #[repr(C)]
@@ -520,6 +523,7 @@ pub unsafe extern "C" fn kvpool_session_query(
         pending: p.pending,
         eta_ms: p.eta_ms,
         tiers: kvpool_tiers_t { gpu: p.tiers.gpu, host: p.tiers.host, disk: p.tiers.disk, remote: p.tiers.remote },
+        busy_retry_ms: p.busy_retry_ms,
     };
     KVPOOL_OK
 }
@@ -615,6 +619,8 @@ pub unsafe extern "C" fn kvpool_session_reserve(
     out.status = call_status(&r.status);
     out.id = r.id.0;
     out.epoch = r.epoch.map_or(0, |e| e.0);
+    out.present = r.present;
+    out.full = r.full;
     for i in 0..n_keys {
         *out.slots.add(i) = r.slots.get(i).copied().flatten().map_or(-1, i64::from);
     }
@@ -1015,6 +1021,8 @@ pub mod engine {
         pub device: i32,
         pub cpus: *const u32,
         pub n_cpus: usize,
+        pub prefault: c_int,
+        pub prefault_bytes_per_sec: u64,
     }
 
     #[repr(C)]
@@ -1108,6 +1116,16 @@ pub mod engine {
             1 => ZeroCopy::Off,
             2 => ZeroCopy::Force,
             z => return Err(format!("unknown zero_copy mode {z}")),
+        };
+        cfg.prefault_write = match c.prefault {
+            0 => true,
+            1 => false,
+            p => return Err(format!("unknown prefault mode {p}")),
+        };
+        cfg.prefault_bytes_per_sec = match c.prefault_bytes_per_sec {
+            0 => kvpool_cuda::DEFAULT_PREFAULT_BYTES_PER_SEC,
+            u64::MAX => 0,
+            r => r,
         };
         Ok(cfg)
     }

@@ -175,6 +175,9 @@ typedef struct kvpool_prefix {
     uint32_t pending;
     uint32_t eta_ms;
     kvpool_tiers_t tiers;
+    /* Non-zero: fills past ready + pending were refused for budget; for this
+     * many ms the group's queries are cut before the refused key. */
+    uint32_t busy_retry_ms;
 } kvpool_prefix_t;
 
 /* deadline_us 0: the session default. */
@@ -204,6 +207,8 @@ typedef struct kvpool_reservation {
     uint64_t id;
     uint64_t epoch;
     int64_t *slots;       /* caller buffer of n_keys entries; -1 where nothing is reserved */
+    uint32_t present;     /* keys without a slot: already present or being written */
+    uint32_t full;        /* keys without a slot: no room */
 } kvpool_reservation_t;
 
 /* parents[i] is the parent key of keys[i] (the zero key for the first block
@@ -339,6 +344,11 @@ typedef struct kvpool_engine_config {
     int32_t device;              /* CUDA device; must equal layout->device; -1: layout->device */
     const uint32_t *cpus;        /* CPUs the copy threads are pinned to; NULL/0: the CPUs of numa */
     size_t n_cpus;
+    int prefault;                /* 0: make the pool's page tables writable in a background thread
+                                    without changing its contents (first stores then take no write
+                                    fault per page; restarted on remap), 1: off */
+    uint64_t prefault_bytes_per_sec; /* pace while no job is in flight, a sixteenth of it while jobs
+                                        are; 0: 4 GiB/s, UINT64_MAX: unlimited */
 } kvpool_engine_config_t;
 
 typedef struct kvpool_staged {

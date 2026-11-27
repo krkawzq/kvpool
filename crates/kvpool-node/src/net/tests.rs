@@ -239,8 +239,14 @@ impl LocalPool for FakePool {
         (h.key == key && h.data_len as u64 == DATA && buf[..DATA as usize] == want[..]).then_some(h.parent)
     }
     fn admit_fill(&self, blocks: usize) -> Option<Box<dyn FillPermit>> {
-        self.budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| b.checked_sub(blocks)).ok()?;
-        Some(Box::new(Permit { n: blocks, budget: self.budget.clone() }))
+        let mut n = 0;
+        self.budget
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| {
+                n = b.min(blocks);
+                (n > 0).then(|| b - n)
+            })
+            .ok()?;
+        Some(Box::new(Permit { n, budget: self.budget.clone() }))
     }
     fn fills_done(&self, outcomes: Vec<(BlockKey, FillOutcome)>) {
         self.done.lock().extend(outcomes);
@@ -659,10 +665,13 @@ fn a_timed_out_rail_does_not_fail_the_pull() {
     let blocks = chain(7, 4);
     a.pool.store(&blocks);
     loopback::faults(&b.pool.name, 0).stall.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
     pull(&b, &a, &blocks).unwrap();
     wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 4);
-    // The stalled rail times out well inside the lease and its blocks are
-    // re-read over the other rail before the release.
+    // The stalled rail times out after a few times its expected transfer
+    // time (milliseconds here), not after half the lease, and its blocks
+    // are re-read over the other rail before the release.
+    assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
     assert!(b.pool.done.lock().iter().all(|(_, o)| o.published));
     assert_eq!(b.plane.counters.failures(super::stats::Scope::Rail), 1);
     assert_eq!(b.plane.counters.failures(super::stats::Scope::Run), 0);
@@ -681,6 +690,9 @@ fn a_release_failure_retires_its_slots_and_downs_the_rail() {
     let published = b.pool.done.lock().iter().filter(|(_, o)| o.published).count();
     assert_eq!(published, 2);
     let keys = keys_of(&blocks);
+    // Each rail read a contiguous range: the retired blocks are the tail,
+    // the healthy rail's blocks a usable prefix.
+    assert_eq!(b.pool.host_ready(&keys), 2);
     assert!(!b.pool.index.scan(&keys).iter().any(|p| matches!(p, Presence::HostFilling)), "no fill is left hanging");
     let c = &b.pool.index.stats().classes[0];
     assert_eq!(c.retired_slots, 2);
@@ -693,6 +705,80 @@ fn a_release_failure_retires_its_slots_and_downs_the_rail() {
     pull(&b, &a, &more).unwrap();
     wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 7);
     assert_eq!(b.pool.host_ready(&keys_of(&more)), 3);
+}
+
+#[test]
+fn a_rail_that_does_not_come_up_is_down_and_the_others_serve() {
+    let la = listener();
+    let a = Node::start(&unique("a"), la, cfg(&["loopback0", "loopback1"], vec![]));
+    let name = unique("b");
+    loopback::faults(&name, 1).fail_init.store(true, Ordering::Relaxed);
+    let b = Node::start(&name, listener(), cfg(&["loopback0", "loopback1"], vec![a.addr()]));
+    let s = b.plane.net_stats();
+    assert_eq!((s.rails_up, s.rails_total), (1, 2));
+    let m = b.plane.metrics();
+    let get = |n: &str| m.iter().find(|(k, _)| k == n).map(|x| x.1);
+    assert_eq!(get("kvpool_daemon_rail_up{index=\"0\",rail=\"loopback0\"}"), Some(1.0));
+    assert_eq!(get("kvpool_daemon_rail_up{index=\"1\",rail=\"loopback1\"}"), Some(0.0));
+    let blocks = chain(13, 6);
+    a.pool.store(&blocks);
+    assert_eq!(pull(&b, &a, &blocks).unwrap().started, 6);
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 6);
+    assert!(b.pool.done.lock().iter().all(|(_, o)| o.published));
+    assert_eq!(loopback::faults(&name, 1).reads.load(Ordering::Relaxed), 0);
+    // A plane none of whose rails comes up does not start.
+    let none = unique("c");
+    loopback::faults(&none, 0).fail_init.store(true, Ordering::Relaxed);
+    assert!(start_plane(FakePool::new(&none), cfg(&["loopback0"], vec![])).is_err());
+}
+
+#[test]
+fn rails_with_the_same_device_have_distinct_series() {
+    let a = Node::start(&unique("a"), listener(), cfg(&["loopback", "loopback"], vec![]));
+    let m = a.plane.metrics();
+    let ups: Vec<&String> = m.iter().map(|(k, _)| k).filter(|k| k.starts_with("kvpool_daemon_rail_up")).collect();
+    assert_eq!(ups, ["kvpool_daemon_rail_up{index=\"0\",rail=\"loopback\"}", "kvpool_daemon_rail_up{index=\"1\",rail=\"loopback\"}"]);
+}
+
+#[test]
+fn contiguous_ranges_split_a_run_in_order() {
+    let ids: Vec<usize> = (0..10).collect();
+    assert_eq!(super::pull::contiguous(&ids, 3), vec![vec![0, 1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]]);
+    assert_eq!(super::pull::contiguous(&ids[..2], 4), vec![vec![0], vec![1], vec![], vec![]]);
+}
+
+/// Cost of the data CRC of one pull of 1024 slots of 128 KiB: checked one
+/// after the other on the pulling thread, and spread like `round` does.
+#[test]
+#[ignore = "measurement: cargo test -p kvpool-node --release -- --ignored crc_of_a_pull --nocapture"]
+fn crc_of_a_pull_serial_vs_parallel() {
+    let (n, len) = (1024usize, 128usize << 10);
+    let buf: Vec<u8> = (0..n * len).map(|i| (i * 31 % 251) as u8).collect();
+    let slots: Vec<&[u8]> = buf.chunks(len).collect();
+    let serial = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            let c: u32 = slots.iter().map(|s| kvpool_core::header::checksum(s)).fold(0, |a, b| a ^ b);
+            std::hint::black_box(c);
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    let chunk = n.div_ceil(16).max(16);
+    let parallel = (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for part in slots.chunks(chunk) {
+                    s.spawn(move || std::hint::black_box(part.iter().map(|s| kvpool_core::header::checksum(s)).fold(0, |a, b| a ^ b)));
+                }
+            });
+            t.elapsed()
+        })
+        .min()
+        .unwrap();
+    let gb = (n * len) as f64 / 1e9;
+    println!("crc of {n} x {} KiB: serial {:.2} ms ({:.1} GB/s), parallel {:.2} ms ({:.1} GB/s)", len >> 10, serial.as_secs_f64() * 1e3, gb / serial.as_secs_f64(), parallel.as_secs_f64() * 1e3, gb / parallel.as_secs_f64());
 }
 
 #[test]
@@ -726,13 +812,41 @@ fn admission_and_rails_gate_start_pull() {
     assert!(matches!(a.plane.start_pull(req.clone()), Err(WireError::Unsupported { .. })));
     assert_eq!(a.plane.locate(&keys_of(&req.blocks), 0), None);
     let b = Node::start(&unique("b"), listener(), cfg(&["loopback"], vec![]));
-    b.pool.budget.store(1, Ordering::Relaxed);
-    assert!(matches!(b.plane.start_pull(req.clone()), Err(WireError::Busy { .. })));
-    assert_eq!(b.pool.budget.load(Ordering::Relaxed), 1, "a refused admission keeps the budget");
+    b.pool.budget.store(0, Ordering::Relaxed);
+    assert!(matches!(b.plane.start_pull(req.clone()), Err(WireError::Busy { retry_after_ms }) if retry_after_ms >= 5));
+    assert_eq!(b.pool.budget.load(Ordering::Relaxed), 0, "a refused admission takes nothing");
     assert_eq!(b.pool.index.scan(&keys_of(&req.blocks)).len(), 0, "nothing was allocated");
     // Without rails the source refuses read leases.
     let r = a.plane.handle_peer(SessionId(5), DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(1), keys: KeyList::new(vec![BlockKey(1)]), ttl_ms: 100 }));
     assert!(matches!(r, DaemonResponse::Error(WireError::Unsupported { .. })));
+}
+
+#[test]
+fn a_run_longer_than_the_fill_budget_is_pulled_in_parts() {
+    let (a, b) = pair(&["loopback0"]);
+    let blocks = chain(12, 8);
+    let keys = keys_of(&blocks);
+    a.pool.store(&blocks);
+    wait_until("directory sync", Duration::from_secs(5), || b.plane.locate(&keys, 0).is_some_and(|r| r.to == 8));
+    b.pool.budget.store(3, Ordering::Relaxed);
+    let first = pull(&b, &a, &blocks).unwrap();
+    assert_eq!(first.started, 3, "the leading part the budget covers");
+    assert!(first.busy_retry_ms >= 5, "the cut tail is reported busy: {first:?}");
+    assert_eq!(b.pool.index.scan(&keys).len(), 3, "nothing was allocated past the admitted part");
+    wait_until("first part", Duration::from_secs(5), || b.pool.host_ready(&keys) == 3 && b.pool.budget.load(Ordering::Relaxed) == 3);
+    let mut from = 3;
+    while from < keys.len() {
+        let st = pull(&b, &a, &blocks[from..]).unwrap();
+        assert!(st.started >= 1 && st.started <= 3, "{st:?}");
+        assert_eq!(st.busy_retry_ms > 0, from + (st.started as usize) < keys.len(), "busy only while a tail is cut: {st:?}");
+        from += st.started as usize;
+        wait_until("part", Duration::from_secs(5), || b.pool.host_ready(&keys) == from && b.pool.budget.load(Ordering::Relaxed) == 3);
+    }
+    assert!(b.pool.done.lock().iter().all(|(_, o)| o.published));
+    let m = b.plane.metrics();
+    let get = |n: &str| m.iter().find(|(k, _)| k == n).map(|x| x.1);
+    assert_eq!(get("kvpool_daemon_fills_total{origin=\"query\",result=\"ok\"}"), Some(8.0));
+    assert_eq!(get("kvpool_daemon_fills_total{origin=\"query\",result=\"rejected\"}"), Some(5.0 + 2.0), "8-3 then 5-3 refused for budget");
 }
 
 #[test]

@@ -38,7 +38,7 @@ use crate::writeback::{Wake, WritebackPolicy};
 pub type IndexFactory = Box<dyn FnOnce(IndexConfig) -> Arc<dyn BlockIndex>>;
 pub type RemoteFactory = Box<dyn FnOnce(Arc<dyn LocalPool>, NetConfig) -> Result<Remote>>;
 /// Labelled network-plane metrics (`NetPlane::metrics`): registry names with
-/// their labels, e.g. `kvpool_daemon_rail_up{rail="mlx5_0"}`.
+/// their labels, e.g. `kvpool_daemon_rail_up{index="0",rail="mlx5_0"}`.
 pub type NetMetrics = Arc<dyn Fn() -> Vec<(String, f64)> + Send + Sync>;
 
 /// The network plane as the node keeps it.
@@ -125,6 +125,27 @@ pub struct Node {
     start: Instant,
     shutdown: AtomicBool,
     local: OnceLock<Arc<LocalView>>,
+}
+
+/// Rescans of a query's remaining keys after fills it could not start.
+const MAX_QUERY_RESCANS: usize = 8;
+
+/// Promotions [`Node::promote_run`] started.
+struct Promoted {
+    keys: Vec<BlockKey>,
+    /// Non-zero when the in-flight budget refused some the policy admitted.
+    busy_retry_ms: u32,
+}
+
+/// What [`Node::start_pull`] started.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pulled {
+    started: u32,
+    eta_ms: u32,
+    /// Non-zero when the fill budget cut or refused the run.
+    busy_retry_ms: u32,
+    /// The plane refused the whole run (admission, queue, no rails).
+    refused: bool,
 }
 
 fn new_epoch() -> PoolEpoch {
@@ -472,6 +493,7 @@ impl Node {
         self.telemetry.detach(s.id);
         let (leases, reservations, subs) = {
             let mut st = s.state.lock();
+            st.notify_leases.clear();
             (std::mem::take(&mut st.leases), std::mem::take(&mut st.reservations), std::mem::take(&mut st.subscriptions))
         };
         for (l, w) in leases {
@@ -536,8 +558,11 @@ impl Node {
                 self.check_keys(keys.len())?;
                 let grant = self.index.acquire(s.id, lease, &keys, ttl_ms, now)?;
                 let view = self.lease_view(lease, &grant, now);
-                if notify && grant.pending > 0 {
-                    self.watch_lease(s, lease, keys[..grant.pinned() as usize].to_vec(), &grant);
+                if notify && grant.pinned() > 0 {
+                    s.state.lock().notify_leases.insert(lease);
+                    if grant.pending > 0 {
+                        self.watch_lease(s, lease, keys[..grant.pinned() as usize].to_vec(), &grant);
+                    }
                 }
                 Ok(OpResult::Lease(view))
             }
@@ -553,6 +578,7 @@ impl Node {
                 let r = self.index.release(s.id, lease, from, now);
                 if from == 0 || r.is_err() {
                     self.unwatch_lease(s, lease);
+                    s.state.lock().notify_leases.remove(&lease);
                 }
                 match r {
                     // Ending a lease is idempotent: one that expired (its
@@ -637,44 +663,73 @@ impl Node {
         let class = self.class_for(group)?;
         self.check_keys(keys.len())?;
         let now = self.now_ms();
-        let pres = self.index.scan(keys);
+        let mut pres = self.index.scan(keys);
         let ready = pres.iter().take_while(|p| matches!(p, Presence::HostReady(_))).count();
-        let local_end = pres.len();
         let mut promoted = HashSet::new();
-        let mut eta_ms = 0;
-        if prefetch && ready < local_end {
+        let (mut eta_ms, mut busy_retry_ms) = (0, 0);
+        if prefetch && ready < pres.len() {
             let (window, cands) = self.disk_window(keys, &pres, ready);
             if !cands.is_empty() {
-                let started = self.promote_run(&keys[ready..window], &cands, self.host_usage(class), s.numa, now);
-                eta_ms = self.promotion_eta(started.len());
-                promoted.extend(started);
+                let p = self.promote_run(&keys[ready..window], &cands, self.host_usage(class), s.numa, now);
+                eta_ms = self.promotion_eta(p.keys.len());
+                busy_retry_ms = p.busy_retry_ms;
+                promoted.extend(p.keys);
             }
         }
         let mut tiers = TierCounts { host: ready as u32, ..Default::default() };
-        let mut j = ready;
-        while j < local_end {
-            let tier = match pres[j] {
-                Presence::HostReady(_) => Tier::Host,
-                Presence::HostFilling => self.source_of(keys[j]).unwrap_or(Tier::Host),
-                Presence::Disk { .. } if promoted.contains(&keys[j]) => Tier::Disk,
-                Presence::Disk { .. } => break,
-            };
-            match tier {
-                Tier::Disk => tiers.disk += 1,
-                Tier::Remote => tiers.remote += 1,
-                _ => tiers.host += 1,
+        // `pres` describes `keys[base..]`. Other sessions, gathers and peers
+        // start fills of the same keys concurrently: a key found absent (or
+        // on disk) and then refused because someone else began filling it
+        // in between is pending all the same, so the walk rescans from where
+        // it stopped and goes on over fills it finds there.
+        let (mut base, mut j) = (0, ready);
+        let mut rescans = 0;
+        loop {
+            while j < base + pres.len() {
+                let tier = match pres[j - base] {
+                    Presence::HostReady(_) => Tier::Host,
+                    Presence::HostFilling => self.source_of(keys[j]).unwrap_or(Tier::Host),
+                    Presence::Disk { .. } if promoted.contains(&keys[j]) => Tier::Disk,
+                    Presence::Disk { .. } => break,
+                };
+                match tier {
+                    Tier::Disk => tiers.disk += 1,
+                    Tier::Remote => tiers.remote += 1,
+                    _ => tiers.host += 1,
+                }
+                j += 1;
             }
-            j += 1;
-        }
-        if prefetch && j == local_end && j < keys.len() {
-            if let Some((n, eta)) = self.pull_run(class, keys, None, j, s.numa, PullOrigin::Query) {
-                tiers.remote += n;
-                j += n as usize;
-                eta_ms = eta_ms.max(eta);
+            if !prefetch || j == keys.len() || busy_retry_ms > 0 {
+                break;
             }
+            if j == base + pres.len() {
+                if let Some(p) = self.pull_run(class, keys, None, j, s.numa, PullOrigin::Query) {
+                    tiers.remote += p.started;
+                    j += p.started as usize;
+                    if p.started > 0 {
+                        eta_ms = eta_ms.max(p.eta_ms);
+                    }
+                    busy_retry_ms = p.busy_retry_ms;
+                    if busy_retry_ms > 0 || j == keys.len() {
+                        break;
+                    }
+                }
+            }
+            if rescans == MAX_QUERY_RESCANS {
+                break;
+            }
+            rescans += 1;
+            let tail = self.index.scan(&keys[j..]);
+            if !matches!(tail.first(), Some(Presence::HostReady(_) | Presence::HostFilling)) {
+                break;
+            }
+            (base, pres) = (j, tail);
         }
         let pending = (j - ready) as u32;
-        let prefix = PrefixState { ready: ready as u32, pending, eta_ms: if pending > 0 { eta_ms } else { 0 }, tiers };
+        let prefix = PrefixState { ready: ready as u32, pending, eta_ms: if pending > 0 { eta_ms } else { 0 }, tiers, busy_retry_ms };
+        if busy_retry_ms > 0 {
+            self.metrics.query_busy.fetch_add(1, Ordering::Relaxed);
+        }
         if notify != 0 && pending > 0 {
             self.watch_query(s.id, notify, keys[..j].to_vec(), now);
         }
@@ -697,14 +752,18 @@ impl Node {
     }
 
     /// Admits (at host pool usage `usage`) and starts promotions of the
-    /// leading `cands` within `window`; returns the keys now promoting.
-    fn promote_run(self: &Arc<Self>, window: &[BlockKey], cands: &[BlockKey], usage: f32, numa: Option<u16>, now: NowMs) -> Vec<BlockKey> {
-        let granted = self.promote.admit(cands, usage);
+    /// leading `cands` within `window`; returns the keys now promoting and,
+    /// when the in-flight budget refused some the policy admitted, when to
+    /// try again.
+    fn promote_run(self: &Arc<Self>, window: &[BlockKey], cands: &[BlockKey], usage: f32, numa: Option<u16>, now: NowMs) -> Promoted {
+        let adm = self.promote.admit(cands, usage);
+        let granted = adm.granted;
         if granted < cands.len() {
             self.metrics.promotions.add("rejected", (cands.len() - granted) as u64);
         }
+        let busy_retry_ms = if adm.over_budget > 0 { self.promotion_eta(self.promote.in_flight()).clamp(5, 1_000) } else { 0 };
         if granted == 0 {
-            return Vec::new();
+            return Promoted { keys: Vec::new(), busy_retry_ms };
         }
         let promos = self.index.begin_promotions(window, numa, granted, now);
         if promos.len() < granted {
@@ -712,7 +771,7 @@ impl Node {
         }
         let keys = promos.iter().map(|p| p.key).collect();
         self.start_promotions(promos);
-        keys
+        Promoted { keys, busy_retry_ms }
     }
 
     /// See [`LocalPool::promote_for_peer`]. A peer's keys carry no group,
@@ -727,7 +786,7 @@ impl Node {
         let mut promoted = HashSet::new();
         if !cands.is_empty() {
             let usage = self.plans.iter().map(|p| self.host_usage(p.id)).fold(0.0, f32::max);
-            promoted.extend(self.promote_run(&keys[..window], &cands, usage, None, now));
+            promoted.extend(self.promote_run(&keys[..window], &cands, usage, None, now).keys);
         }
         let filling = pres
             .iter()
@@ -751,9 +810,9 @@ impl Node {
         (bytes / bw.max(1.0) * 1e3).ceil() as u32 + 1
     }
 
-    /// Pulls the run a peer holds from `keys[from..]`; returns the blocks
-    /// started and their ETA. `parents` defaults to the chain order.
-    fn pull_run(&self, class: ClassId, keys: &[BlockKey], parents: Option<&[BlockKey]>, from: usize, numa: Option<u16>, origin: PullOrigin) -> Option<(u32, u32)> {
+    /// Pulls the run a peer holds from `keys[from..]`; `None` when no peer
+    /// holds `keys[from]`. `parents` defaults to the chain order.
+    fn pull_run(&self, class: ClassId, keys: &[BlockKey], parents: Option<&[BlockKey]>, from: usize, numa: Option<u16>, origin: PullOrigin) -> Option<Pulled> {
         let remote = self.remote()?;
         let run = remote.locate(keys, from)?;
         if run.from != from || run.to <= run.from || run.to > keys.len() {
@@ -761,29 +820,31 @@ impl Node {
         }
         let parent = |i: usize| parents.map_or(if i == 0 { BlockKey::NONE } else { keys[i - 1] }, |p| p[i]);
         let blocks: Vec<(BlockKey, BlockKey)> = (run.from..run.to).map(|i| (keys[i], parent(i))).collect();
-        self.start_pull(remote, class, run.addr, blocks, numa, origin)
+        Some(self.start_pull(remote, class, run.addr, blocks, numa, origin))
     }
 
-    fn start_pull(&self, remote: &Arc<dyn RemotePlane>, class: ClassId, addr: String, blocks: Vec<(BlockKey, BlockKey)>, numa: Option<u16>, origin: PullOrigin) -> Option<(u32, u32)> {
+    fn start_pull(&self, remote: &Arc<dyn RemotePlane>, class: ClassId, addr: String, blocks: Vec<(BlockKey, BlockKey)>, numa: Option<u16>, origin: PullOrigin) -> Pulled {
         for b in &blocks {
             self.mark_source(b.0, Tier::Remote);
         }
         let keys: Vec<BlockKey> = blocks.iter().map(|b| b.0).collect();
-        match remote.start_pull(PullRequest { class, addr, blocks, numa, origin }) {
+        let (out, n) = match remote.start_pull(PullRequest { class, addr, blocks, numa, origin }) {
             Ok(st) => {
                 let n = (st.started as usize).min(keys.len());
-                for &k in &keys[n..] {
-                    self.clear_source(k);
-                }
-                Some((n as u32, st.eta_ms))
+                (Pulled { started: n as u32, eta_ms: st.eta_ms, busy_retry_ms: st.busy_retry_ms, refused: false }, n)
             }
-            Err(_) => {
-                for &k in &keys {
-                    self.clear_source(k);
-                }
-                None
+            Err(WireError::Busy { retry_after_ms }) => (Pulled { busy_retry_ms: retry_after_ms.max(1), refused: true, ..Default::default() }, 0),
+            Err(_) => (Pulled { refused: true, ..Default::default() }, 0),
+        };
+        // Keys not started here may be filling for someone else (a fill this
+        // pull lost to); their mark belongs to that fill, which clears it.
+        let rest = self.index.scan(&keys[n..]);
+        for (i, &k) in keys[n..].iter().enumerate() {
+            if !matches!(rest.get(i), Some(Presence::HostFilling)) {
+                self.clear_source(k);
             }
         }
+        out
     }
 
     fn commit(&self, s: &Session, reservation: kvpool_core::ReservationId, ok: bool, failed: &[u32]) -> Result<OpResult, WireError> {
@@ -871,7 +932,8 @@ impl Node {
                     true
                 }
                 Err(e) => {
-                    if e == IndexError::Expired {
+                    let notify = s.state.lock().notify_leases.remove(&lease);
+                    if e == IndexError::Expired && notify {
                         self.push_event(sid, SessionEvent::LeaseLost { lease, error: WireError::Expired });
                     }
                     self.unwatch_lease(&s, lease);
@@ -900,7 +962,7 @@ impl Node {
                 let ready = pres.iter().take_while(|p| matches!(p, Presence::HostReady(_))).count();
                 let held = pres.iter().skip(ready).take_while(|p| matches!(p, Presence::HostReady(_) | Presence::HostFilling)).count();
                 let tiers = TierCounts { host: (ready + held) as u32, ..Default::default() };
-                let prefix = PrefixState { ready: ready as u32, pending: held as u32, eta_ms: 0, tiers };
+                let prefix = PrefixState { ready: ready as u32, pending: held as u32, eta_ms: 0, tiers, busy_retry_ms: 0 };
                 self.push_event(q.session, SessionEvent::QueryReady { notify: q.notify, prefix });
             }
             if self.waiters.remove_query(id).is_some() {
@@ -945,6 +1007,8 @@ impl Node {
             if let Some(s) = self.session(sid) {
                 if s.lease_watch(lease).is_some() {
                     self.unwatch_lease(&s, lease);
+                }
+                if s.state.lock().notify_leases.remove(&lease) {
                     self.push_event(sid, SessionEvent::LeaseLost { lease, error: WireError::Expired });
                 }
             }
@@ -988,7 +1052,7 @@ impl Node {
             let pres = self.index.scan(&g.keys);
             let (window, cands) = self.disk_window(&g.keys, &pres, 0);
             if !cands.is_empty() {
-                let started = self.promote_run(&g.keys[..window], &cands, self.host_usage(class), None, now);
+                let started = self.promote_run(&g.keys[..window], &cands, self.host_usage(class), None, now).keys;
                 out.promoting = started.len() as u32;
                 out.rejected += (cands.len() - started.len()) as u32;
             }
@@ -1004,9 +1068,10 @@ impl Node {
                 continue;
             };
             let blocks = (from..to).map(|i| (g.keys[i], g.parents[i])).collect();
-            match self.start_pull(remote, class, src.addr.clone(), blocks, None, PullOrigin::Gather) {
-                Some((started, _)) => out.pulling += started,
-                None => out.rejected += n,
+            let p = self.start_pull(remote, class, src.addr.clone(), blocks, None, PullOrigin::Gather);
+            out.pulling += p.started;
+            if p.refused || p.busy_retry_ms > 0 {
+                out.rejected += n - p.started;
             }
         }
         Ok(out)
@@ -1105,6 +1170,7 @@ impl Node {
         s.counter("kvpool_daemon_shard_lock_wait_seconds_total", "Index shard lock wait", &[], st.lock_wait_ns as f64 / 1e9);
         s.gauge("kvpool_daemon_leases", "Live leases", &[], st.leases as f64);
         s.counter("kvpool_daemon_lease_expired_total", "Leases reaped at TTL", &[], m.lease_expired.load(Ordering::Relaxed) as f64);
+        s.counter("kvpool_daemon_query_busy_total", "Prefetching queries whose fills the budget cut (busy_retry_ms)", &[], m.query_busy.load(Ordering::Relaxed) as f64);
         s.gauge("kvpool_daemon_reservations", "Live reservations", &[], st.reservations as f64);
         s.counter("kvpool_daemon_reservation_expired_total", "Reservations expired", &[], m.reservation_expired.load(Ordering::Relaxed) as f64);
         s.gauge("kvpool_daemon_soft_pins", "Soft-pinned blocks", &[], st.soft_pins as f64);
@@ -1260,7 +1326,8 @@ impl LocalPool for LocalView {
     }
 
     fn admit_fill(&self, blocks: usize) -> Option<Box<dyn FillPermit>> {
-        self.fills.take(blocks).then(|| Box::new(FillGrant { budget: self.fills.clone(), blocks }) as Box<dyn FillPermit>)
+        let blocks = self.fills.take_up_to(blocks);
+        (blocks > 0).then(|| Box::new(FillGrant { budget: self.fills.clone(), blocks }) as Box<dyn FillPermit>)
     }
 
     fn fills_done(&self, outcomes: Vec<(BlockKey, FillOutcome)>) {

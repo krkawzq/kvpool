@@ -25,7 +25,10 @@
 //! exponential backoff (capped at `reconnect_backoff_max`, default 1 s),
 //! re-sending hello and the replica registration. `Busy { retry_after }`
 //! answers make the SDK treat further calls of that group as misses until
-//! the delay passed. A query whose keys cannot reach `min_useful_hit_tokens`
+//! the delay passed. A prefetching query whose fills the daemon's budget
+//! cut reports `Prefix::busy_retry_ms`: until then the group's queries are
+//! cut before the refused key (only the part that can be ready or pending
+//! is asked for), and the engine may wait or compute the rest. A query whose keys cannot reach `min_useful_hit_tokens`
 //! is not sent ([`CallStatus::Skipped`]); a hit shorter than that is
 //! reported as absent.
 //!
@@ -198,6 +201,12 @@ pub struct Prefix {
     pub pending: u32,
     pub eta_ms: u32,
     pub tiers: TierCounts,
+    /// Non-zero (with an `Ok` status): the fill of the key after
+    /// `ready + pending` was refused because the daemon's fill budget is
+    /// exhausted, and for this many milliseconds queries of this group do
+    /// not ask for that key and the ones after it again (they are cut
+    /// there). The engine may wait for the back-off or compute the rest.
+    pub busy_retry_ms: u32,
     pub status: CallStatus,
 }
 
@@ -213,7 +222,7 @@ impl Prefix {
     }
 
     fn miss(status: CallStatus) -> Self {
-        Prefix { ready: 0, pending: 0, eta_ms: 0, tiers: TierCounts::default(), status }
+        Prefix { ready: 0, pending: 0, eta_ms: 0, tiers: TierCounts::default(), busy_retry_ms: 0, status }
     }
 }
 
@@ -261,12 +270,17 @@ pub struct Reservation {
     pub group: u32,
     pub epoch: Option<PoolEpoch>,
     pub slots: Vec<Option<u32>>,
+    /// Keys without a slot because they are already present (or being
+    /// written by someone else): nothing to store for them.
+    pub present: u32,
+    /// Keys without a slot because the pool had no room.
+    pub full: u32,
     pub status: CallStatus,
 }
 
 impl Reservation {
     fn miss(id: ReservationId, group: u32, status: CallStatus) -> Self {
-        Reservation { id, group, epoch: None, slots: Vec::new(), status }
+        Reservation { id, group, epoch: None, slots: Vec::new(), present: 0, full: 0, status }
     }
 }
 
@@ -345,7 +359,9 @@ fn ms(d: Duration) -> u32 {
 /// What a sent op was, so that its result can be applied.
 #[derive(Clone, Debug)]
 enum OpMeta {
-    Query { group: u32, nkeys: u32 },
+    /// `keys` as sent (possibly cut at a busy key, see `Shared::busy_tail`);
+    /// `nkeys` as asked; `cut_ms` the back-off left when the SDK cut them.
+    Query { group: u32, nkeys: u32, keys: Vec<BlockKey>, cut_ms: u32 },
     Acquire { group: u32, lease: LeaseId, sent_at: Instant },
     Reserve { group: u32, reservation: ReservationId },
     Release,
@@ -408,6 +424,10 @@ struct Shared {
     leases: HashMap<LeaseId, LeaseEntry>,
     reservations: HashMap<ReservationId, ResEntry>,
     backoff: HashMap<u32, Instant>,
+    /// Per group, the key whose fill the daemon refused for budget
+    /// (`PrefixState::busy_retry_ms`) and until when prefetching queries
+    /// of the group are cut before it.
+    busy_tail: HashMap<u32, (Instant, BlockKey)>,
     overloaded_until: Option<Instant>,
     wakeups: VecDeque<Wakeup>,
     /// A refusal reconnecting cannot fix, seen by the first attempt.
@@ -526,12 +546,29 @@ impl Inner {
 
     fn prepare(&self, sh: &Shared, item: BatchItem, now: Instant) -> Prepared {
         match item {
-            BatchItem::Query { group, keys, opts } => {
+            BatchItem::Query { group, mut keys, opts } => {
                 if let Some(st) = self.precheck(sh, group, keys.len(), true, "query", now) {
                     return Prepared::Done(BatchResult::Prefix(Prefix::miss(st)));
                 }
                 let nkeys = keys.len() as u32;
-                Prepared::Send(Op::Query { group, keys: keys.into(), prefetch: opts.prefetch, notify: opts.notify }, OpMeta::Query { group, nkeys })
+                // Within a busy back-off, the refused key and the ones after
+                // it are not asked for again.
+                let mut cut_ms = 0;
+                if let Some(&(until, key)) = sh.busy_tail.get(&group).filter(|t| opts.prefetch && t.0 > now) {
+                    if let Some(p) = keys.iter().position(|k| *k == key) {
+                        cut_ms = ms(until - now).max(1);
+                        self.metrics.inc("kvpool_sdk_query_cuts_total", &[]);
+                        if p == 0 {
+                            self.metrics.inc("kvpool_sdk_busy_total", &[("op", "query")]);
+                            return Prepared::Done(BatchResult::Prefix(Prefix::miss(CallStatus::Busy { retry_after_ms: cut_ms })));
+                        }
+                        keys.truncate(p);
+                    }
+                }
+                Prepared::Send(
+                    Op::Query { group, keys: keys.clone().into(), prefetch: opts.prefetch, notify: opts.notify },
+                    OpMeta::Query { group, nkeys, keys, cut_ms },
+                )
             }
             BatchItem::Acquire { group, keys, opts } => {
                 if let Some(st) = self.precheck(sh, group, keys.len(), true, "acquire", now) {
@@ -550,7 +587,7 @@ impl Inner {
                     return Prepared::Done(BatchResult::Reservation(Reservation::miss(ReservationId(0), group, st)));
                 }
                 if keys.is_empty() {
-                    return Prepared::Done(BatchResult::Reservation(Reservation { id: ReservationId(0), group, epoch: sh.epoch, slots: Vec::new(), status: CallStatus::Ok }));
+                    return Prepared::Done(BatchResult::Reservation(Reservation { id: ReservationId(0), group, epoch: sh.epoch, slots: Vec::new(), present: 0, full: 0, status: CallStatus::Ok }));
                 }
                 let reservation = ReservationId(self.next_reservation.fetch_add(1, Ordering::Relaxed));
                 let ttl_ms = ms(ttl.unwrap_or(self.cfg.reservation_ttl));
@@ -627,19 +664,26 @@ impl Inner {
     fn apply(&self, sh: &mut Shared, meta: &OpMeta, result: OpResult, abandoned: bool) -> Option<BatchResult> {
         let unexpected = |r: &OpResult| WireError::internal(format!("unexpected answer {r:?}"));
         match meta {
-            OpMeta::Query { group, nkeys } => {
+            OpMeta::Query { group, nkeys, keys, cut_ms } => {
                 let prefix = match result {
-                    OpResult::Prefix(p) => {
-                        let m = self.min_useful.get(group).copied().unwrap_or(0);
+                    OpResult::Prefix(mut p) => {
                         let hit = p.ready + p.pending;
+                        if p.busy_retry_ms > 0 {
+                            self.metrics.inc("kvpool_sdk_busy_total", &[("op", "query")]);
+                            if let Some(&k) = keys.get(hit as usize) {
+                                sh.busy_tail.insert(*group, (Instant::now() + Duration::from_millis(p.busy_retry_ms as u64), k));
+                            }
+                        }
+                        p.busy_retry_ms = p.busy_retry_ms.max(*cut_ms);
+                        let m = self.min_useful.get(group).copied().unwrap_or(0);
                         if hit == 0 || hit < m {
                             self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "absent")], *nkeys as f64);
-                            Prefix::miss(CallStatus::Ok)
+                            Prefix { busy_retry_ms: p.busy_retry_ms, ..Prefix::miss(CallStatus::Ok) }
                         } else {
                             self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "ready")], p.ready as f64);
                             self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "pending")], p.pending as f64);
                             self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "absent")], nkeys.saturating_sub(hit) as f64);
-                            Prefix { ready: p.ready, pending: p.pending, eta_ms: p.eta_ms, tiers: p.tiers, status: CallStatus::Ok }
+                            Prefix { ready: p.ready, pending: p.pending, eta_ms: p.eta_ms, tiers: p.tiers, busy_retry_ms: p.busy_retry_ms, status: CallStatus::Ok }
                         }
                     }
                     OpResult::Error(e) => Prefix::miss(self.error_status(sh, Some(*group), e, "query")),
@@ -689,7 +733,7 @@ impl Inner {
                             Reservation::miss(*reservation, *group, CallStatus::Timeout)
                         } else {
                             sh.reservations.insert(*reservation, ResEntry { conn: sh.conn, lost: None });
-                            Reservation { id: *reservation, group: *group, epoch: Some(v.epoch), slots: v.slots, status: CallStatus::Ok }
+                            Reservation { id: *reservation, group: *group, epoch: Some(v.epoch), slots: v.slots, present: v.present, full: v.full, status: CallStatus::Ok }
                         }
                     }
                     OpResult::Error(e) => Reservation::miss(*reservation, *group, self.error_status(sh, Some(*group), e, "reserve")),
@@ -786,6 +830,7 @@ impl Inner {
             self.metrics.add("kvpool_sdk_dropped_ops_total", &[], dropped as f64);
         }
         sh.backoff.clear();
+        sh.busy_tail.clear();
         sh.overloaded_until = None;
         let conn = sh.conn;
         let mut lost: Vec<LeaseId> = sh.leases.iter().filter(|(_, e)| e.conn == conn && e.snap.lost.is_none()).map(|(&id, _)| id).collect();
@@ -1196,6 +1241,7 @@ impl CacheSession {
                 leases: HashMap::new(),
                 reservations: HashMap::new(),
                 backoff: HashMap::new(),
+                busy_tail: HashMap::new(),
                 overloaded_until: None,
                 wakeups: VecDeque::new(),
                 fatal: None,

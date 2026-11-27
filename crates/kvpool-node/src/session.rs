@@ -116,7 +116,11 @@ pub struct Reservation {
 
 #[derive(Default)]
 pub struct State {
+    /// Leases watched for pending keys becoming ready.
     pub leases: HashMap<LeaseId, Arc<LeaseWatch>>,
+    /// Every live lease acquired with `notify`: its loss (expiry) is pushed
+    /// as `lease_lost` whether or not keys are still pending.
+    pub notify_leases: HashSet<LeaseId>,
     pub reservations: HashMap<ReservationId, Reservation>,
     pub subscriptions: Vec<SubscriptionId>,
     /// The replica this session registered (its registration may have been

@@ -115,8 +115,10 @@ impl RemotePlane for FakeRemote {
         }
         let local = self.local().clone();
         let permit = local.admit_fill(req.blocks.len()).ok_or(WireError::Busy { retry_after_ms: 1 })?;
-        let slots = local.index().begin_fills(req.class, &req.blocks, req.numa, local.now_ms())?;
+        let admitted = permit.blocks();
+        let slots = local.index().begin_fills(req.class, &req.blocks[..admitted], req.numa, local.now_ms())?;
         let started = slots.iter().take_while(|s| s.is_some()).count();
+        let busy_retry_ms = if started == admitted && admitted < req.blocks.len() { 7 } else { 0 };
         let work: Vec<_> = req.blocks.iter().zip(&slots).filter_map(|(b, s)| s.map(|s| (*b, s))).collect();
         let fail = self.fail_fills.load(Ordering::Acquire);
         let me: *const FakeRemote = self;
@@ -147,7 +149,7 @@ impl RemotePlane for FakeRemote {
             local.fills_done(outcomes);
             drop(permit);
         });
-        Ok(PullStarted { started: started as u32, eta_ms: 3 })
+        Ok(PullStarted { started: started as u32, eta_ms: 3, busy_retry_ms })
     }
 
     fn handle_peer(&self, _session: SessionId, _req: DaemonRequest) -> DaemonResponse {
@@ -633,9 +635,12 @@ fn query_prefetch_pulls_counts_only_admitted_fills_and_notifies() {
     assert_eq!(d.store(&mut c, 1, &keys[..2]), 2);
     *d.remote.run.lock() = Some(("peer:7".into(), 2));
 
-    // A refused pull is not pending (B3).
+    // A refused pull is not pending (B3); a refusal for budget says when to
+    // ask again.
     *d.remote.refuse.lock() = Some(WireError::Busy { retry_after_ms: 5 });
-    assert_eq!(query(&mut c, &keys, true, 0), PrefixState { ready: 2, pending: 0, eta_ms: 0, tiers: kvpool_core::TierCounts { host: 2, ..Default::default() } });
+    assert_eq!(query(&mut c, &keys, true, 0), PrefixState { ready: 2, pending: 0, eta_ms: 0, tiers: kvpool_core::TierCounts { host: 2, ..Default::default() }, busy_retry_ms: 5 });
+    *d.remote.refuse.lock() = Some(WireError::Overloaded { retry_after_ms: 5 });
+    assert_eq!(query(&mut c, &keys, true, 0).busy_retry_ms, 0, "overload is not a budget refusal");
     *d.remote.refuse.lock() = None;
     assert_eq!(query(&mut c, &keys, false, 0).pending, 0, "without prefetch nothing starts");
 
@@ -675,6 +680,72 @@ fn query_prefetch_pulls_counts_only_admitted_fills_and_notifies() {
 }
 
 #[test]
+fn a_fill_budget_cut_is_reported_busy_and_the_rest_follows() {
+    let dir = tmp();
+    let d = Daemon::start(dir.path(), |cfg| cfg.fill_inflight_blocks = 2);
+    let mut c = session(&d, Role::Scheduler);
+    let keys = chain(5, 1500);
+    *d.remote.run.lock() = Some(("peer:7".into(), 5));
+    d.remote.hold(true);
+    let p = query(&mut c, &keys, true, 0);
+    assert_eq!((p.ready, p.pending, p.tiers.remote, p.busy_retry_ms), (0, 2, 2, 7), "the leading part the budget covers is pending");
+    // While the budget is taken, the rest is refused outright.
+    let p = query(&mut c, &keys, true, 0);
+    assert_eq!((p.ready, p.pending), (0, 2));
+    assert!(p.busy_retry_ms > 0, "{p:?}");
+    d.remote.hold(false);
+    wait_until("first part", Duration::from_secs(5), || query(&mut c, &keys[..2], false, 0).ready == 2);
+    let mut got = 2;
+    while got < 5 {
+        let p = query(&mut c, &keys, true, 0);
+        assert!(p.ready >= got as u32, "{p:?}");
+        got = (p.ready + p.pending) as usize;
+        wait_until("next part", Duration::from_secs(5), || query(&mut c, &keys, false, 0).ready as usize == got);
+    }
+    let DaemonResponse::Stats(st) = c.call(DaemonRequest::Stats) else { panic!() };
+    assert!(st.counters["kvpool_daemon_query_busy_total"] >= 2.0);
+    d.stop();
+}
+
+#[test]
+fn concurrent_queries_of_one_run_both_see_it_pending() {
+    let dir = tmp();
+    let d = Daemon::start(dir.path(), |_| {});
+    let keys = chain(4, 1700);
+    *d.remote.run.lock() = Some(("peer:7".into(), 4));
+    d.remote.hold(true);
+    // Both queries find the run absent and reach `start_pull` before
+    // either begins its fills; only one of them gets the fills.
+    d.remote.block_start(true);
+    let threads: Vec<_> = (0..2u64)
+        .map(|i| {
+            let mut c = session(&d, Role::Scheduler);
+            let keys = keys.clone();
+            std::thread::spawn(move || {
+                let p = query(&mut c, &keys, true, 10 + i);
+                (c, p)
+            })
+        })
+        .collect();
+    wait_until("both in start_pull", Duration::from_secs(5), || d.remote.pulls.lock().len() == 2);
+    d.remote.block_start(false);
+    let mut clients = Vec::new();
+    for t in threads {
+        let (c, p) = t.join().unwrap();
+        assert_eq!((p.ready, p.pending, p.tiers.remote), (0, 4, 4), "a fill begun by the other query is pending too");
+        clients.push(c);
+    }
+    d.remote.hold(false);
+    for (i, c) in clients.iter_mut().enumerate() {
+        match c.event(Duration::from_secs(5)).expect("query_ready") {
+            SessionEvent::QueryReady { notify, prefix } => assert_eq!((notify, prefix.ready), (10 + i as u64, 4)),
+            e => panic!("{e:?}"),
+        }
+    }
+    d.stop();
+}
+
+#[test]
 fn failed_fills_cut_notify_leases() {
     let dir = tmp();
     let d = Daemon::start(dir.path(), |_| {});
@@ -705,17 +776,25 @@ fn expiry_is_reported_as_lost_leases_and_reservations() {
     let d = Daemon::start(dir.path(), |_| {});
     let mut c = session(&d, Role::Scheduler);
     let keys = chain(2, 3000);
+    let ready = chain(2, 3200);
+    assert_eq!(d.store(&mut c, 1, &ready), 2);
     *d.remote.run.lock() = Some(("peer:7".into(), 2));
     d.remote.hold(true);
     assert_eq!(query(&mut c, &keys, true, 0).pending, 2);
     acquire(&mut c, 8, &keys, 100, true).unwrap();
+    // A notify lease with nothing pending still learns of its expiry; one
+    // without notify does not.
+    assert_eq!(acquire(&mut c, 9, &ready, 100, true).unwrap().ready, 2);
+    assert_eq!(acquire(&mut c, 10, &ready, 100, false).unwrap().ready, 2);
     let r = c.batch(vec![Op::Reserve { group: GROUP, reservation: ReservationId(4), keys: chain(1, 3100).into(), parents: vec![BlockKey::NONE].into(), ttl_ms: 100 }]);
     assert!(matches!(r[0], OpResult::Reserved(_)));
     let mut lost = (false, false);
-    while lost != (true, true) {
+    let mut leases = Vec::new();
+    while lost != (true, true) || leases.len() < 2 {
         match c.event(Duration::from_secs(5)).expect("expiry events") {
             SessionEvent::LeaseLost { lease, error } => {
-                assert_eq!((lease, error), (LeaseId(8), WireError::Expired));
+                assert_eq!(error, WireError::Expired);
+                leases.push(lease);
                 lost.0 = true;
             }
             SessionEvent::ReservationLost { reservation, error } => {
@@ -725,13 +804,16 @@ fn expiry_is_reported_as_lost_leases_and_reservations() {
             e => panic!("{e:?}"),
         }
     }
+    leases.sort();
+    assert_eq!(leases, vec![LeaseId(8), LeaseId(9)]);
+    assert!(c.event(Duration::from_millis(300)).is_none(), "no event for the lease without notify");
     d.remote.hold(false);
     // Ending a lost lease, or one that never existed, is a no-op.
     let r = c.batch(vec![Op::Release { lease: LeaseId(8), from: 0 }, Op::Release { lease: LeaseId(99), from: 0 }, Op::Release { lease: LeaseId(99), from: 1 }]);
     assert_eq!(&r[..2], &[OpResult::Ok, OpResult::Ok]);
     assert_eq!(r[2], OpResult::Error(WireError::Gone), "truncating a lease that is gone still fails");
     let DaemonResponse::Stats(st) = c.call(DaemonRequest::Stats) else { panic!() };
-    assert_eq!(st.counters["kvpool_daemon_lease_expired_total"], 1.0);
+    assert_eq!(st.counters["kvpool_daemon_lease_expired_total"], 3.0);
     assert_eq!(st.counters["kvpool_daemon_reservation_expired_total"], 1.0);
     assert!(st.counters["kvpool_daemon_events_sent_total{event=\"lease_lost\"}"] >= 1.0);
     d.stop();
@@ -926,10 +1008,15 @@ fn a_failed_device_goes_offline_alone() {
     assert!(d.node.disks().device(0).unwrap().errors().1 >= 1);
     assert_eq!(d.node.disks().device(1).unwrap().errors(), (0, 0));
     assert_eq!(d.node.local_pool().telemetry().node_stats().devices_up, 1);
-    // The index takes the device out right after the failed I/O completes.
-    wait_until("device 0 out of the index", Duration::from_secs(10), || !d.node.index().stats().classes[0].disks[0].online);
+    // The index takes the device out right after the failed I/O completes;
+    // a write-back to it still in flight then keeps its slot until it
+    // finishes.
+    wait_until("device 0 out of the index", Duration::from_secs(10), || {
+        let d0 = &d.node.index().stats().classes[0].disks[0];
+        !d0.online && d0.used == 0
+    });
     let disks = d.node.index().stats().classes[0].disks.clone();
-    assert!(disks[0].used == 0 && disks[1].online, "the index stopped using device 0: {disks:?}");
+    assert!(disks[1].online, "the index stopped using device 0 only: {disks:?}");
     let text = d.node.render_metrics();
     assert_eq!(disks[1].used as usize, keys.len());
     assert!(text.contains("kvpool_daemon_disk_used_slots{node=\"node\",class=\"0\",dev=\"0\"} 0"), "{text}");

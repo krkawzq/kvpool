@@ -61,7 +61,7 @@ fn load() -> LoadReport {
         step_tokens: 4096,
         step_ms: 110.5,
         step_prefill_tokens: 4000,
-        transfer: TransferCounters { h2d_bytes: 1 << 40, h2d_busy_us: 5, h2d_jobs: 3, d2h_bytes: 7, d2h_busy_us: 8, d2h_jobs: 1 },
+        transfer: TransferCounters { h2d_bytes: 1 << 40, h2d_busy_us: 5, h2d_jobs: 3, d2h_bytes: 7, d2h_busy_us: 8, d2h_jobs: 1, h2d_failures: 2, d2h_failures: 4 },
     }
 }
 
@@ -154,7 +154,7 @@ fn every_daemon_response_round_trips() {
     };
     let results = vec![
         OpResult::Ok,
-        OpResult::Prefix(PrefixState { ready: 10, pending: 4, eta_ms: 3, tiers: TierCounts { gpu: 0, host: 10, disk: 1, remote: 3 } }),
+        OpResult::Prefix(PrefixState { ready: 10, pending: 4, eta_ms: 3, tiers: TierCounts { gpu: 0, host: 10, disk: 1, remote: 3 }, busy_retry_ms: 5 }),
         OpResult::Lease(LeaseView { lease: LeaseId(1), epoch: PoolEpoch(5), ready: 2, pending: 1, slots: vec![9, 10], expires_in_ms: 29_000 }),
         OpResult::Reserved(ReservedView { reservation: ReservationId(4), epoch: PoolEpoch(5), slots: vec![Some(3), None], present: 1, full: 0 }),
         OpResult::Committed { published: 2 },
@@ -392,6 +392,20 @@ fn error_codes_are_stable() {
     assert_eq!(WireError::Overloaded { retry_after_ms: 9 }.retry_after_ms(), Some(9));
     assert_eq!(WireError::Gone.retry_after_ms(), None);
     assert_eq!(WireError::from(IndexError::Expired), WireError::Expired);
+}
+
+#[test]
+fn a_prefix_without_a_busy_retry_decodes_as_not_busy() {
+    #[derive(Serialize)]
+    struct Before {
+        ready: u32,
+        pending: u32,
+        eta_ms: u32,
+        tiers: TierCounts,
+    }
+    let body = rmp_serde::to_vec_named(&Before { ready: 3, pending: 1, eta_ms: 2, tiers: TierCounts { host: 3, remote: 1, ..Default::default() } }).unwrap();
+    let p: PrefixState = rmp_serde::from_slice(&body).unwrap();
+    assert_eq!((p.ready, p.pending, p.eta_ms, p.busy_retry_ms), (3, 1, 2, 0));
 }
 
 #[test]
