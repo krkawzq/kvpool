@@ -29,29 +29,53 @@
 //! is not sent ([`CallStatus::Skipped`]); a hit shorter than that is
 //! reported as absent.
 //!
+//! The daemon releases everything a session holds when its connection
+//! closes, so a disconnection voids every lease and reservation at once:
+//! their local state turns lost (`Wakeup::LeaseLost` / `ReservationLost`
+//! with `Gone`) together with a `Wakeup::StateChanged`, before any reader
+//! could use a slot that is no longer pinned. Deferred ops queued for the
+//! lost connection are dropped. After every replica (re-)registration the
+//! session raises `Wakeup::GpuResyncRequested`, since the router starts the
+//! new generation with an empty GPU view.
+//!
 //! # Epochs
 //!
-//! A reconnection may find a new pool epoch (daemon restart). Then every
-//! lease and reservation of the old epoch is void: their local state turns
-//! lost (`Wakeup::LeaseLost` / `ReservationLost` with `EpochChanged`), a
+//! A reconnection may find a new pool epoch (daemon restart). Every lease
+//! and reservation of the old epoch is already lost (see above); a
 //! `Wakeup::StateChanged` is raised, and worker sessions get a new
 //! [`PoolHandle`] from `pool()`. Transfer engines must `remap` to it before
-//! using slots of the new epoch; slots carry their epoch everywhere.
+//! using slots of the new epoch; slots carry their epoch everywhere. The old
+//! handle stays mapped while anyone holds it or a view taken from it.
 //!
 //! # Threads
 //!
 //! `CacheSession` is `Send + Sync` and cheap to clone; all clones share one
-//! connection and one I/O thread. Calls may come from any thread.
+//! connection and one I/O thread. Calls may come from any thread. Callers
+//! never touch the socket: they queue frames for the I/O thread and wait for
+//! their reply with a deadline, so a stalled daemon cannot block them. The
+//! session closes when `close` is called or the last clone is dropped.
 
-use std::os::fd::RawFd;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use kvpool_core::{BlockKey, GpuEvent, LeaseId, LoadReport, PoolEpoch, ReplicaSpec, ReservationId, Schema, SessionId, TierCounts};
-use kvpool_proto::hello::Role;
-use kvpool_proto::WireError;
+use crossbeam_channel::{bounded, RecvTimeoutError, Sender};
+use parking_lot::{Condvar, Mutex};
 
+use kvpool_core::{BlockKey, GpuEvent, LeaseId, LoadReport, PoolEpoch, ReplicaGeneration, ReplicaSpec, ReservationId, Schema, SessionId, TierCounts};
+use kvpool_proto::frame::{encode_frame, recv_frame_with_fds, write_frame, Frame, FrameDecoder};
+use kvpool_proto::hello::{Hello, HelloReply, Role};
+use kvpool_proto::session::{Batch as WireBatch, BatchReply, Op, OpResult, SessionEvent};
+use kvpool_proto::{DaemonRequest, DaemonResponse, Flags, WireError};
+
+use crate::metrics::Registry;
+use crate::sys::{poll, EventFd};
 use crate::{PoolHandle, SdkError};
 
 #[derive(Clone, Debug)]
@@ -159,6 +183,10 @@ impl Prefix {
             PrefixKind::Absent
         }
     }
+
+    fn miss(status: CallStatus) -> Self {
+        Prefix { ready: 0, pending: 0, eta_ms: 0, tiers: TierCounts::default(), status }
+    }
 }
 
 /// A read lease. `slots` are the slots of the `ready` leading keys in
@@ -174,6 +202,12 @@ pub struct Lease {
     pub pending: u32,
     pub slots: Vec<u32>,
     pub status: CallStatus,
+}
+
+impl Lease {
+    fn miss(id: LeaseId, group: u32, status: CallStatus) -> Self {
+        Lease { id, group, epoch: None, ready: 0, pending: 0, slots: Vec::new(), status }
+    }
 }
 
 /// Latest known state of a lease, maintained from replies and events.
@@ -199,6 +233,12 @@ pub struct Reservation {
     pub epoch: Option<PoolEpoch>,
     pub slots: Vec<Option<u32>>,
     pub status: CallStatus,
+}
+
+impl Reservation {
+    fn miss(id: ReservationId, group: u32, status: CallStatus) -> Self {
+        Reservation { id, group, epoch: None, slots: Vec::new(), status }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,10 +295,813 @@ pub struct SessionStats {
     pub live_reservations: u64,
 }
 
+// ---- internal state ---------------------------------------------------------
+
+/// Delay after which ops the SDK queued on its own (releases of late or
+/// useless grants) are flushed when the engine has not flushed meanwhile.
+const AUTO_FLUSH_DELAY: Duration = Duration::from_millis(20);
+/// How long `close` waits for the final flush to be answered.
+const CLOSE_GRACE: Duration = Duration::from_millis(200);
+const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+
+fn ms(d: Duration) -> u32 {
+    d.as_millis().min(u32::MAX as u128) as u32
+}
+
+/// What a sent op was, so that its result can be applied.
+#[derive(Clone, Debug)]
+enum OpMeta {
+    Query { group: u32, nkeys: u32 },
+    Acquire { group: u32, lease: LeaseId, sent_at: Instant },
+    Reserve { group: u32, reservation: ReservationId },
+    Release,
+    Commit,
+    Extend { lease: LeaseId },
+    Touch,
+    PinPrefix,
+    ReportLoad,
+    GpuEvents,
+}
+
+impl OpMeta {
+    fn label(&self) -> &'static str {
+        match self {
+            OpMeta::Query { .. } => "query",
+            OpMeta::Acquire { .. } => "acquire",
+            OpMeta::Reserve { .. } => "reserve",
+            OpMeta::Release => "release",
+            OpMeta::Commit => "commit",
+            OpMeta::Extend { .. } => "extend",
+            OpMeta::Touch => "touch",
+            OpMeta::PinPrefix => "pin_prefix",
+            OpMeta::ReportLoad => "report_load",
+            OpMeta::GpuEvents => "gpu_events",
+        }
+    }
+}
+
+struct LeaseEntry {
+    conn: u64,
+    snap: LeaseSnapshot,
+    expires_at: Instant,
+}
+
+struct ResEntry {
+    conn: u64,
+    lost: Option<WireError>,
+}
+
+struct Pending {
+    metas: Vec<OpMeta>,
+    /// Index of the first op whose result goes back to the caller.
+    first_sync: usize,
+    reply: Option<Sender<Vec<BatchResult>>>,
+    abandoned: bool,
+}
+
+struct Shared {
+    state: SessionState,
+    /// Connection counter: entries and queued ops of another connection are void.
+    conn: u64,
+    connected_once: bool,
+    epoch: Option<PoolEpoch>,
+    pool: Option<PoolHandle>,
+    generation: Option<ReplicaGeneration>,
+    deferred: Vec<(Op, OpMeta)>,
+    auto_flush_at: Option<Instant>,
+    outbound: VecDeque<Vec<u8>>,
+    pending: HashMap<u64, Pending>,
+    leases: HashMap<LeaseId, LeaseEntry>,
+    reservations: HashMap<ReservationId, ResEntry>,
+    backoff: HashMap<u32, Instant>,
+    overloaded_until: Option<Instant>,
+    wakeups: VecDeque<Wakeup>,
+    /// A refusal reconnecting cannot fix, seen by the first attempt.
+    fatal: Option<WireError>,
+    closing: bool,
+    /// The socket of a handshake in progress, so `close` can interrupt it.
+    handshaking: Option<UnixStream>,
+}
+
+impl Shared {
+    fn connected(&self) -> bool {
+        matches!(self.state, SessionState::Connected { .. })
+    }
+}
+
+struct Inner {
+    cfg: SessionConfig,
+    /// `min_useful_blocks` per group of the schema.
+    min_useful: HashMap<u32, u32>,
+    shared: Mutex<Shared>,
+    state_cv: Condvar,
+    wake: EventFd,
+    /// Wakes the I/O thread (outbound frames, close).
+    cmd: EventFd,
+    next_req: AtomicU64,
+    next_lease: AtomicU64,
+    next_reservation: AtomicU64,
+    metrics: Registry,
+}
+
+/// Owner of the I/O thread; dropping the last `CacheSession` clone closes.
+struct Handle {
+    inner: Arc<Inner>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        close_handle(self);
+    }
+}
+
 #[derive(Clone)]
 pub struct CacheSession {
-    _inner: Arc<()>,
+    handle: Arc<Handle>,
 }
+
+impl std::fmt::Debug for CacheSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheSession").field("client", &self.handle.inner.cfg.client_name).field("state", &self.state()).finish()
+    }
+}
+
+enum Prepared {
+    Done(BatchResult),
+    Send(Op, OpMeta),
+}
+
+impl Inner {
+    fn push_wakeup(&self, sh: &mut Shared, w: Wakeup) {
+        sh.wakeups.push_back(w);
+        self.wake.signal();
+    }
+
+    fn set_state(&self, sh: &mut Shared, state: SessionState) {
+        sh.state = state;
+        for s in ["connecting", "connected", "detached", "closed"] {
+            let on = match (&sh.state, s) {
+                (SessionState::Connecting, "connecting") | (SessionState::Detached, "detached") | (SessionState::Closed, "closed") => 1.0,
+                (SessionState::Connected { .. }, "connected") => 1.0,
+                _ => 0.0,
+            };
+            self.metrics.set("kvpool_sdk_session_state", &[("state", s)], on);
+        }
+        self.state_cv.notify_all();
+    }
+
+    fn live_leases(&self, sh: &Shared) -> usize {
+        sh.leases.values().filter(|e| e.conn == sh.conn && e.snap.lost.is_none()).count()
+    }
+
+    fn update_gauges(&self, sh: &Shared) {
+        self.metrics.set("kvpool_sdk_leases", &[], self.live_leases(sh) as f64);
+        let res = sh.reservations.values().filter(|e| e.conn == sh.conn && e.lost.is_none()).count();
+        self.metrics.set("kvpool_sdk_reservations", &[], res as f64);
+    }
+
+    /// Why a call of `op` on `group` with `nkeys` keys is answered locally.
+    fn precheck(&self, sh: &Shared, group: u32, nkeys: usize, min_useful: bool, op: &'static str, now: Instant) -> Option<CallStatus> {
+        if sh.closing || sh.state == SessionState::Closed {
+            return Some(CallStatus::Closed);
+        }
+        let Some(&m) = self.min_useful.get(&group) else {
+            return Some(CallStatus::Error(WireError::bad_request(format!("schema has no group {group}"))));
+        };
+        if min_useful && (nkeys == 0 || nkeys < m as usize) {
+            self.metrics.inc("kvpool_sdk_skipped_queries_total", &[]);
+            return Some(CallStatus::Skipped);
+        }
+        if !sh.connected() {
+            return Some(CallStatus::Detached);
+        }
+        if let Some(until) = sh.overloaded_until.filter(|&t| t > now) {
+            self.metrics.inc("kvpool_sdk_overloaded_total", &[("op", op)]);
+            return Some(CallStatus::Overloaded { retry_after_ms: ms(until - now).max(1) });
+        }
+        if let Some(&until) = sh.backoff.get(&group).filter(|&&t| t > now) {
+            self.metrics.inc("kvpool_sdk_busy_total", &[("op", op)]);
+            return Some(CallStatus::Busy { retry_after_ms: ms(until - now).max(1) });
+        }
+        None
+    }
+
+    fn prepare(&self, sh: &Shared, item: BatchItem, now: Instant) -> Prepared {
+        match item {
+            BatchItem::Query { group, keys, opts } => {
+                if let Some(st) = self.precheck(sh, group, keys.len(), true, "query", now) {
+                    return Prepared::Done(BatchResult::Prefix(Prefix::miss(st)));
+                }
+                let nkeys = keys.len() as u32;
+                Prepared::Send(Op::Query { group, keys: keys.into(), prefetch: opts.prefetch, notify: opts.notify }, OpMeta::Query { group, nkeys })
+            }
+            BatchItem::Acquire { group, keys, opts } => {
+                if let Some(st) = self.precheck(sh, group, keys.len(), true, "acquire", now) {
+                    return Prepared::Done(BatchResult::Lease(Lease::miss(LeaseId(0), group, st)));
+                }
+                let lease = LeaseId(self.next_lease.fetch_add(1, Ordering::Relaxed));
+                let ttl_ms = ms(opts.ttl.unwrap_or(self.cfg.lease_ttl));
+                Prepared::Send(Op::Acquire { group, lease, keys: keys.into(), ttl_ms, notify: opts.notify }, OpMeta::Acquire { group, lease, sent_at: now })
+            }
+            BatchItem::Reserve { group, keys, parents, ttl } => {
+                if parents.len() != keys.len() {
+                    let e = WireError::bad_request(format!("{} parents for {} keys", parents.len(), keys.len()));
+                    return Prepared::Done(BatchResult::Reservation(Reservation::miss(ReservationId(0), group, CallStatus::Error(e))));
+                }
+                if let Some(st) = self.precheck(sh, group, keys.len(), false, "reserve", now) {
+                    return Prepared::Done(BatchResult::Reservation(Reservation::miss(ReservationId(0), group, st)));
+                }
+                if keys.is_empty() {
+                    return Prepared::Done(BatchResult::Reservation(Reservation { id: ReservationId(0), group, epoch: sh.epoch, slots: Vec::new(), status: CallStatus::Ok }));
+                }
+                let reservation = ReservationId(self.next_reservation.fetch_add(1, Ordering::Relaxed));
+                let ttl_ms = ms(ttl.unwrap_or(self.cfg.reservation_ttl));
+                Prepared::Send(
+                    Op::Reserve { group, reservation, keys: keys.into(), parents: parents.into(), ttl_ms },
+                    OpMeta::Reserve { group, reservation },
+                )
+            }
+        }
+    }
+
+    /// Queues an op of the SDK's own (release of a late or useless grant)
+    /// and arms the automatic flush.
+    fn defer_internal(&self, sh: &mut Shared, op: Op, meta: OpMeta) {
+        self.metrics.inc("kvpool_sdk_deferred_ops_total", &[("op", meta.label())]);
+        sh.deferred.push((op, meta));
+        if sh.auto_flush_at.is_none() {
+            sh.auto_flush_at = Some(Instant::now() + AUTO_FLUSH_DELAY);
+        }
+    }
+
+    /// Hands the deferred queue to the I/O thread as one fire-and-forget batch.
+    fn flush_locked(&self, sh: &mut Shared) {
+        sh.auto_flush_at = None;
+        if sh.deferred.is_empty() || !sh.connected() {
+            return;
+        }
+        let (ops, metas): (Vec<Op>, Vec<OpMeta>) = std::mem::take(&mut sh.deferred).into_iter().unzip();
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        match encode_frame(Flags::NONE, req_id, &DaemonRequest::Batch(WireBatch { epoch: sh.epoch, ops })) {
+            Ok(frame) => {
+                let first_sync = metas.len();
+                sh.pending.insert(req_id, Pending { metas, first_sync, reply: None, abandoned: false });
+                sh.outbound.push_back(frame);
+                self.metrics.inc("kvpool_sdk_round_trips_total", &[]);
+                self.cmd.signal();
+            }
+            Err(e) => tracing::warn!(error = %e, "kvpool: dropping deferred ops that cannot be encoded"),
+        }
+    }
+
+    /// Status of an error answer; Busy and Overloaded arm the back-offs.
+    fn error_status(&self, sh: &mut Shared, group: Option<u32>, e: WireError, op: &'static str) -> CallStatus {
+        let now = Instant::now();
+        match e {
+            WireError::Busy { retry_after_ms } => {
+                if let Some(g) = group {
+                    sh.backoff.insert(g, now + Duration::from_millis(retry_after_ms as u64));
+                }
+                self.metrics.inc("kvpool_sdk_busy_total", &[("op", op)]);
+                CallStatus::Busy { retry_after_ms }
+            }
+            WireError::Overloaded { retry_after_ms } => {
+                sh.overloaded_until = Some(now + Duration::from_millis(retry_after_ms as u64));
+                self.metrics.inc("kvpool_sdk_overloaded_total", &[("op", op)]);
+                CallStatus::Overloaded { retry_after_ms }
+            }
+            e => CallStatus::Error(e),
+        }
+    }
+
+    fn lose_lease(&self, sh: &mut Shared, id: LeaseId, e: WireError) {
+        if let Some(entry) = sh.leases.get_mut(&id) {
+            if entry.snap.lost.is_none() {
+                entry.snap.lost = Some(e.clone());
+                self.metrics.inc("kvpool_sdk_leases_lost_total", &[("reason", reason_label(&e))]);
+                self.push_wakeup(sh, Wakeup::LeaseLost(id, e));
+            }
+        }
+    }
+
+    /// Applies one op result to the local state; returns the caller's result
+    /// for synchronous ops.
+    fn apply(&self, sh: &mut Shared, meta: &OpMeta, result: OpResult, abandoned: bool) -> Option<BatchResult> {
+        let unexpected = |r: &OpResult| WireError::internal(format!("unexpected answer {r:?}"));
+        match meta {
+            OpMeta::Query { group, nkeys } => {
+                let prefix = match result {
+                    OpResult::Prefix(p) => {
+                        let m = self.min_useful.get(group).copied().unwrap_or(0);
+                        let hit = p.ready + p.pending;
+                        if hit == 0 || hit < m {
+                            self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "absent")], *nkeys as f64);
+                            Prefix::miss(CallStatus::Ok)
+                        } else {
+                            self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "ready")], p.ready as f64);
+                            self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "pending")], p.pending as f64);
+                            self.metrics.add("kvpool_sdk_query_blocks_total", &[("result", "absent")], nkeys.saturating_sub(hit) as f64);
+                            Prefix { ready: p.ready, pending: p.pending, eta_ms: p.eta_ms, tiers: p.tiers, status: CallStatus::Ok }
+                        }
+                    }
+                    OpResult::Error(e) => Prefix::miss(self.error_status(sh, Some(*group), e, "query")),
+                    r => Prefix::miss(CallStatus::Error(unexpected(&r))),
+                };
+                Some(BatchResult::Prefix(prefix))
+            }
+            OpMeta::Acquire { group, lease, sent_at } => {
+                let out = match result {
+                    OpResult::Lease(view) => {
+                        let hit = view.ready + view.pending;
+                        let m = self.min_useful.get(group).copied().unwrap_or(0);
+                        if hit == 0 {
+                            Lease { id: *lease, group: *group, epoch: Some(view.epoch), ready: 0, pending: 0, slots: Vec::new(), status: CallStatus::Ok }
+                        } else if abandoned || hit < m {
+                            if abandoned {
+                                self.metrics.inc("kvpool_sdk_late_grants_total", &[("kind", "lease")]);
+                            }
+                            self.defer_internal(sh, Op::Release { lease: *lease, from: 0 }, OpMeta::Release);
+                            Lease { id: *lease, group: *group, epoch: Some(view.epoch), ready: 0, pending: 0, slots: Vec::new(), status: CallStatus::Ok }
+                        } else {
+                            let snap = LeaseSnapshot {
+                                id: *lease,
+                                epoch: view.epoch,
+                                ready: view.ready,
+                                pending: view.pending,
+                                slots: view.slots.clone(),
+                                expires_in_ms: view.expires_in_ms,
+                                lost: None,
+                            };
+                            let expires_at = *sent_at + Duration::from_millis(view.expires_in_ms as u64);
+                            sh.leases.insert(*lease, LeaseEntry { conn: sh.conn, snap, expires_at });
+                            Lease { id: *lease, group: *group, epoch: Some(view.epoch), ready: view.ready, pending: view.pending, slots: view.slots, status: CallStatus::Ok }
+                        }
+                    }
+                    OpResult::Error(e) => Lease::miss(*lease, *group, self.error_status(sh, Some(*group), e, "acquire")),
+                    r => Lease::miss(*lease, *group, CallStatus::Error(unexpected(&r))),
+                };
+                Some(BatchResult::Lease(out))
+            }
+            OpMeta::Reserve { group, reservation } => {
+                let out = match result {
+                    OpResult::Reserved(v) => {
+                        if abandoned {
+                            self.metrics.inc("kvpool_sdk_late_grants_total", &[("kind", "reservation")]);
+                            self.defer_internal(sh, Op::Commit { reservation: *reservation, ok: false, failed: Vec::new() }, OpMeta::Commit);
+                            Reservation::miss(*reservation, *group, CallStatus::Timeout)
+                        } else {
+                            sh.reservations.insert(*reservation, ResEntry { conn: sh.conn, lost: None });
+                            Reservation { id: *reservation, group: *group, epoch: Some(v.epoch), slots: v.slots, status: CallStatus::Ok }
+                        }
+                    }
+                    OpResult::Error(e) => Reservation::miss(*reservation, *group, self.error_status(sh, Some(*group), e, "reserve")),
+                    r => Reservation::miss(*reservation, *group, CallStatus::Error(unexpected(&r))),
+                };
+                Some(BatchResult::Reservation(out))
+            }
+            OpMeta::Extend { lease } => {
+                if let OpResult::Error(e) = result {
+                    self.metrics.inc("kvpool_sdk_deferred_errors_total", &[("op", "extend")]);
+                    if matches!(e, WireError::Gone | WireError::Expired) {
+                        self.lose_lease(sh, *lease, e);
+                    }
+                }
+                None
+            }
+            meta => {
+                if let OpResult::Error(e) = result {
+                    self.metrics.inc("kvpool_sdk_deferred_errors_total", &[("op", meta.label())]);
+                    tracing::debug!(op = meta.label(), error = %e, "kvpool: deferred op failed");
+                }
+                None
+            }
+        }
+    }
+
+    /// The daemon answered `req_id` (or the batch as a whole failed).
+    fn complete(&self, req_id: u64, outcome: Result<Vec<OpResult>, WireError>) {
+        let mut sh = self.shared.lock();
+        let Some(p) = sh.pending.remove(&req_id) else { return };
+        let results: Vec<OpResult> = match outcome {
+            Ok(r) if r.len() == p.metas.len() => r,
+            Ok(r) => {
+                let e = WireError::internal(format!("{} results for {} ops", r.len(), p.metas.len()));
+                vec![OpResult::Error(e); p.metas.len()]
+            }
+            Err(e) => vec![OpResult::Error(e); p.metas.len()],
+        };
+        let mut out = Vec::with_capacity(p.metas.len() - p.first_sync);
+        for (i, (meta, result)) in p.metas.iter().zip(results).enumerate() {
+            let r = self.apply(&mut sh, meta, result, p.abandoned);
+            if i >= p.first_sync {
+                if let Some(r) = r {
+                    out.push(r);
+                }
+            }
+        }
+        self.update_gauges(&sh);
+        if let (Some(tx), false) = (p.reply, p.abandoned) {
+            let _ = tx.try_send(out);
+        }
+    }
+
+    fn on_event(&self, ev: SessionEvent) {
+        let mut sh = self.shared.lock();
+        match ev {
+            SessionEvent::LeaseUpdate(view) => {
+                let conn = sh.conn;
+                let Some(e) = sh.leases.get_mut(&view.lease) else { return };
+                if e.conn != conn || e.snap.lost.is_some() || e.snap.epoch != view.epoch {
+                    return;
+                }
+                e.snap.ready = view.ready;
+                e.snap.pending = view.pending;
+                e.snap.slots = view.slots;
+                e.snap.expires_in_ms = view.expires_in_ms;
+                e.expires_at = Instant::now() + Duration::from_millis(view.expires_in_ms as u64);
+                self.push_wakeup(&mut sh, Wakeup::LeaseUpdated(view.lease));
+            }
+            SessionEvent::LeaseLost { lease, error } => self.lose_lease(&mut sh, lease, error),
+            SessionEvent::QueryReady { notify, .. } => self.push_wakeup(&mut sh, Wakeup::QueryReady(notify)),
+            SessionEvent::ReservationLost { reservation, error } => {
+                if let Some(e) = sh.reservations.get_mut(&reservation) {
+                    if e.lost.is_none() {
+                        e.lost = Some(error.clone());
+                        self.push_wakeup(&mut sh, Wakeup::ReservationLost(reservation, error));
+                    }
+                }
+            }
+            SessionEvent::GpuResyncRequested => self.push_wakeup(&mut sh, Wakeup::GpuResyncRequested),
+        }
+        self.update_gauges(&sh);
+    }
+
+    /// The connection is gone: everything it held is void.
+    fn teardown(&self) {
+        let mut sh = self.shared.lock();
+        sh.pending.clear();
+        sh.outbound.clear();
+        let dropped = sh.deferred.len();
+        sh.deferred.clear();
+        sh.auto_flush_at = None;
+        if dropped > 0 {
+            self.metrics.add("kvpool_sdk_dropped_ops_total", &[], dropped as f64);
+        }
+        sh.backoff.clear();
+        sh.overloaded_until = None;
+        let conn = sh.conn;
+        let mut lost: Vec<LeaseId> = sh.leases.iter().filter(|(_, e)| e.conn == conn && e.snap.lost.is_none()).map(|(&id, _)| id).collect();
+        lost.sort();
+        for id in lost {
+            self.lose_lease(&mut sh, id, WireError::Gone);
+        }
+        let mut lost_res: Vec<ReservationId> = sh.reservations.iter().filter(|(_, e)| e.conn == conn && e.lost.is_none()).map(|(&id, _)| id).collect();
+        lost_res.sort();
+        for id in lost_res {
+            sh.reservations.get_mut(&id).unwrap().lost = Some(WireError::Gone);
+            self.push_wakeup(&mut sh, Wakeup::ReservationLost(id, WireError::Gone));
+        }
+        if sh.closing {
+            self.set_state(&mut sh, SessionState::Closed);
+        } else {
+            self.set_state(&mut sh, SessionState::Detached);
+            self.push_wakeup(&mut sh, Wakeup::StateChanged);
+        }
+        self.update_gauges(&sh);
+    }
+}
+
+fn reason_label(e: &WireError) -> &'static str {
+    match e {
+        WireError::Gone => "gone",
+        WireError::Expired => "expired",
+        WireError::EpochChanged { .. } => "epoch_changed",
+        _ => "error",
+    }
+}
+
+// ---- connection -------------------------------------------------------------
+
+enum HandshakeError {
+    /// Reconnecting cannot help.
+    Fatal(WireError),
+    Retry(String),
+}
+
+impl<E: std::fmt::Display> From<E> for HandshakeError {
+    fn from(e: E) -> Self {
+        HandshakeError::Retry(e.to_string())
+    }
+}
+
+struct Connected {
+    stream: UnixStream,
+    reply: HelloReply,
+    pool: Option<PoolHandle>,
+    generation: Option<ReplicaGeneration>,
+}
+
+/// Waits for the reply to `req_id`, skipping events.
+fn await_reply(stream: &UnixStream, req_id: u64) -> Result<(Frame, Vec<std::os::fd::OwnedFd>), HandshakeError> {
+    loop {
+        let Some((frame, fds)) = recv_frame_with_fds(stream)? else {
+            return Err(HandshakeError::Retry("connection closed during hello".into()));
+        };
+        if !frame.flags.is_event() && frame.req_id == req_id {
+            return Ok((frame, fds));
+        }
+    }
+}
+
+fn handshake(inner: &Inner, first: bool) -> Result<Connected, HandshakeError> {
+    let cfg = &inner.cfg;
+    let stream = UnixStream::connect(&cfg.socket)?;
+    {
+        let mut sh = inner.shared.lock();
+        if sh.closing {
+            return Err(HandshakeError::Retry("closing".into()));
+        }
+        sh.handshaking = Some(stream.try_clone()?);
+    }
+    let result = handshake_on(inner, stream, first);
+    inner.shared.lock().handshaking = None;
+    result
+}
+
+fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connected, HandshakeError> {
+    let cfg = &inner.cfg;
+    // Pre-faulting a large pool takes time on the daemon side.
+    let timeout = if cfg.populate { Duration::from_secs(300) } else { cfg.connect_timeout.max(Duration::from_secs(2)) };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let hello = Hello {
+        numa: cfg.numa,
+        schema: Some(cfg.schema.clone()),
+        want_pool_fds: cfg.want_pool,
+        populate: cfg.populate,
+        ..Hello::new(cfg.role, cfg.client_name.clone())
+    };
+    write_frame(&mut &stream, Flags::NONE, 1, &DaemonRequest::Hello(hello))?;
+    let (frame, fds) = await_reply(&stream, 1)?;
+    let reply = match frame.decode::<DaemonResponse>()? {
+        DaemonResponse::Hello(r) => r,
+        DaemonResponse::Error(e @ (WireError::SchemaMismatch { .. } | WireError::VersionMismatch { .. })) => return Err(HandshakeError::Fatal(e)),
+        DaemonResponse::Error(e) => return Err(HandshakeError::Retry(e.to_string())),
+        other => return Err(HandshakeError::Retry(format!("unexpected hello answer {other:?}"))),
+    };
+    let pool = if cfg.want_pool {
+        let info = reply.pool.as_ref().ok_or_else(|| HandshakeError::Retry("daemon sent no pool".into()))?;
+        Some(PoolHandle::attach_with(info, fds, cfg.populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
+    } else {
+        None
+    };
+    let mut generation = None;
+    if let Some(spec) = &cfg.replica {
+        let batch = WireBatch { epoch: reply.pool.as_ref().map(|p| p.epoch), ops: vec![Op::RegisterReplica { spec: spec.clone() }] };
+        write_frame(&mut &stream, Flags::NONE, 2, &DaemonRequest::Batch(batch))?;
+        let (frame, _) = await_reply(&stream, 2)?;
+        let result = match frame.decode::<DaemonResponse>()? {
+            DaemonResponse::Batch(BatchReply { results }) => results.into_iter().next(),
+            DaemonResponse::Error(e) => Some(OpResult::Error(e)),
+            _ => None,
+        };
+        match result {
+            Some(OpResult::Registered { generation: g }) => generation = Some(g),
+            Some(OpResult::Error(e)) if first && matches!(e, WireError::BadRequest { .. } | WireError::SchemaMismatch { .. }) => {
+                return Err(HandshakeError::Fatal(e));
+            }
+            other => tracing::warn!(replica = %spec.name, answer = ?other, "kvpool: replica registration failed"),
+        }
+    }
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    stream.set_nonblocking(true)?;
+    Ok(Connected { stream, reply, pool, generation })
+}
+
+fn install(inner: &Inner, c: &Connected) {
+    let mut sh = inner.shared.lock();
+    let epoch = c.reply.pool.as_ref().map(|p| p.epoch);
+    if sh.connected_once {
+        inner.metrics.inc("kvpool_sdk_reconnects_total", &[]);
+    }
+    sh.connected_once = true;
+    sh.conn += 1;
+    sh.epoch = epoch;
+    if let Some(p) = &c.pool {
+        sh.pool = Some(p.clone());
+    }
+    sh.generation = c.generation;
+    inner.metrics.set("kvpool_sdk_epoch", &[], epoch.map_or(0.0, |e| e.0 as f64));
+    inner.set_state(&mut sh, SessionState::Connected { session: c.reply.session, epoch: epoch.unwrap_or_default() });
+    inner.push_wakeup(&mut sh, Wakeup::StateChanged);
+    if c.generation.is_some() {
+        inner.push_wakeup(&mut sh, Wakeup::GpuResyncRequested);
+    }
+}
+
+/// Serves one connection until it breaks or the session closes. Returns
+/// true when the session closed.
+fn run(inner: &Inner, mut stream: UnixStream) -> bool {
+    let mut decoder = FrameDecoder::new();
+    let mut wbuf: Vec<u8> = Vec::new();
+    let mut rbuf = vec![0u8; 256 << 10];
+    let mut close_deadline: Option<Instant> = None;
+    loop {
+        // Collect work from callers.
+        let timeout = {
+            let mut sh = inner.shared.lock();
+            let now = Instant::now();
+            if sh.auto_flush_at.is_some_and(|t| t <= now) {
+                inner.flush_locked(&mut sh);
+            }
+            while let Some(f) = sh.outbound.pop_front() {
+                wbuf.extend_from_slice(&f);
+            }
+            if sh.closing {
+                let deadline = *close_deadline.get_or_insert(now + CLOSE_GRACE);
+                if (wbuf.is_empty() && sh.pending.is_empty()) || now >= deadline {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return true;
+                }
+                Some(deadline - now)
+            } else {
+                sh.auto_flush_at.map(|t| t.saturating_duration_since(now))
+            }
+        };
+        let mut events = libc::POLLIN;
+        if !wbuf.is_empty() {
+            events |= libc::POLLOUT;
+        }
+        let revents = match poll(&[(stream.as_raw_fd(), events), (inner.cmd.raw(), libc::POLLIN)], timeout) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "kvpool: poll failed");
+                return false;
+            }
+        };
+        if revents[1] != 0 {
+            inner.cmd.reset();
+        }
+        if !wbuf.is_empty() && revents[0] & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0 {
+            let mut written = 0;
+            while written < wbuf.len() {
+                match stream.write(&wbuf[written..]) {
+                    Ok(0) => return false,
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        tracing::info!(error = %e, "kvpool: daemon connection lost");
+                        return false;
+                    }
+                }
+            }
+            wbuf.drain(..written);
+        }
+        if revents[0] & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            loop {
+                match stream.read(&mut rbuf) {
+                    Ok(0) => {
+                        tracing::info!("kvpool: daemon closed the connection");
+                        return false;
+                    }
+                    Ok(n) => decoder.push(&rbuf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        tracing::info!(error = %e, "kvpool: daemon connection lost");
+                        return false;
+                    }
+                }
+            }
+            loop {
+                match decoder.next_frame() {
+                    Ok(Some(frame)) => dispatch(inner, frame),
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "kvpool: protocol error from daemon");
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dispatch(inner: &Inner, frame: Frame) {
+    let msg = match frame.decode::<DaemonResponse>() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(error = %e, "kvpool: undecodable frame from daemon");
+            if frame.flags.is_reply() {
+                inner.complete(frame.req_id, Err(WireError::internal(e.to_string())));
+            }
+            return;
+        }
+    };
+    if frame.flags.is_event() {
+        if let DaemonResponse::Event(ev) = msg {
+            inner.on_event(ev);
+        }
+        return;
+    }
+    match msg {
+        DaemonResponse::Batch(BatchReply { results }) => inner.complete(frame.req_id, Ok(results)),
+        DaemonResponse::Error(e) => inner.complete(frame.req_id, Err(e)),
+        _ => inner.complete(frame.req_id, Err(WireError::internal("unexpected reply kind"))),
+    }
+}
+
+/// Waits `d` or until the session closes.
+fn sleep_unless_closed(inner: &Inner, d: Duration) -> bool {
+    let until = Instant::now() + d;
+    loop {
+        if inner.shared.lock().closing {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        let _ = poll(&[(inner.cmd.raw(), libc::POLLIN)], Some(until - now));
+        inner.cmd.reset();
+    }
+}
+
+fn io_main(inner: Arc<Inner>) {
+    let mut backoff = INITIAL_BACKOFF;
+    let mut first = true;
+    loop {
+        if inner.shared.lock().closing {
+            break;
+        }
+        match handshake(&inner, first) {
+            Ok(c) => {
+                backoff = INITIAL_BACKOFF;
+                install(&inner, &c);
+                let closed = run(&inner, c.stream);
+                inner.teardown();
+                if closed {
+                    break;
+                }
+            }
+            Err(HandshakeError::Fatal(e)) => {
+                tracing::error!(error = %e, socket = %inner.cfg.socket.display(), "kvpool: daemon refused the session");
+                let mut sh = inner.shared.lock();
+                if first {
+                    sh.fatal = Some(e);
+                    inner.state_cv.notify_all();
+                    return;
+                }
+                if sh.state != SessionState::Detached {
+                    inner.set_state(&mut sh, SessionState::Detached);
+                }
+                backoff = inner.cfg.reconnect_backoff_max;
+            }
+            Err(HandshakeError::Retry(e)) => {
+                tracing::debug!(error = %e, socket = %inner.cfg.socket.display(), "kvpool: daemon not reachable");
+                let mut sh = inner.shared.lock();
+                if sh.state == SessionState::Connecting {
+                    inner.set_state(&mut sh, SessionState::Detached);
+                }
+            }
+        }
+        first = false;
+        if sleep_unless_closed(&inner, backoff) {
+            break;
+        }
+        backoff = (backoff * 2).min(inner.cfg.reconnect_backoff_max.max(INITIAL_BACKOFF));
+    }
+    let mut sh = inner.shared.lock();
+    inner.set_state(&mut sh, SessionState::Closed);
+}
+
+fn close_handle(h: &Handle) {
+    let inner = &h.inner;
+    {
+        let mut sh = inner.shared.lock();
+        if !sh.closing {
+            inner.flush_locked(&mut sh);
+            sh.closing = true;
+        }
+        if let Some(s) = sh.handshaking.take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+    inner.cmd.signal();
+    let thread = h.thread.lock().take();
+    if let Some(t) = thread {
+        if t.thread().id() != std::thread::current().id() {
+            let _ = t.join();
+        }
+    }
+    let mut sh = inner.shared.lock();
+    inner.set_state(&mut sh, SessionState::Closed);
+}
+
+// ---- public API -----------------------------------------------------------------
 
 impl CacheSession {
     /// Validates the config, starts the I/O thread and waits up to
@@ -267,84 +1110,239 @@ impl CacheSession {
     /// (`SchemaMismatch`, `VersionMismatch`); an unreachable daemon yields a
     /// `Detached` session.
     pub fn connect(cfg: SessionConfig) -> Result<Self, SdkError> {
-        let _ = cfg;
-        todo!("package E")
+        cfg.schema.validate().map_err(|e| SdkError::Config(e.to_string()))?;
+        if !matches!(cfg.role, Role::Scheduler | Role::Worker) {
+            return Err(SdkError::Config(format!("a cache session is a scheduler or worker, not {:?}", cfg.role)));
+        }
+        if cfg.socket.as_os_str().is_empty() {
+            return Err(SdkError::Config("daemon socket path is empty".into()));
+        }
+        let mut min_useful = HashMap::new();
+        for g in &cfg.schema.groups {
+            min_useful.insert(g.id, cfg.schema.min_useful_blocks(g.id).map_err(|e| SdkError::Config(e.to_string()))?);
+        }
+        let inner = Arc::new(Inner {
+            min_useful,
+            shared: Mutex::new(Shared {
+                state: SessionState::Connecting,
+                conn: 0,
+                connected_once: false,
+                epoch: None,
+                pool: None,
+                generation: None,
+                deferred: Vec::new(),
+                auto_flush_at: None,
+                outbound: VecDeque::new(),
+                pending: HashMap::new(),
+                leases: HashMap::new(),
+                reservations: HashMap::new(),
+                backoff: HashMap::new(),
+                overloaded_until: None,
+                wakeups: VecDeque::new(),
+                fatal: None,
+                closing: false,
+                handshaking: None,
+            }),
+            state_cv: Condvar::new(),
+            wake: EventFd::new()?,
+            cmd: EventFd::new()?,
+            next_req: AtomicU64::new(16),
+            next_lease: AtomicU64::new(1),
+            next_reservation: AtomicU64::new(1),
+            metrics: Registry::default(),
+            cfg,
+        });
+        {
+            let mut sh = inner.shared.lock();
+            inner.set_state(&mut sh, SessionState::Connecting);
+        }
+        let io = inner.clone();
+        let name = format!("kvpool-session-{}", inner.cfg.client_name);
+        let thread = std::thread::Builder::new().name(name.chars().take(15).collect()).spawn(move || io_main(io))?;
+        let session = CacheSession { handle: Arc::new(Handle { inner: inner.clone(), thread: Mutex::new(Some(thread)) }) };
+        let until = Instant::now() + inner.cfg.connect_timeout;
+        let mut sh = inner.shared.lock();
+        loop {
+            if let Some(e) = sh.fatal.clone() {
+                drop(sh);
+                session.close();
+                return Err(SdkError::Wire(e));
+            }
+            if sh.state != SessionState::Connecting || inner.state_cv.wait_until(&mut sh, until).timed_out() {
+                break;
+            }
+        }
+        if let Some(e) = sh.fatal.clone() {
+            drop(sh);
+            session.close();
+            return Err(SdkError::Wire(e));
+        }
+        drop(sh);
+        Ok(session)
+    }
+
+    fn inner(&self) -> &Inner {
+        &self.handle.inner
     }
 
     pub fn state(&self) -> SessionState {
-        todo!("package E")
+        self.inner().shared.lock().state.clone()
     }
 
     pub fn epoch(&self) -> Option<PoolEpoch> {
-        todo!("package E")
+        self.inner().shared.lock().epoch
     }
 
     pub fn schema(&self) -> &Schema {
-        todo!("package E")
+        &self.inner().cfg.schema
+    }
+
+    pub fn config(&self) -> &SessionConfig {
+        &self.inner().cfg
+    }
+
+    /// Generation of this session's replica registration, if registered.
+    pub fn replica_generation(&self) -> Option<ReplicaGeneration> {
+        self.inner().shared.lock().generation
     }
 
     pub fn query(&self, group: u32, keys: &[BlockKey], opts: &QueryOptions) -> Prefix {
-        let _ = (group, keys, opts);
-        todo!("package E")
+        let item = BatchItem::Query { group, keys: keys.to_vec(), opts: opts.clone() };
+        match self.call(vec![item], opts.deadline, "query").pop() {
+            Some(BatchResult::Prefix(p)) => p,
+            _ => unreachable!("one query yields one prefix"),
+        }
     }
 
     pub fn acquire(&self, group: u32, keys: &[BlockKey], opts: &AcquireOptions) -> Lease {
-        let _ = (group, keys, opts);
-        todo!("package E")
+        let item = BatchItem::Acquire { group, keys: keys.to_vec(), opts: opts.clone() };
+        match self.call(vec![item], opts.deadline, "acquire").pop() {
+            Some(BatchResult::Lease(l)) => l,
+            _ => unreachable!("one acquire yields one lease"),
+        }
     }
 
     pub fn lease_state(&self, lease: LeaseId) -> Option<LeaseSnapshot> {
-        let _ = lease;
-        todo!("package E")
+        let sh = self.inner().shared.lock();
+        let e = sh.leases.get(&lease)?;
+        let mut snap = e.snap.clone();
+        let now = Instant::now();
+        snap.expires_in_ms = ms(e.expires_at.saturating_duration_since(now));
+        if snap.lost.is_none() && now >= e.expires_at {
+            snap.lost = Some(WireError::Expired);
+        }
+        Some(snap)
+    }
+
+    fn defer(&self, op: Op, meta: OpMeta) {
+        let inner = self.inner();
+        let mut sh = inner.shared.lock();
+        if sh.closing || !sh.connected() {
+            inner.metrics.inc("kvpool_sdk_dropped_ops_total", &[]);
+            return;
+        }
+        inner.metrics.inc("kvpool_sdk_deferred_ops_total", &[("op", meta.label())]);
+        sh.deferred.push((op, meta));
     }
 
     /// Deferred. Moves the lease deadline to now + `ttl`.
     pub fn extend(&self, lease: LeaseId, ttl: Duration) {
-        let _ = (lease, ttl);
-        todo!("package E")
+        {
+            let mut sh = self.inner().shared.lock();
+            let conn = sh.conn;
+            match sh.leases.get_mut(&lease) {
+                Some(e) if e.conn == conn && e.snap.lost.is_none() => e.expires_at = Instant::now() + ttl,
+                _ => return,
+            }
+        }
+        self.defer(Op::Extend { lease, ttl_ms: ms(ttl) }, OpMeta::Extend { lease });
     }
 
     /// Deferred. Unpins the lease's keys from `from` on; 0 ends it.
     pub fn release(&self, lease: LeaseId, from: u32) {
-        let _ = (lease, from);
-        todo!("package E")
+        {
+            let mut sh = self.inner().shared.lock();
+            let conn = sh.conn;
+            let Some(e) = sh.leases.get_mut(&lease) else { return };
+            let live = e.conn == conn;
+            if from == 0 {
+                sh.leases.remove(&lease);
+                self.inner().update_gauges(&sh);
+            } else {
+                let s = &mut e.snap;
+                if from < s.ready {
+                    s.ready = from;
+                    s.slots.truncate(from as usize);
+                    s.pending = 0;
+                } else {
+                    s.pending = s.pending.min(from - s.ready);
+                }
+            }
+            if !live {
+                return;
+            }
+        }
+        self.defer(Op::Release { lease, from }, OpMeta::Release);
     }
 
     /// `parents` is parallel to `keys`.
     pub fn reserve(&self, group: u32, keys: &[BlockKey], parents: &[BlockKey], ttl: Option<Duration>, deadline: Option<Duration>) -> Reservation {
-        let _ = (group, keys, parents, ttl, deadline);
-        todo!("package E")
+        let item = BatchItem::Reserve { group, keys: keys.to_vec(), parents: parents.to_vec(), ttl };
+        match self.call(vec![item], deadline, "reserve").pop() {
+            Some(BatchResult::Reservation(r)) => r,
+            _ => unreachable!("one reserve yields one reservation"),
+        }
     }
 
     /// Deferred. Publishes the reservation except positions in `failed`;
     /// `ok == false` discards all of it.
     pub fn commit(&self, reservation: ReservationId, ok: bool, failed: &[u32]) {
-        let _ = (reservation, ok, failed);
-        todo!("package E")
+        {
+            let mut sh = self.inner().shared.lock();
+            let conn = sh.conn;
+            let Some(e) = sh.reservations.remove(&reservation) else { return };
+            self.inner().update_gauges(&sh);
+            if e.conn != conn {
+                return;
+            }
+        }
+        self.defer(Op::Commit { reservation, ok, failed: failed.to_vec() }, OpMeta::Commit);
     }
 
     /// Deferred.
     pub fn touch(&self, group: u32, keys: &[BlockKey]) {
-        let _ = (group, keys);
-        todo!("package E")
+        if !keys.is_empty() {
+            self.defer(Op::Touch { group, keys: keys.into() }, OpMeta::Touch);
+        }
     }
 
     /// Deferred.
     pub fn pin_prefix(&self, group: u32, keys: &[BlockKey], ttl: Duration) {
-        let _ = (group, keys, ttl);
-        todo!("package E")
+        if !keys.is_empty() {
+            self.defer(Op::PinPrefix { group, keys: keys.into(), ttl_ms: ms(ttl) }, OpMeta::PinPrefix);
+        }
     }
 
     /// Deferred. Load of this step and GPU cache events since the last report.
     pub fn report(&self, load: Option<LoadReport>, gpu_events: Vec<GpuEvent>) {
-        let _ = (load, gpu_events);
-        todo!("package E")
+        if let Some(report) = load {
+            self.defer(Op::ReportLoad { report }, OpMeta::ReportLoad);
+        }
+        if !gpu_events.is_empty() {
+            self.defer(Op::GpuEvents { events: gpu_events }, OpMeta::GpuEvents);
+        }
     }
 
     /// Hands the queued deferred ops to the I/O thread as one batch.
     /// Returns at once; fails only on a closed session.
     pub fn flush(&self) -> Result<(), SdkError> {
-        todo!("package E")
+        let inner = self.inner();
+        let mut sh = inner.shared.lock();
+        if sh.closing || sh.state == SessionState::Closed {
+            return Err(SdkError::Closed);
+        }
+        inner.flush_locked(&mut sh);
+        Ok(())
     }
 
     /// Several synchronous ops in one round trip.
@@ -354,34 +1352,172 @@ impl CacheSession {
 
     /// Readable while undrained wakeups exist (an eventfd).
     pub fn wakeup_fd(&self) -> RawFd {
-        todo!("package E")
+        self.inner().wake.raw()
     }
 
     pub fn drain_wakeups(&self) -> Vec<Wakeup> {
-        todo!("package E")
+        self.drain_wakeups_upto(usize::MAX)
+    }
+
+    /// At most `max` wakeups, oldest first; the fd stays readable while
+    /// some remain.
+    pub fn drain_wakeups_upto(&self, max: usize) -> Vec<Wakeup> {
+        let inner = self.inner();
+        let mut sh = inner.shared.lock();
+        let n = max.min(sh.wakeups.len());
+        let out: Vec<Wakeup> = sh.wakeups.drain(..n).collect();
+        if sh.wakeups.is_empty() {
+            inner.wake.reset();
+        }
+        out
     }
 
     /// Worker sessions: the pool of the current epoch.
     pub fn pool(&self) -> Option<PoolHandle> {
-        todo!("package E")
+        self.inner().shared.lock().pool.clone()
     }
 
     pub fn stats(&self) -> SessionStats {
-        todo!("package E")
+        let inner = self.inner();
+        let m = &inner.metrics;
+        let sh = inner.shared.lock();
+        SessionStats {
+            round_trips: m.get("kvpool_sdk_round_trips_total", &[]) as u64,
+            timeouts: m.total("kvpool_sdk_timeouts_total") as u64,
+            busy: m.total("kvpool_sdk_busy_total") as u64,
+            skipped: m.get("kvpool_sdk_skipped_queries_total", &[]) as u64,
+            reconnects: m.get("kvpool_sdk_reconnects_total", &[]) as u64,
+            deferred_ops: m.total("kvpool_sdk_deferred_ops_total") as u64,
+            live_leases: inner.live_leases(&sh) as u64,
+            live_reservations: sh.reservations.values().filter(|e| e.conn == sh.conn && e.lost.is_none()).count() as u64,
+        }
+    }
+
+    /// Every SDK metric of this session (`docs/v2/metrics.md`), keyed by
+    /// series name.
+    pub fn metrics(&self) -> std::collections::BTreeMap<String, f64> {
+        self.inner().metrics.export()
     }
 
     /// Releases everything this session holds and stops the I/O thread.
     pub fn close(&self) {
-        todo!("package E")
+        close_handle(&self.handle);
+    }
+
+    /// One round trip: the queued deferred ops followed by `items`.
+    fn call(&self, items: Vec<BatchItem>, deadline: Option<Duration>, label: &'static str) -> Vec<BatchResult> {
+        let inner = self.inner();
+        let start = Instant::now();
+        let deadline = deadline.unwrap_or(inner.cfg.default_deadline);
+        let n = items.len();
+        let mut out: Vec<Option<BatchResult>> = (0..n).map(|_| None).collect();
+        let mut sync_ops = Vec::new();
+        let mut sync_metas = Vec::new();
+        let mut positions = Vec::new();
+        let (conn, epoch, deferred) = {
+            let mut sh = inner.shared.lock();
+            for (i, item) in items.into_iter().enumerate() {
+                match inner.prepare(&sh, item, start) {
+                    Prepared::Done(r) => out[i] = Some(r),
+                    Prepared::Send(op, meta) => {
+                        sync_ops.push(op);
+                        sync_metas.push(meta);
+                        positions.push(i);
+                    }
+                }
+            }
+            if sync_ops.is_empty() {
+                return out.into_iter().map(Option::unwrap).collect();
+            }
+            sh.auto_flush_at = None;
+            (sh.conn, sh.epoch, std::mem::take(&mut sh.deferred))
+        };
+        let (mut ops, mut metas): (Vec<Op>, Vec<OpMeta>) = deferred.into_iter().unzip();
+        let first_sync = ops.len();
+        ops.extend(sync_ops);
+        metas.extend(sync_metas.iter().cloned());
+        let req_id = inner.next_req.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_frame(Flags::NONE, req_id, &DaemonRequest::Batch(WireBatch { epoch, ops }));
+        let miss_all = |out: &mut Vec<Option<BatchResult>>, status: CallStatus| {
+            for (&i, meta) in positions.iter().zip(&sync_metas) {
+                out[i] = Some(miss_for(meta, status.clone()));
+            }
+        };
+        let (tx, rx) = bounded(1);
+        {
+            let mut sh = inner.shared.lock();
+            if sh.closing || !sh.connected() || sh.conn != conn {
+                let st = if sh.closing { CallStatus::Closed } else { CallStatus::Detached };
+                drop(sh);
+                miss_all(&mut out, st);
+                return out.into_iter().map(Option::unwrap).collect();
+            }
+            match frame {
+                Ok(frame) => {
+                    sh.pending.insert(req_id, Pending { metas, first_sync, reply: Some(tx), abandoned: false });
+                    sh.outbound.push_back(frame);
+                    inner.metrics.inc("kvpool_sdk_round_trips_total", &[]);
+                }
+                Err(e) => {
+                    drop(sh);
+                    miss_all(&mut out, CallStatus::Error(WireError::bad_request(e.to_string())));
+                    return out.into_iter().map(Option::unwrap).collect();
+                }
+            }
+        }
+        inner.cmd.signal();
+        let results = match rx.recv_timeout(deadline.saturating_sub(start.elapsed())) {
+            Ok(r) => Ok(r),
+            Err(RecvTimeoutError::Timeout) => {
+                let mut sh = inner.shared.lock();
+                if let Some(p) = sh.pending.get_mut(&req_id) {
+                    p.abandoned = true;
+                    Err(CallStatus::Timeout)
+                } else {
+                    let closing = sh.closing;
+                    drop(sh);
+                    rx.try_recv().map_err(|_| if closing { CallStatus::Closed } else { CallStatus::Detached })
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(if inner.shared.lock().closing { CallStatus::Closed } else { CallStatus::Detached }),
+        };
+        inner.metrics.observe("kvpool_sdk_rpc_seconds", &[("op", label)], start.elapsed());
+        match results {
+            Ok(rs) => {
+                for (&i, r) in positions.iter().zip(rs) {
+                    out[i] = Some(r);
+                }
+            }
+            Err(st) => {
+                if st == CallStatus::Timeout {
+                    for meta in &sync_metas {
+                        inner.metrics.inc("kvpool_sdk_timeouts_total", &[("op", meta.label())]);
+                    }
+                }
+                miss_all(&mut out, st);
+            }
+        }
+        out.into_iter().map(Option::unwrap).collect()
     }
 }
 
+fn miss_for(meta: &OpMeta, status: CallStatus) -> BatchResult {
+    match meta {
+        OpMeta::Query { .. } => BatchResult::Prefix(Prefix::miss(status)),
+        OpMeta::Acquire { group, lease, .. } => BatchResult::Lease(Lease::miss(*lease, *group, status)),
+        OpMeta::Reserve { group, reservation } => BatchResult::Reservation(Reservation::miss(*reservation, *group, status)),
+        _ => unreachable!("only queries, acquires and reserves are synchronous"),
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum BatchItem {
     Query { group: u32, keys: Vec<BlockKey>, opts: QueryOptions },
     Acquire { group: u32, keys: Vec<BlockKey>, opts: AcquireOptions },
     Reserve { group: u32, keys: Vec<BlockKey>, parents: Vec<BlockKey>, ttl: Option<Duration> },
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub enum BatchResult {
     Prefix(Prefix),
     Lease(Lease),
@@ -401,7 +1537,9 @@ impl Batch<'_> {
 
     /// One result per item, in order; all share one deadline.
     pub fn send(self, deadline: Option<Duration>) -> Vec<BatchResult> {
-        let _ = (self.session, self.items, deadline);
-        todo!("package E")
+        if self.items.is_empty() {
+            return Vec::new();
+        }
+        self.session.call(self.items, deadline, "batch")
     }
 }

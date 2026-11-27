@@ -305,6 +305,7 @@ dependencies = [
  "kvpool-proto",
  "kvpool-sdk",
  "pyo3",
+ "serde_json",
 ]
 
 [[package]]
@@ -333,6 +334,8 @@ dependencies = [
  "kvpool-proto",
  "libc",
  "parking_lot",
+ "serde_bytes",
+ "serde_json",
  "thiserror",
  "tracing",
 ]

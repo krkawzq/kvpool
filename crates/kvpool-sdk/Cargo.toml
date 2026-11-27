@@ -15,6 +15,9 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 default = []
 # Exports the TransferEngine part of the C ABI.
 cuda = ["dep:kvpool-cuda"]
+# Fake daemon and router (`kvpool_sdk::testing`) and the `fake_server`
+# example the Python tests drive.
+testing = []
 
 [dependencies]
 kvpool-core.workspace = true
@@ -23,5 +26,13 @@ kvpool-cuda = { workspace = true, optional = true }
 crossbeam-channel.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
+serde_bytes.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[[example]]
+name = "fake_server"
+required-features = ["testing"]
+
+[dev-dependencies]
+serde_json.workspace = true

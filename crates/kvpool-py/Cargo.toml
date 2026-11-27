@@ -20,3 +20,4 @@ kvpool-proto.workspace = true
 kvpool-sdk.workspace = true
 kvpool-cuda.workspace = true
 pyo3.workspace = true
+serde_json.workspace = true

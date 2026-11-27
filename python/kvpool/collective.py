@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
-from kvpool._native import Staged, TransferEngine
+from kvpool._native import CudaError, Staged, TransferEngine, shard_range
 
 
 @runtime_checkable
@@ -50,6 +50,29 @@ def load_sharded(
     job; the staging area is released when it completes.
 
     Every rank of the group must call it with the same ``slots`` and
-    ``gpu_blocks`` order.
+    ``gpu_blocks`` order. A hook of world size 1 loads directly.
     """
-    raise NotImplementedError("package E")
+    total = len(slots)
+    if hook.world_size <= 1:
+        return engine.load(group, epoch, slots, gpu_blocks, after_stream=stream)
+    start, end = shard_range(total, hook.world_size, hook.rank)
+    staged = engine.stage(group, epoch, slots[start:end], total, after_stream=stream)
+    try:
+        done = engine.wait([staged.job])
+        if not done:
+            raise CudaError(f"staging job {staged.job} did not complete")
+        if not done[0].ok:
+            raise CudaError(f"staging job {staged.job} failed: {done[0].error}")
+        hook.all_gather(staged, stream)
+    except BaseException:
+        engine.release_staging(staged.id)
+        raise
+    return engine.scatter(
+        group,
+        staged.gather_ptr,
+        staged.gather_bytes,
+        total,
+        gpu_blocks,
+        after_stream=stream,
+        release=staged.id,
+    )
