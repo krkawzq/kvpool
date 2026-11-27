@@ -5,14 +5,20 @@
 //! The same layout is used in the host pool and in slot files, so demotion
 //! and promotion copy whole slots and remote readers can check what they
 //! fetched. Any buffer that ends where a slot ends (the whole slot, or just
-//! its last page during a recovery scan) carries the header at its end. A header is valid only if magic, version, fingerprint, length and
-//! checksum all match; anything else is treated as a miss.
+//! its last page during a recovery scan) carries the header at its end. A
+//! header is valid only if magic, version, fingerprint, length and checksum
+//! all match; anything else is treated as a miss.
+//!
+//! Every checksum (the header's own and the data checksum) is CRC-32C
+//! (Castagnoli), which x86 computes in hardware (SSE4.2) and RDMA readers can
+//! verify at memory bandwidth. [`checksum`] is the one function all writers
+//! and verifiers use.
 
 use crate::BlockKey;
 
 pub const HEADER_BYTES: usize = 512;
 const MAGIC: u64 = u64::from_le_bytes(*b"KVPOOL01");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Fixed little-endian layout; the remaining bytes up to `HEADER_BYTES` are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +33,7 @@ pub struct SlotHeader {
     /// pins instead, so the field carries no meaning there.
     pub generation: u32,
     pub data_len: u32,
-    /// CRC-32 of the `data_len` bytes at the start of the slot, when known.
+    /// CRC-32C of the `data_len` bytes at the start of the slot, when known.
     /// Published host blocks carry this checksum so remote readers can reject
     /// snapshots torn by concurrent slot reuse after a control disconnect.
     pub crc: Option<u32>,
@@ -47,7 +53,7 @@ impl SlotHeader {
         h[56..60].copy_from_slice(&self.data_len.to_le_bytes());
         h[60..64].copy_from_slice(&self.crc.unwrap_or(0).to_le_bytes());
         h[64..68].copy_from_slice(&u32::from(self.crc.is_some()).to_le_bytes());
-        let own = crc32fast::hash(&h[0..68]);
+        let own = checksum(&h[0..68]);
         h[68..72].copy_from_slice(&own.to_le_bytes());
     }
 
@@ -59,7 +65,7 @@ impl SlotHeader {
         let u32_at = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
         let u128_at = |o: usize| u128::from_le_bytes(h[o..o + 16].try_into().unwrap());
-        if u64_at(0) != MAGIC || u32_at(8) != VERSION || u32_at(68) != crc32fast::hash(&h[0..68]) {
+        if u64_at(0) != MAGIC || u32_at(8) != VERSION || u32_at(68) != checksum(&h[0..68]) {
             return None;
         }
         let hdr = SlotHeader {
@@ -77,8 +83,18 @@ impl SlotHeader {
     /// a header without a checksum never matches.
     pub fn data_matches(&self, slot: &[u8]) -> bool {
         let end = self.data_len as usize;
-        end + HEADER_BYTES <= slot.len() && self.crc == Some(crc32fast::hash(&slot[..end]))
+        end + HEADER_BYTES <= slot.len() && self.crc == Some(checksum(&slot[..end]))
     }
+}
+
+/// CRC-32C of `data`.
+pub fn checksum(data: &[u8]) -> u32 {
+    crc32c::crc32c(data)
+}
+
+/// Continues a CRC-32C over `data`, for checksums computed in pieces.
+pub fn checksum_append(crc: u32, data: &[u8]) -> u32 {
+    crc32c::crc32c_append(crc, data)
 }
 
 /// Smallest page-aligned slot holding `data_len` bytes and a header.
@@ -99,7 +115,7 @@ mod tests {
         let mut slot = vec![0u8; slot_bytes_for(1000)];
         slot[..1000].fill(0xab);
         let mut h = sample();
-        h.crc = Some(crc32fast::hash(&slot[..1000]));
+        h.crc = Some(checksum(&slot[..1000]));
         h.encode(&mut slot);
         let back = SlotHeader::decode(&slot, 0xfeed).expect("valid header");
         assert_eq!(back, h);
@@ -111,6 +127,26 @@ mod tests {
         let unchecked = SlotHeader { crc: None, ..h };
         unchecked.encode(&mut slot);
         assert_eq!(SlotHeader::decode(&slot, 0xfeed), Some(unchecked));
+    }
+
+    #[test]
+    fn checksum_is_crc32c() {
+        // Standard CRC-32C check value and an RFC 3720 (iSCSI) test vector.
+        assert_eq!(checksum(b"123456789"), 0xe306_9283);
+        assert_eq!(checksum(&[0u8; 32]), 0x8a91_36aa);
+        let data: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        assert_eq!(checksum_append(checksum(&data[..300]), &data[300..]), checksum(&data));
+    }
+
+    #[test]
+    fn headers_of_other_versions_are_misses() {
+        let mut slot = vec![0u8; slot_bytes_for(1000)];
+        sample().encode(&mut slot);
+        let at = slot.len() - HEADER_BYTES;
+        slot[at + 8..at + 12].copy_from_slice(&1u32.to_le_bytes());
+        let own = checksum(&slot[at..at + 68]);
+        slot[at + 68..at + 72].copy_from_slice(&own.to_le_bytes());
+        assert!(SlotHeader::decode(&slot, 0xfeed).is_none(), "a version-1 header is not read");
     }
 
     #[test]

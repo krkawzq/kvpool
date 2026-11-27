@@ -6,7 +6,8 @@
 //! - [`types`]: identifiers and records that also travel on the wire;
 //! - [`pool`]: host pool geometry as clients map it;
 //! - [`index`]: the [`index::BlockIndex`] contract of a node's placement state;
-//! - [`header`], [`alloc`]: slot header format and slot allocator.
+//! - [`sharded`]: the production [`index::BlockIndex`], [`ShardedIndex`];
+//! - [`header`], [`alloc`]: slot header format and slot allocators.
 
 pub mod alloc;
 #[cfg(any(test, feature = "reference"))]
@@ -18,6 +19,7 @@ pub mod pool;
 #[cfg(any(test, feature = "reference"))]
 pub mod reference;
 pub mod schema;
+pub mod sharded;
 pub mod types;
 
 use std::path::Path;
@@ -26,6 +28,7 @@ pub use index::{BlockIndex, IndexConfig, IndexError, NowMs, SlotRef};
 pub use key::{BlockExtra, BlockKey, KeyChain, KeyList, Namespace, SHARDS};
 pub use pool::HostPoolView;
 pub use schema::{GroupKind, GroupSpec, Replication, Schema, SchemaError};
+pub use sharded::ShardedIndex;
 pub use types::*;
 
 pub const PAGE: usize = 4096;
@@ -88,5 +91,10 @@ mod tests {
     #[test]
     fn reference_index_meets_the_contract() {
         crate::conformance::run_all(&|cfg| Box::new(crate::reference::ReferenceIndex::new(cfg)));
+    }
+
+    #[test]
+    fn sharded_index_meets_the_contract() {
+        crate::conformance::run_all(&|cfg| Box::new(crate::sharded::ShardedIndex::new(cfg)));
     }
 }
