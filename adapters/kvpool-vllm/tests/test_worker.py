@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+import time
+
 import numpy as np
 import pytest
 
@@ -161,7 +163,7 @@ class Session(SimpleNamespace):
 def make_worker(rank: int = 1, world: int = 4, collective: FakeCollective | None = None, **extra: Any) -> tuple[StubWorker, FakeEngine]:
     settings = Settings.from_extra({"kvpool_socket": "/s", "kvpool_fingerprint": "1", **extra})
     groups = pool_groups(offloading_config(tp=world), settings)
-    session = Session(epoch=0)
+    session = Session(epoch=0, state="connected")
     w = StubWorker(session, None, [(BASE, STRIDE)], groups, settings, rank=rank, world_size=world, device=None, collective=collective)  # type: ignore[arg-type]
     eng = FakeEngine()
     w._engine = eng  # type: ignore[assignment]
@@ -311,3 +313,38 @@ def test_backend_stats_are_the_engine_transfer_counters() -> None:
     assert stats is not None
     assert (stats["h2d_bytes"], stats["h2d_busy_us"], stats["d2h_jobs"], stats["h2d_failures"], stats["d2h_failures"]) == (1000.0, 5e5, 3.0, 2.0, 0.0)
     assert stats["d2h_bytes"] == 0.0
+
+
+def test_a_store_of_an_epoch_the_worker_reconnects_to_waits_for_it() -> None:
+    w, eng = make_worker(rank=0, world=1)
+    # The scheduler reconnected to the restarted daemon; this worker's
+    # session has not yet.
+    w._session.state = "detached"
+    w.submit_store(1, pointers([1, 2]), spec([5, 6], epoch=2))
+    w.submit_load(2, spec([7], epoch=2), pointers([3]))
+    assert eng.calls == [] and w.get_finished() == []
+    w._session.epoch, w._session.state = 2, "connected"
+    results = {r.job_id: r.success for r in w.get_finished()}
+    assert eng.calls[0] == ("remap", 2)
+    assert [c[0] for c in eng.calls[1:]] == ["store", "load"]
+    results.update({r.job_id: r.success for r in w.get_finished()})
+    assert results == {1: True, 2: True}
+
+
+def test_a_waiting_store_fails_after_epoch_wait_ms() -> None:
+    w, eng = make_worker(rank=0, world=1, kvpool_epoch_wait_ms=5)
+    w._session.state = "detached"
+    w.submit_store(1, pointers([1]), spec([5], epoch=2))
+    time.sleep(0.02)
+    (r,) = w.get_finished()
+    assert (r.job_id, r.success) == (1, False) and eng.calls == []
+
+
+def test_a_sharded_load_reports_its_whole_transfer_time() -> None:
+    hook = FakeCollective(rank=0, world_size=4)
+    w, eng = make_worker(rank=0, world=4, collective=hook)
+    w.submit_load(7, spec(list(range(8))), pointers(list(range(8))))
+    time.sleep(0.02)
+    # Stage at submission, all-gather and scatter now: the time covers all.
+    (r,) = w.get_finished()
+    assert r.success and r.transfer_time is not None and r.transfer_time >= 0.02

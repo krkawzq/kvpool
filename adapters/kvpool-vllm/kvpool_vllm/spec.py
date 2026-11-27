@@ -15,15 +15,14 @@ maps the pool itself and copies with ``kvpool.TransferEngine``.
 
 from __future__ import annotations
 
-import logging
-
 import kvpool
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingSpec, OffloadingWorker
 from vllm.v1.kv_offload.config import OffloadingConfig
 
 from kvpool_vllm.config import Settings, build_schema, check_engine, pool_groups
 
-logger = logging.getLogger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 # The frontend's names for a replica's data-parallel rank and the number of
 # replicas its Dynamo instance serves (``kvpool_dynamo.directory``).
@@ -83,6 +82,8 @@ class KvPoolSpec(OffloadingSpec):
                 client_name=self._client_name("scheduler"),
                 numa=s.numa,
                 default_deadline_ms=s.deadline_ms,
+                deadline_per_key_us=s.deadline_per_key_us,
+                max_deadline_ms=s.max_deadline_ms,
                 connect_timeout_ms=s.connect_timeout_ms,
                 lease_ttl_ms=s.lease_ttl_ms,
                 reservation_ttl_ms=s.reservation_ttl_ms,

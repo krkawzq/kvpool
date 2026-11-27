@@ -14,12 +14,17 @@ event's extra keys; they become the block's extra by the core rule
 keys match routed keys. Blocks whose KV depends on more (LoRA, prompt
 embeddings), partial blocks and blocks of unpooled groups are not reported,
 nor are their descendants.
+
+A stored run is handled in bulk: a run without extra keys skips the
+per-block split, its keys come from one ``chain_keys`` call (or, for the
+blocks of a request the scheduler has keyed already, from that request via
+``known``, with no hashing) and enter the map with one update.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import kvpool
@@ -28,19 +33,23 @@ from kvpool_vllm.keys import KEY_BYTES, NO_PARENT
 
 
 def _hash_id(h: Any) -> Any:
-    return bytes(h) if isinstance(h, (bytes, bytearray, memoryview)) else h
+    if type(h) is bytes:
+        return h
+    return bytes(h) if isinstance(h, (bytearray, memoryview)) else h
 
 
-class _Entry:
-    __slots__ = ("key", "ns")
+# A resident block: (pool key, chain namespace).
+_Entry = tuple[bytes, int]
 
-    def __init__(self, key: bytes, ns: int):
-        self.key = key
-        self.ns = ns
+
+# (group, block hashes of a stored run, pool key of its parent or None for a
+# run from the first block) -> the run's pool keys and namespace, when known.
+KnownRun = Callable[[int, Sequence[Any], "bytes | None"], "tuple[bytes, int] | None"]
 
 
 class GpuEventTranslator:
-    def __init__(self, schema: kvpool.Schema, block_tokens: Mapping[int, int], max_blocks: int):
+    def __init__(self, schema: kvpool.Schema, block_tokens: Mapping[int, int], max_blocks: int, known: KnownRun | None = None):
+        self._known = known
         self._schema = schema
         self._block_tokens = dict(block_tokens)
         self._max = max(1, max_blocks)
@@ -78,7 +87,7 @@ class GpuEventTranslator:
 
     def resident(self, group: int) -> bytes:
         """Distinct pool keys of ``group`` in the GPU prefix cache, oldest first."""
-        keys = dict.fromkeys(e.key for (g, _), e in self._map.items() if g == group)
+        keys = dict.fromkeys(e[0] for (g, _), e in self._map.items() if g == group)
         return b"".join(keys)
 
     def _salt(self, group: int, salt: bytes) -> int:
@@ -110,69 +119,80 @@ class GpuEventTranslator:
     def _stored(self, ev: Any) -> None:
         g = ev.group_idx
         bt = self._block_tokens.get(g) if g is not None else None
-        hashes = list(ev.block_hashes or ())
-        if bt is None or not hashes or ev.block_size != bt or len(ev.token_ids) < len(hashes) * bt:
-            self.skipped += len(hashes)
+        hashes = ev.block_hashes or ()
+        nh = len(hashes)
+        tokens = ev.token_ids
+        if bt is None or not nh or ev.block_size != bt or len(tokens) < nh * bt:
+            self.skipped += nh
             return
         if getattr(ev, "medium", None) not in (None, "GPU"):
             return
         if ev.lora_name is not None:
-            self.skipped += len(hashes)
+            self.skipped += nh
             return
         root = ev.parent_block_hash is None
-        extras = ev.extra_keys or [None] * len(hashes)
         if root:
             parent = NO_PARENT
             ns = None
         else:
             pe = self._map.get((g, _hash_id(ev.parent_block_hash)))
             if pe is None:
-                self.skipped += len(hashes)
+                self.skipped += nh
                 return
-            ns, parent = pe.ns, pe.key
-        # The run stops at the first block that cannot be keyed.
+            parent, ns = pe
+        extras = ev.extra_keys
         block_extras: list[tuple[int, bytes]] = []
-        n = len(hashes)
-        for i in range(len(hashes)):
-            split = self._split(extras[i], root and i == 0)
-            if split is None or (split[1] and not (root and i == 0)):
-                n = i
-                break
-            extra, salt = split
-            if root and i == 0:
-                ns = self._salt(g, salt)
-            if extra is not None:
-                block_extras.append((i, extra))
-        if n and ns is not None:
-            keys = kvpool.chain_keys(
-                ns, list(ev.token_ids[: n * bt]), bt, extras=block_extras, parent=b"" if parent == NO_PARENT else parent
-            )
+        n = nh
+        keys: bytes | None = None
+        if self._known is not None and not (extras and any(extras)):
+            got = self._known(g, hashes, None if root else parent)
+            if got is not None:
+                keys, ns = got
+        if keys is not None:
+            pass
+        elif extras and any(extras):
+            # The run stops at the first block that cannot be keyed.
+            for i in range(nh):
+                split = self._split(extras[i], root and i == 0)
+                if split is None or (split[1] and not (root and i == 0)):
+                    n = i
+                    break
+                extra, salt = split
+                if root and i == 0:
+                    ns = self._salt(g, salt)
+                if extra is not None:
+                    block_extras.append((i, extra))
+        elif root:
+            ns = self._salt(g, b"")
+        if not n or ns is None:
+            self.skipped += nh
+            return
+        if keys is None:
+            span = n * bt
+            run = tokens if len(tokens) == span else tokens[:span]
+            keys = kvpool.chain_keys(ns, run, bt, extras=block_extras, parent=b"" if parent == NO_PARENT else parent)
+        m = self._map
+        idents = [(g, _hash_id(h)) for h in hashes[:n]]
+        # A block stored again moves to the young end.
+        for ident in idents:
+            m.pop(ident, None)
+        m.update(zip(idents, [(keys[o : o + KEY_BYTES], ns) for o in range(0, n * KEY_BYTES, KEY_BYTES)]))
+        self._pending.append(kvpool.GpuEvent.stored(g, parent, keys))
+        if len(m) > self._max:
             evicted: dict[int, bytearray] = {}
-            for i in range(n):
-                self._put((g, _hash_id(hashes[i])), _Entry(keys[i * KEY_BYTES : (i + 1) * KEY_BYTES], ns), evicted)
-            self._pending.append(kvpool.GpuEvent.stored(g, parent, keys))
+            while len(m) > self._max:
+                (eg, _), old = m.popitem(last=False)
+                evicted.setdefault(eg, bytearray()).extend(old[0])
             # Keep the router's view a subset of the resident set.
             for eg, ek in evicted.items():
                 self._pending.append(kvpool.GpuEvent.removed(eg, bytes(ek)))
-        else:
-            n = 0
-        self.skipped += len(hashes) - n
-
-    def _put(self, ident: tuple[int, Any], entry: _Entry, evicted: dict[int, bytearray]) -> None:
-        self._map[ident] = entry
-        self._map.move_to_end(ident)
-        if len(self._map) > self._max:
-            (g, _), old = self._map.popitem(last=False)
-            evicted.setdefault(g, bytearray()).extend(old.key)
+        self.skipped += nh - n
 
     def _removed(self, ev: Any) -> None:
         g = ev.group_idx
         if g not in self._block_tokens:
             return
-        keys = bytearray()
-        for h in ev.block_hashes or ():
-            e = self._map.pop((g, _hash_id(h)), None)
-            if e is not None:
-                keys += e.key
+        pop = self._map.pop
+        keys = b"".join([e[0] for e in (pop((g, _hash_id(h)), None) for h in ev.block_hashes or ()) if e is not None])
         if keys:
             self._pending.append(kvpool.GpuEvent.removed(g, bytes(keys)))

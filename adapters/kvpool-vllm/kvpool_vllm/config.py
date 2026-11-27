@@ -75,7 +75,14 @@ class Settings:
     replica_name: str | None = None
     node_name: str | None = None
     replica_attrs: Mapping[str, str] = field(default_factory=dict)
+    # A synchronous call waits deadline_ms plus deadline_per_key_us per key
+    # it carries, the extension capped at max_deadline_ms (SDK semantics).
     deadline_ms: float = 5.0
+    deadline_per_key_us: float = 5.0
+    max_deadline_ms: float = 50.0
+    # Lookup batches of a request that may time out in a row, each answered
+    # RETRY (asked again next step), before the prefix counts as a miss.
+    lookup_retries: int = 3
     connect_timeout_ms: float = 1000.0
     lease_ttl_ms: int = 30_000
     reservation_ttl_ms: int = 30_000
@@ -98,6 +105,10 @@ class Settings:
     zero_copy: str = "auto"
     sharded_loads: bool = True
     sharded_stores: bool = True
+    # A store (or unsharded load) for a pool epoch this worker has not
+    # mapped yet (the scheduler reconnected to a restarted daemon first)
+    # waits this long for the worker session to catch up, then fails.
+    epoch_wait_ms: float = 5000.0
 
     @classmethod
     def from_extra(cls, extra: Mapping[str, Any]) -> Settings:
@@ -122,9 +133,10 @@ class Settings:
             "group_bytes": {_parse_int(k, "kvpool_group_bytes key"): _parse_int(v, "kvpool_group_bytes") for k, v in group_bytes.items()},
         }
         strings = {"schema_name", "schema_file", "replica_name", "node_name", "zero_copy"}
-        floats = {"deadline_ms", "connect_timeout_ms", "miss_recheck_ms"}
+        floats = {"deadline_ms", "deadline_per_key_us", "max_deadline_ms", "connect_timeout_ms", "miss_recheck_ms", "epoch_wait_ms"}
         ints = {
             "min_useful_hit_tokens",
+            "lookup_retries",
             "lease_ttl_ms",
             "reservation_ttl_ms",
             "numa",

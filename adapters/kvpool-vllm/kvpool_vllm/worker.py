@@ -22,11 +22,20 @@ Collectives therefore depend only on what every rank sees alike (the job
 order and the specs), never on one rank's timing or local errors. The
 all-gather shares the compute stream with the model's own TP collectives, so
 all of them run in one order on every rank.
+
+After a daemon restart the scheduler may reserve slots of the new epoch
+before this worker's session has reconnected and mapped it. A store (or an
+unsharded load) of an epoch the worker cannot use yet waits, while the
+worker session is between connections, up to ``epoch_wait_ms`` and is
+submitted once the session maps the epoch; a sharded load fails at once (its
+ranks must agree without waiting on each other) and is recomputed.
+
+A finished job reports as its transfer time the span from its submission to
+the end of its last part (for a sharded load: stage, all-gather and scatter).
 """
 
 from __future__ import annotations
 
-import logging
 import re
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -38,6 +47,7 @@ import numpy as np
 import torch
 
 import kvpool
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     DevicePointers,
@@ -49,7 +59,7 @@ from vllm.v1.kv_offload.base import (
 from kvpool_vllm.config import PoolGroup, Settings, gather_segment_slots
 from kvpool_vllm.spec_types import KvPoolSlots
 
-logger = logging.getLogger(__name__)
+logger = init_logger(f"vllm.{__name__}")
 
 _STAGING_EXHAUSTED = 107
 
@@ -132,9 +142,12 @@ class _Job:
     # Engine jobs not reported yet, and sharded segments not submitted yet.
     parts: set[int] = field(default_factory=set)
     segments: int = 0
+    # Waiting for the worker session to map the job's epoch.
+    waiting: bool = False
     ok: bool = True
     bytes: int = 0
-    elapsed_us: int = 0
+    # Monotonic time the last finished part ended.
+    finished: float = 0.0
 
 
 @dataclass(eq=False)
@@ -182,6 +195,10 @@ class KvPoolWorker(OffloadingWorker):
         self._groups_by_id = {g.group_id: g for g in groups}
         self._stage_jobs: dict[int, _Segment] = {}
         self._retry: list[tuple[_Job, Callable[[], int]]] = []
+        # Jobs waiting for an epoch: (job, epoch, give-up time, submission).
+        self._waiting: list[tuple[_Job, int, float, Callable[[], None]]] = []
+        # Engine job -> monotonic time it was submitted.
+        self._part_started: dict[int, float] = {}
         self._finished: list[TransferResult] = []
         self._segment_slots = {
             g.group_id: gather_segment_slots(settings, g.section_bytes, g.ranks) for g in groups if g.replicated
@@ -240,6 +257,7 @@ class KvPoolWorker(OffloadingWorker):
         return job
 
     def _submit(self, job: _Job, call: Callable[[], int]) -> None:
+        started = time.monotonic()
         try:
             jid = call()
         except kvpool.KvpoolError as e:
@@ -251,14 +269,16 @@ class KvPoolWorker(OffloadingWorker):
             return
         job.parts.add(jid)
         self._parts[jid] = job
+        self._part_started[jid] = started
 
     def _maybe_done(self, job: _Job) -> None:
-        if job.parts or job.segments or any(j is job for j, _ in self._retry):
+        if job.parts or job.segments or job.waiting or any(j is job for j, _ in self._retry):
             return
         if self._jobs.pop(job.job_id, None) is None:
             return
+        elapsed = max(job.finished - job.started, 0.0) if job.finished else 0.0
         self._finished.append(
-            TransferResult(job_id=job.job_id, success=job.ok, transfer_size=job.bytes, transfer_time=job.elapsed_us / 1e6 if job.ok else None)
+            TransferResult(job_id=job.job_id, success=job.ok, transfer_size=job.bytes, transfer_time=elapsed if job.ok else None)
         )
 
     def _on_result(self, r: kvpool.JobResult) -> None:
@@ -267,12 +287,14 @@ class KvPoolWorker(OffloadingWorker):
             seg.stage_ok = r.ok
             return
         job = self._parts.pop(r.job, None)
+        started = self._part_started.pop(r.job, None)
         if job is None:
             return
         job.parts.discard(r.job)
         if r.ok:
             job.bytes += r.bytes
-            job.elapsed_us = max(job.elapsed_us, r.elapsed_us)
+            if started is not None:
+                job.finished = max(job.finished, started + r.elapsed_us / 1e6)
         else:
             job.ok = False
             logger.warning("kvpool: transfer of job %d failed: %s", job.job_id, r.error)
@@ -301,6 +323,35 @@ class KvPoolWorker(OffloadingWorker):
 
     # ---- OffloadingWorker --------------------------------------------------
 
+    def _can_wait(self, epoch: int) -> bool:
+        """Whether a job of ``epoch``, which this worker cannot use now, may
+        become usable: the worker session is between connections, so the
+        epoch may be the one it reconnects to."""
+        return self._settings.epoch_wait_ms > 0 and self._session.state != "connected"
+
+    def _wait_for_epoch(self, job: _Job, epoch: int, submit: Callable[[], None]) -> None:
+        job.waiting = True
+        self._waiting.append((job, epoch, time.monotonic() + self._settings.epoch_wait_ms / 1e3, submit))
+
+    def _resume_waiting(self) -> None:
+        if not self._waiting:
+            return
+        waiting, self._waiting = self._waiting, []
+        now = time.monotonic()
+        for entry in waiting:
+            job, epoch, until, submit = entry
+            if self._ready(epoch):
+                job.waiting = False
+                submit()
+            elif now >= until or not self._can_wait(epoch):
+                job.waiting = False
+                logger.warning("kvpool: rank %d cannot use pool epoch %d for job %d; it fails", self._rank, epoch, job.job_id)
+                job.ok = False
+            else:
+                self._waiting.append(entry)
+                continue
+            self._maybe_done(job)
+
     def submit_load(self, job_id: int, src_spec: LoadStoreSpec, device_ptrs: DevicePointers, expedited: bool = False) -> bool:
         job = self._new_job(job_id)
         if not isinstance(src_spec, KvPoolSlots) or not src_spec.valid:
@@ -310,19 +361,31 @@ class KvPoolWorker(OffloadingWorker):
         if groups is None:
             self._fail(job)
             return True
-        ready = self._ready(src_spec.epoch)
+        epoch = src_spec.epoch
+        ready = self._ready(epoch)
         stream = self._stream()
+        direct: list[tuple[PoolGroup, list[int], list[int]]] = []
         for g, slots, blocks in groups:
             if not slots:
                 continue
             if g.replicated and self._collective is not None and self._settings.sharded_loads:
-                self._stage(job, g, src_spec.epoch, slots, blocks, expedited)
-            elif not ready:
-                job.ok = False
+                self._stage(job, g, epoch, slots, blocks, expedited)
             else:
-                eng = self._engine
-                assert eng is not None
-                self._submit(job, partial(eng.load, g.group_id, src_spec.epoch, slots, blocks, after_stream=stream, expedited=expedited))
+                direct.append((g, slots, blocks))
+
+        def submit() -> None:
+            eng = self._engine
+            assert eng is not None
+            for g, slots, blocks in direct:
+                self._submit(job, partial(eng.load, g.group_id, epoch, slots, blocks, after_stream=stream, expedited=expedited))
+
+        if direct:
+            if ready:
+                submit()
+            elif self._can_wait(epoch):
+                self._wait_for_epoch(job, epoch, submit)
+            else:
+                job.ok = False
         if expedited:
             self._advance()
         self._maybe_done(job)
@@ -334,23 +397,40 @@ class KvPoolWorker(OffloadingWorker):
             self._fail(job)
             return True
         groups = self._groups_of(device_ptrs, dst_spec)
-        if groups is None or not self._ready(dst_spec.epoch):
+        if groups is None:
             self._fail(job)
             return True
-        eng = self._engine
-        assert eng is not None
+        epoch = dst_spec.epoch
         stream = self._stream()
+        parts = []
         for g, slots, blocks in groups:
             if g.replicated and self._world > 1 and self._settings.sharded_stores:
                 a, b = kvpool.shard_range(len(slots), self._world, self._rank)
                 slots, blocks = slots[a:b], blocks[a * g.blocks_per_slot : b * g.blocks_per_slot]
             if slots:
-                self._submit(job, partial(eng.store, g.group_id, dst_spec.epoch, blocks, slots, after_stream=stream))
+                parts.append((g, slots, blocks))
+
+        def submit() -> None:
+            eng = self._engine
+            assert eng is not None
+            for g, slots, blocks in parts:
+                self._submit(job, partial(eng.store, g.group_id, epoch, blocks, slots, after_stream=stream))
+
+        if self._ready(epoch):
+            submit()
+        elif parts and self._can_wait(epoch):
+            # The scheduler holds the store's GPU blocks until it finishes,
+            # so it may run later; the stream dependency taken then orders it
+            # after every write to them.
+            self._wait_for_epoch(job, epoch, submit)
+        elif parts:
+            job.ok = False
         self._maybe_done(job)
         return True
 
     def get_finished(self) -> list[TransferResult]:
         self._advance()
+        self._resume_waiting()
         self._retry_now()
         if self._engine is not None:
             for r in self._engine.poll():
@@ -361,12 +441,19 @@ class KvPoolWorker(OffloadingWorker):
     def wait(self, job_ids: set[int]) -> None:
         self._advance(force=True)
         while True:
+            self._resume_waiting()
             self._retry_now()
             jobs = [self._jobs[j] for j in job_ids if j in self._jobs]
-            if not jobs or self._engine is None:
+            if not jobs:
                 return
             parts = [p for job in jobs for p in job.parts]
             if not parts:
+                if any(job.waiting for job in jobs):
+                    # Each waits at most epoch_wait_ms.
+                    time.sleep(0.001)
+                    continue
+                if self._engine is None:
+                    return
                 # Only retries are left: wait for any transfer to free staging.
                 parts = list(self._parts)
                 if not parts:
@@ -374,6 +461,7 @@ class KvPoolWorker(OffloadingWorker):
                         self._retry = [(j, c) for j, c in self._retry if j is not job]
                         self._fail(job)
                     return
+            assert self._engine is not None
             for r in self._engine.wait(parts):
                 self._on_result(r)
 

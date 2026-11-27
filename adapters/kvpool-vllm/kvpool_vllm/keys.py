@@ -71,7 +71,7 @@ def poolable(request: Any) -> bool:
 class RequestKeys:
     """Incrementally extended key chains of one request, per group."""
 
-    __slots__ = ("_namespaces", "_chains", "_keys", "_block_tokens", "_extras")
+    __slots__ = ("_namespaces", "_chains", "_keys", "_block_tokens", "_extras", "plain")
 
     def __init__(
         self,
@@ -90,8 +90,14 @@ class RequestKeys:
                 raise ValueError("a multimodal item has no content hash")
             self._extras[g] = extras
         self._namespaces = {g: schema.namespace(g, tenant, adapter) for g in block_tokens}
+        # Keys over tokens and tenant only (no LoRA, no multimodal extras):
+        # the keys GPU events of the same blocks give.
+        self.plain = adapter is None and not any(self._extras.values())
         self._chains: dict[int, kvpool.KeyChain] = {}
         self._keys: dict[int, bytearray] = {}
+
+    def namespace(self, group: int) -> int:
+        return self._namespaces[group]
 
     def count(self, group: int) -> int:
         return len(self._keys.get(group, b"")) // KEY_BYTES
@@ -104,16 +110,16 @@ class RequestKeys:
         if have >= blocks:
             return have
         bt = self._block_tokens[group]
+        end = min(blocks, len(tokens) // bt)
+        if end <= have:
+            return have
         chain = self._chains.get(group)
         if chain is None:
             chain = self._chains[group] = kvpool.KeyChain(self._namespaces[group], bt)
             self._keys[group] = bytearray()
-        new = list(tokens[have * bt : blocks * bt])
-        new = new[: len(new) // bt * bt]
-        if new:
-            end = have + len(new) // bt
-            extras = [(b, h) for b, h in self._extras.get(group, ()) if have <= b < end]
-            self._keys[group] += chain.extend(new, extras)
+        new = tokens[have * bt : end * bt]
+        extras = [(b, h) for b, h in self._extras.get(group, ()) if have <= b < end]
+        self._keys[group] += chain.extend(new if isinstance(new, list) else list(new), extras)
         return self.count(group)
 
     def keys(self, group: int, start: int, end: int) -> bytes:

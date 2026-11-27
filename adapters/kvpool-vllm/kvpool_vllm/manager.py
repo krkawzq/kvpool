@@ -9,13 +9,22 @@ Hook mapping:
 - ``lookup``: the first lookup of a request and group sends one batch,
   ``query(prefetch)`` (starts promotions and remote pulls) then ``acquire``
   over every remaining block. The lease is kept across steps (B22) and its
-  state is read locally: pending blocks answer ``HIT_PENDING`` until a lease
-  update arrives on the session, without another round trip (B20). A miss is
-  remembered for ``miss_recheck_ms``. Every held lease, ready or pending, is
-  extended once a third of its TTL has passed since it was last sent, so a
-  request queued for long keeps its pins.
+  state is read locally, once per step: pending blocks answer
+  ``HIT_PENDING`` until a lease update arrives on the session, without
+  another round trip (B20). A batch that times out answers ``RETRY`` (the
+  scheduler asks again next step) up to ``lookup_retries`` times in a row
+  before it counts as a miss. A miss is remembered for ``miss_recheck_ms``.
+  Every held lease, ready or pending, is extended once a third of its TTL
+  has passed since it was last sent, so a request queued for long keeps its
+  pins.
 - ``prepare_load`` hands the leased slots to the workers and releases the
   lease's tail; ``complete_load`` releases the rest.
+
+vLLM calls the per-key hooks once per block (a 256k-token prompt is 4096
+calls of each); they cost a few dictionary lookups: a request's key
+positions are resolved once, a lease's state is read at most once per step
+(lookups) or per call (loads), and its slots only for the range a load
+uses.
 - ``prepare_store`` reserves (one round trip per group), ``complete_store``
   commits once every key of the reservation is done.
 - ``on_gpu_prefix_hit`` becomes a deferred, batched ``touch`` (B8) of the
@@ -32,9 +41,9 @@ lookups miss and stores skip, and the SDK reconnects on its own.
 
 from __future__ import annotations
 
-import logging
 import select
 import time
+from itertools import groupby
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,7 +60,9 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     get_offload_group_idx,
+    make_offload_key,
 )
+from vllm.logger import init_logger
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from kvpool_vllm.config import PoolGroup, Settings
@@ -59,25 +70,60 @@ from kvpool_vllm.events import GpuEventTranslator
 from kvpool_vllm.keys import RequestKeys, media_spans, poolable, request_identity
 from kvpool_vllm.spec_types import KvPoolSlots
 
-logger = logging.getLogger(__name__)
+def _group_tag(key: OffloadKey) -> bytes:
+    """The group part of an offload key (its last four bytes)."""
+    return key[-4:]
+
+
+# Under vLLM's logger, so the lines go where the engine's own go.
+logger = init_logger(f"vllm.{__name__}")
 
 
 class _LeaseRef:
     """A lease over keys ``[start, start + count)`` of one group."""
 
-    __slots__ = ("lease", "group", "start", "count", "tiers", "loading", "extended_at")
+    __slots__ = (
+        "lease",
+        "group",
+        "start",
+        "count",
+        "host_end",
+        "disk_end",
+        "remote",
+        "loading",
+        "extended_at",
+        "seen_step",
+        "ready",
+        "pending",
+        "lost",
+    )
 
-    def __init__(self, lease: kvpool.Lease, group: int, start: int, count: int, tiers: dict[str, int]):
+    def __init__(self, lease: kvpool.Lease, group: int, start: int, count: int, tiers: Mapping[str, int]):
         self.lease = lease
         self.group = group
         self.start = start
         self.count = count
-        self.tiers = tiers
+        # Where the leased blocks came from, by block offset in the lease.
+        self.host_end = tiers.get("host", 0)
+        self.disk_end = self.host_end + tiers.get("disk", 0)
+        self.remote = bool(tiers.get("remote", 0))
         # Offload keys a prepared load still reads.
         self.loading: set[OffloadKey] = set()
         # When the last acquire or extend of the lease was sent; the daemon
         # counts the TTL from its later arrival.
         self.extended_at = 0.0
+        # The lease state as of step ``seen_step``.
+        self.seen_step = -1
+        self.ready = 0
+        self.pending = 0
+        self.lost: str | None = None
+
+    def source(self, j: int) -> CacheHitSource:
+        if j < self.host_end:
+            return CacheHitSource.HOST
+        if j < self.disk_end:
+            return CacheHitSource.DISK
+        return CacheHitSource.P2P if self.remote else CacheHitSource.HOST
 
 
 class _ResRef:
@@ -94,9 +140,14 @@ class _Req:
     req_id: str
     keys: RequestKeys | None
     request: Any
+    # Offload key -> (group, block index), resolved once per key.
+    index: dict[OffloadKey, tuple[int, int]] = field(default_factory=dict)
     leases: dict[int, _LeaseRef] = field(default_factory=dict)
     # Group -> monotonic time until which a miss stands.
     misses: dict[int, tuple[int, float]] = field(default_factory=dict)
+    # Group -> lookup batches that timed out in a row, and the step of the
+    # last one (the rest of that step's lookups answer a miss).
+    timeouts: dict[int, tuple[int, int]] = field(default_factory=dict)
     loads: dict[OffloadKey, _LeaseRef] = field(default_factory=dict)
     stores: dict[OffloadKey, tuple[_ResRef, int]] = field(default_factory=dict)
     # Group -> blocks [0, n) already touched for GPU prefix hits.
@@ -104,7 +155,6 @@ class _Req:
     finished: bool = False
 
 
-_MISS = (0, 0, (), None)
 
 
 class KvPoolManager(OffloadingManager):
@@ -126,9 +176,12 @@ class KvPoolManager(OffloadingManager):
         self._clock = clock
         self._replica = replica
         self._requests: dict[str, _Req] = {}
+        # Offload key -> the live request that resolved it last; GPU events
+        # take a known run's pool keys from it instead of hashing again.
+        self._owners: dict[OffloadKey, _Req] = {}
         self._fenced_leases: list[_LeaseRef] = []
         self._fenced_reservations: list[_ResRef] = []
-        self._events = GpuEventTranslator(self._schema, self._block_tokens, gpu_event_blocks) if replica else None
+        self._events = GpuEventTranslator(self._schema, self._block_tokens, gpu_event_blocks, self._known_run) if replica else None
         self._resync = False
         self._load_seq = 0
         # Worker rank -> latest cumulative transfer counters.
@@ -137,33 +190,50 @@ class KvPoolManager(OffloadingManager):
         self._dirty = False
         self._drained_step = -1
         self._step = 0
-        self.counters = {
-            "lookups": 0,
+        # Per-block counts, kept out of the dict on the hot path.
+        self._lookups = 0
+        self._hit_blocks = 0
+        self._pending_blocks = 0
+        self._counters = {
             "acquires": 0,
-            "hit_blocks": 0,
-            "pending_blocks": 0,
             "reserves": 0,
             "reserved_blocks": 0,
             "touched_blocks": 0,
             "lost_loads": 0,
+            "lookup_timeouts": 0,
+            "timeout_misses": 0,
         }
+
+    @property
+    def counters(self) -> dict[str, int]:
+        return {"lookups": self._lookups, "hit_blocks": self._hit_blocks, "pending_blocks": self._pending_blocks, **self._counters}
 
     # ---- keys --------------------------------------------------------------
 
     def _state(self, req_context: ReqContext) -> _Req | None:
         return req_context.get_state(_Req)
 
-    def _locate(self, key: OffloadKey, req_context: ReqContext) -> tuple[_Req, int, int] | None:
-        """(request, group, block index) of a poolable offload key."""
-        r = self._state(req_context)
-        if r is None or r.keys is None:
-            return None
+    def _resolve(self, r: _Req, key: OffloadKey, req_context: ReqContext) -> tuple[int, int] | None:
+        """(group, block index) of a poolable offload key of ``r``, kept in
+        ``r.index``."""
         g = get_offload_group_idx(key)
         bt = self._block_tokens.get(g)
         end = req_context.get_offload_key_position(key)
         if bt is None or end is None or end <= 0 or end % bt:
             return None
-        return r, g, end // bt - 1
+        loc = r.index[key] = (g, end // bt - 1)
+        self._owners[key] = r
+        return loc
+
+    def _locate(self, key: OffloadKey, req_context: ReqContext) -> tuple[_Req, int, int] | None:
+        """(request, group, block index) of a poolable offload key."""
+        r = req_context.get_state(_Req)
+        if r is None or r.keys is None:
+            return None
+        loc = r.index.get(key) or self._resolve(r, key, req_context)
+        if loc is None:
+            return None
+        return r, loc[0], loc[1]
 
     def _ensure_keys(self, r: _Req, g: int, blocks: int) -> int:
         assert r.keys is not None
@@ -193,11 +263,16 @@ class KvPoolManager(OffloadingManager):
 
     # ---- lookup ------------------------------------------------------------
 
-    def _view(self, lr: _LeaseRef) -> tuple[int, int, Sequence[int], Any]:
+    def _refresh(self, lr: _LeaseRef) -> kvpool.LeaseState | None:
+        """Reads the lease's current state into ``lr``."""
         st = lr.lease.state
         if st is None:
-            return _MISS
-        return st.ready, st.pending, st.slots, st.lost
+            lr.ready = lr.pending = 0
+            lr.lost = None
+        else:
+            lr.ready, lr.pending, lr.lost = st.ready, st.pending, st.lost
+        lr.seen_step = self._step
+        return st
 
     def _drop_lease(self, r: _Req, g: int) -> None:
         lr = r.leases.pop(g, None)
@@ -209,22 +284,34 @@ class KvPoolManager(OffloadingManager):
             self._session.release(lr.lease, start)
             self._dirty = True
 
-    def _acquire(self, r: _Req, g: int, i: int) -> _LeaseRef | None:
+    def _acquire(self, r: _Req, g: int, i: int) -> _LeaseRef | LookupResult:
         n = self._all_blocks(r, g)
         if n <= i:
-            return None
+            return LookupResult.MISS
         assert r.keys is not None
         keys = r.keys.keys(g, i, n)
         batch = self._session.batch()
         batch.query(g, keys, prefetch=True)
         batch.acquire(g, keys, self._settings.lease_ttl_ms, notify=True)
-        self.counters["acquires"] += 1
+        self._counters["acquires"] += 1
         sent = self._clock()
         prefix, lease = batch.send(self._settings.deadline_ms)
         self._dirty = False
-        if not isinstance(lease, kvpool.Lease) or lease.status != "ok" or lease.ready + lease.pending == 0:
+        if not isinstance(lease, kvpool.Lease):
+            return LookupResult.MISS
+        if lease.status == "timeout":
+            # A slow answer is not an absent prefix: ask again next step.
+            self._counters["lookup_timeouts"] += 1
+            count = r.timeouts.get(g, (0, -1))[0] + 1
+            if count <= self._settings.lookup_retries:
+                r.timeouts[g] = (count, self._step)
+                return LookupResult.RETRY
+            self._counters["timeout_misses"] += 1
+            logger.warning("kvpool: lookup of request %s timed out %d times in a row; it computes the prefix", r.req_id, count)
+        r.timeouts.pop(g, None)
+        if lease.status != "ok" or lease.ready + lease.pending == 0:
             r.misses[g] = (i, self._clock() + self._settings.miss_recheck_ms / 1e3)
-            return None
+            return LookupResult.MISS
         tiers = prefix.tiers if isinstance(prefix, kvpool.Prefix) else {}
         lr = _LeaseRef(lease, g, i, n - i, tiers)
         lr.extended_at = sent
@@ -232,104 +319,154 @@ class KvPoolManager(OffloadingManager):
         return lr
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        loc = self._locate(key, req_context)
+        r = req_context.get_state(_Req)
+        if r is None or r.keys is None:
+            return LookupResult.MISS
+        loc = r.index.get(key) or self._resolve(r, key, req_context)
         if loc is None:
             return LookupResult.MISS
-        r, g, i = loc
-        self.counters["lookups"] += 1
+        g, i = loc
+        self._lookups += 1
+        lr = r.leases.get(g)
+        # Fast path: the lease was read this step and covers the block.
+        if lr is None or lr.seen_step != self._step or lr.lost is not None or i < lr.start:
+            got = self._lease_for(r, g, i)
+            if not isinstance(got, _LeaseRef):
+                return got
+            lr = got
+        j = i - lr.start
+        if j < lr.ready:
+            self._hit_blocks += 1
+            return LookupResult.HIT
+        if j < lr.ready + lr.pending:
+            self._pending_blocks += 1
+            return LookupResult.HIT_PENDING
+        return LookupResult.MISS
+
+    def _lease_for(self, r: _Req, g: int, i: int) -> _LeaseRef | LookupResult:
+        """``r``'s lease of group ``g`` covering block ``i``, read this step:
+        the held one, or a new one; else what the lookup answers."""
         if self._drained_step != self._step:
             self._drain()
         lr = r.leases.get(g)
         if lr is not None:
-            ready, pending, _, lost = self._view(lr)
-            if lost is not None or i < lr.start or (ready + pending == 0):
+            if lr.seen_step != self._step:
+                self._refresh(lr)
+                self._maybe_extend(lr)
+            if lr.lost is not None or i < lr.start or (lr.ready + lr.pending == 0):
                 self._drop_lease(r, g)
                 lr = None
-        if lr is None:
-            miss = r.misses.get(g)
-            if miss is not None and miss[0] <= i and self._clock() < miss[1]:
-                return LookupResult.MISS
-            lr = self._acquire(r, g, i)
-            if lr is None:
-                return LookupResult.MISS
-        self._maybe_extend(lr)
-        ready, pending, _, _ = self._view(lr)
-        j = i - lr.start
-        if j < ready:
-            self.counters["hit_blocks"] += 1
-            return LookupResult.HIT
-        if j < ready + pending:
-            self.counters["pending_blocks"] += 1
-            return LookupResult.HIT_PENDING
-        return LookupResult.MISS
+        if lr is not None:
+            return lr
+        t = r.timeouts.get(g)
+        if t is not None and t[1] == self._step:
+            # This step's batch timed out; its first key answered RETRY.
+            return LookupResult.MISS
+        miss = r.misses.get(g)
+        if miss is not None and miss[0] <= i and self._clock() < miss[1]:
+            return LookupResult.MISS
+        got = self._acquire(r, g, i)
+        if isinstance(got, _LeaseRef):
+            self._refresh(got)
+        return got
 
     def _maybe_extend(self, lr: _LeaseRef) -> None:
+        ttl = self._settings.lease_ttl_ms
+        now = self._clock()
+        if (now - lr.extended_at) * 1e3 <= ttl / 3:
+            return
         st = lr.lease.state
         if st is None or st.lost is not None:
             return
-        ttl = self._settings.lease_ttl_ms
-        now = self._clock()
-        if (now - lr.extended_at) * 1e3 > ttl / 3:
-            # Deferred: it goes out with the next flush, after now.
-            self._session.extend(lr.lease, ttl)
-            lr.extended_at = now
-            self._dirty = True
+        # Deferred: it goes out with the next flush, after now.
+        self._session.extend(lr.lease, ttl)
+        lr.extended_at = now
+        self._dirty = True
 
     def get_load_source(self, key: OffloadKey, req_context: ReqContext) -> CacheHitSource:
         loc = self._locate(key, req_context)
         if loc is None:
             return CacheHitSource.EXTERNAL_UNSPECIFIED
         r, g, i = loc
-        lr = r.leases.get(g) or r.loads.get(key)
+        lr = r.loads.get(key) or r.leases.get(g)
         if lr is None:
             return CacheHitSource.EXTERNAL_UNSPECIFIED
-        j = i - lr.start
-        host = lr.tiers.get("host", 0)
-        disk = lr.tiers.get("disk", 0)
-        if j < host:
-            return CacheHitSource.HOST
-        if j < host + disk:
-            return CacheHitSource.DISK
-        if lr.tiers.get("remote", 0):
-            return CacheHitSource.P2P
-        return CacheHitSource.HOST
+        return lr.source(i - lr.start)
 
     # ---- load --------------------------------------------------------------
 
     def prepare_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> LoadStoreSpec:
-        slots: dict[int, list[int]] = {}
-        epoch: int | None = None
+        r = self._state(req_context)
+        if r is None or r.keys is None:
+            return KvPoolSlots(0, {}, not keys)
         valid = True
-        top: dict[int, int] = {}
-        r: _Req | None = None
+        index, held, loads = r.index, r.leases, r.loads
+        # Per lease loaded from: its state, read once now (the lease may
+        # have ended since the lookup), and its keys with their block offsets.
+        per: dict[int, tuple[_LeaseRef, kvpool.LeaseState | None, list[OffloadKey], list[int]]] = {}
+        # Group -> the lease of its first key; a second one means the keys of
+        # the group must be put in order across leases.
+        owner: dict[int, _LeaseRef] = {}
+        mixed = False
+        last: _LeaseRef | None = None
+        ks: list[OffloadKey] = []
+        js: list[int] = []
         for key in keys:
-            loc = self._locate(key, req_context)
+            loc = index.get(key) or self._resolve(r, key, req_context)
             if loc is None:
                 valid = False
                 continue
-            r, g, i = loc
-            lr = r.leases.get(g) or r.loads.get(key)
-            ready, _, lease_slots, lost = self._view(lr) if lr is not None else _MISS
-            j = i - lr.start if lr is not None else -1
-            if lr is None or lost is not None or not 0 <= j < ready:
+            lr = held.get(loc[0]) or loads.get(key)
+            if lr is None:
                 valid = False
+                continue
+            if lr is not last:
+                e = per.get(id(lr))
+                if e is None:
+                    e = per[id(lr)] = (lr, self._refresh(lr), [], [])
+                    mixed |= owner.setdefault(lr.group, lr) is not lr
+                last, ks, js = lr, e[2], e[3]
+            j = loc[1] - lr.start
+            if lr.lost is not None or not 0 <= j < lr.ready:
+                valid = False
+                continue
+            ks.append(key)
+            js.append(j)
+        epoch: int | None = None
+        slots: dict[int, list[int]] = {}
+        leased: dict[int, tuple[int, list[int]]] = {}
+        for lid, (lr, st, ks, js) in per.items():
+            if not js or st is None:
                 continue
             if epoch is None:
                 epoch = lr.lease.epoch
             elif lr.lease.epoch != epoch:
                 valid = False
-            slots.setdefault(g, []).append(lease_slots[j])
-            lr.loading.add(key)
-            r.loads[key] = lr
-            top[g] = max(top.get(g, 0), j + 1)
-        if r is not None:
-            for g, end in top.items():
-                lr = r.leases.pop(g, None)
-                if lr is not None and end < lr.count:
+            lo, hi = min(js), max(js) + 1
+            got = st.slots_range(lo, hi)
+            if mixed:
+                leased[lid] = (lo, got)
+            elif hi - lo == len(js) and js == list(range(lo, hi)):
+                slots[lr.group] = got
+            else:
+                slots[lr.group] = [got[j - lo] for j in js]
+            lr.loading.update(ks)
+            loads.update(dict.fromkeys(ks, lr))
+            if held.get(lr.group) is lr:
+                del held[lr.group]
+                if hi < lr.count:
                     # The tail beyond the loaded blocks is not needed.
-                    self._release(lr, end)
+                    self._release(lr, hi)
+        if mixed:
+            chosen = {k for e in per.values() for k in e[2]}
+            for key in keys:
+                lr = loads.get(key)
+                span = leased.get(id(lr)) if lr is not None and key in chosen else None
+                if lr is None or span is None:
+                    continue
+                slots.setdefault(lr.group, []).append(span[1][index[key][1] - lr.start - span[0]])
         if not valid:
-            self.counters["lost_loads"] += 1
+            self._counters["lost_loads"] += 1
             logger.warning("kvpool: blocks to load for request %s are no longer leased; the load fails", req_context.req_id)
         return KvPoolSlots(epoch or 0, slots, valid)
 
@@ -344,53 +481,82 @@ class KvPoolManager(OffloadingManager):
         invalid: set[OffloadKey] = set()
         if r is None:
             return invalid
+        index, loads = r.index, r.loads
+        # Per lease: blocks [0, n) of it are still pinned.
+        pinned: dict[int, int] = {}
+        done: dict[int, _LeaseRef] = {}
+        last: _LeaseRef | None = None
+        upto = 0
         for key in keys:
-            lr = r.loads.pop(key, None)
+            lr = loads.pop(key, None)
             if lr is None:
                 continue
-            loc = self._locate(key, req_context)
-            if loc is None or not self._still_pinned(lr, loc[2] - lr.start):
+            if lr is not last:
+                got = pinned.get(id(lr))
+                if got is None:
+                    got = pinned[id(lr)] = self._pinned_blocks(lr)
+                    done[id(lr)] = lr
+                upto, last = got, lr
+            loc = index.get(key)
+            if loc is None or loc[1] - lr.start >= upto:
                 invalid.add(key)
             lr.loading.discard(key)
+        for lr in done.values():
             if not lr.loading and r.leases.get(lr.group) is not lr:
                 self._release(lr)
         if invalid:
-            self.counters["lost_loads"] += 1
+            self._counters["lost_loads"] += 1
             logger.warning("kvpool: %d loaded blocks of request %s lost their pin while read", len(invalid), req_context.req_id)
         self._maybe_forget(r)
         return invalid
 
-    def _still_pinned(self, lr: _LeaseRef, j: int) -> bool:
+    def _pinned_blocks(self, lr: _LeaseRef) -> int:
+        """Leading blocks of ``lr`` the lease still pins (0 once it ended)."""
         st = lr.lease.state
-        if st is None or st.lost is not None or j >= st.ready or st.expires_in_ms <= 0:
-            return False
+        if st is None or st.lost is not None or st.expires_in_ms <= 0:
+            return 0
         # The daemon expires an unextended lease on its own clock.
         if (self._clock() - lr.extended_at) * 1e3 >= self._settings.lease_ttl_ms:
-            return False
-        return lr.lease.epoch == self._session.epoch and self._session.state == "connected"
+            return 0
+        if lr.lease.epoch != self._session.epoch or self._session.state != "connected":
+            return 0
+        return st.ready
 
     def on_gpu_prefix_hit(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
-        per_group: dict[int, list[int]] = {}
-        r = None
-        for key in keys:
-            loc = self._locate(key, req_context)
-            if loc is not None:
-                r, g, i = loc
-                per_group.setdefault(g, []).append(i)
+        r = self._state(req_context)
         if r is None or r.keys is None:
             return
-        for g, idxs in per_group.items():
-            done = r.touched.get(g, 0)
-            idxs = [i for i in idxs if i >= done]
-            if not idxs:
+        # vLLM reports each group's hit as the run of its chunks from the
+        # first: a run whose ends are blocks a and b and that has b - a + 1
+        # keys covers [a, b] without resolving every key.
+        for _, run in groupby(keys, key=_group_tag):
+            ks = list(run)
+            first = self._locate(ks[0], req_context)
+            last = self._locate(ks[-1], req_context)
+            if first is None or last is None:
                 continue
-            n = self._ensure_keys(r, g, max(idxs) + 1)
-            blob = b"".join(r.keys.key(g, i) for i in idxs if i < n)
-            r.touched[g] = max(done, min(max(idxs) + 1, n))
-            if blob:
-                self._session.touch(g, blob)
-                self.counters["touched_blocks"] += len(blob) // 16
-                self._dirty = True
+            g, a, b = first[1], first[2], last[2]
+            if b - a + 1 == len(ks):
+                spans = [(a, b + 1)]
+            else:
+                idxs = sorted({loc[2] for loc in (self._locate(k, req_context) for k in ks) if loc is not None})
+                spans = [(i, i + 1) for i in idxs]
+            self._touch(r, g, spans)
+
+    def _touch(self, r: _Req, g: int, spans: list[tuple[int, int]]) -> None:
+        """Touches the blocks of ``spans`` (``[start, end)``) not touched yet."""
+        assert r.keys is not None
+        done = r.touched.get(g, 0)
+        spans = [(max(a, done), e) for a, e in spans if e > done]
+        if not spans:
+            return
+        n = self._ensure_keys(r, g, max(e for _, e in spans))
+        blob = b"".join(r.keys.keys(g, a, min(e, n)) for a, e in spans if a < n)
+        r.touched[g] = max(done, min(max(e for _, e in spans), n))
+        if blob:
+            self._session.touch(g, blob)
+            self._counters["touched_blocks"] += len(blob) // 16
+            self._dirty = True
 
     # ---- store -------------------------------------------------------------
 
@@ -414,7 +580,7 @@ class KvPoolManager(OffloadingManager):
                 continue
             blob = b"".join(r.keys.key(g, i) for _, i in items)
             parents = b"".join(r.keys.parent(g, i) for _, i in items)
-            self.counters["reserves"] += 1
+            self._counters["reserves"] += 1
             res = self._session.reserve(g, blob, parents, self._settings.reservation_ttl_ms, deadline_ms=self._settings.deadline_ms)
             self._dirty = False
             if res.status != "ok":
@@ -439,7 +605,7 @@ class KvPoolManager(OffloadingManager):
                 self._session.commit(res, ok=False)
                 self._dirty = True
             else:
-                self.counters["reserved_blocks"] += len(ref.pending)
+                self._counters["reserved_blocks"] += len(ref.pending)
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,
             store_spec=KvPoolSlots(epoch or 0, slots, True),
@@ -499,7 +665,37 @@ class KvPoolManager(OffloadingManager):
 
     def _maybe_forget(self, r: _Req) -> None:
         if r.finished and not r.loads and not r.stores and not r.leases:
-            self._requests.pop(r.req_id, None)
+            if self._requests.pop(r.req_id, None) is not None:
+                owners = self._owners
+                for key in r.index:
+                    if owners.get(key) is r:
+                        del owners[key]
+
+    def _known_run(self, group: int, hashes: Sequence[Any], parent: bytes | None) -> tuple[bytes, int] | None:
+        """Pool keys and namespace of a stored GPU run whose blocks a live
+        request has resolved, in order from the block after ``parent`` (its
+        pool key; None for a run from the first block); None otherwise."""
+        if not hashes or type(hashes[0]) is not bytes or type(hashes[-1]) is not bytes:
+            return None
+        tag = group.to_bytes(4, "big")
+        first = make_offload_key(hashes[0], group)
+        r = self._owners.get(first)
+        if r is None or r.keys is None or not r.keys.plain:
+            return None
+        index = r.index
+        start = index.get(first)
+        if start is None or start[0] != group:
+            return None
+        i0 = start[1]
+        n = len(hashes)
+        last = index.get(OffloadKey(hashes[-1] + tag))
+        if last is None or last[1] != i0 + n - 1:
+            return None
+        if self._ensure_keys(r, group, i0 + n) < i0 + n:
+            return None
+        if (parent is None) != (i0 == 0) or (parent is not None and r.keys.key(group, i0 - 1) != parent):
+            return None
+        return r.keys.keys(group, i0, i0 + n), r.keys.namespace(group)
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Scheduled (or preempted) requests no longer need what they leased

@@ -15,6 +15,7 @@ from kvpool_vllm.manager import KvPoolManager
 from kvpool_vllm.spec_types import KvPoolSlots
 from vllm.distributed.kv_events import BlockStored
 from vllm.v1.kv_offload.base import LookupResult, ScheduleEndContext
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 EXTRA = {"kvpool_socket": "/s", "kvpool_fingerprint": "d5f41a64", "kvpool_deadline_ms": 500}
 
@@ -78,6 +79,7 @@ def test_lookup_load_release(daemon: FakeDaemon, schema: kvpool.Schema, settings
     spec = m.prepare_load(ctx.chunk_keys(1, 4), ctx)
     assert isinstance(spec, KvPoolSlots) and spec.valid and spec.epoch == 1
     assert len(spec.slots[GROUP]) == 3
+    assert [m.get_load_source(k, ctx) for k in ctx.chunk_keys(1, 4)] == [CacheHitSource.HOST] * 3
     assert m.complete_load(ctx.chunk_keys(1, 4), ctx) == set()
     m.on_request_finished(ctx)
     assert m.has_pending_work()
@@ -342,3 +344,105 @@ def test_a_reservation_of_another_epoch_is_given_back_at_once() -> None:
     assert out is not None and out.keys_to_store == ctx.chunk_keys(0, 4)
     assert out.store_spec.epoch == 1  # type: ignore[attr-defined]
     assert session.commits == [(9, False)]
+
+
+def test_a_lookup_that_times_out_is_retried_next_step_then_misses(daemon: FakeDaemon, schema: kvpool.Schema) -> None:
+    settings = Settings.from_extra({**EXTRA, "kvpool_deadline_ms": 5, "kvpool_max_deadline_ms": 5, "kvpool_lookup_retries": 2})
+    toks = tokens(6, 17)
+    put(daemon, schema, toks, 6)
+    clock = Clock()
+    m = make_manager(daemon, schema, settings, clock=clock)
+    ctx = new_request(m, "slow", toks)
+    daemon.cmd("delay 200")
+    for _ in range(2):
+        # The first key asks; the rest of the step does not ask again.
+        assert [m.lookup(k, ctx) for k in ctx.chunk_keys(0, 3)] == [LookupResult.RETRY, LookupResult.MISS, LookupResult.MISS]
+        end_step(m)
+    assert m.lookup(ctx.chunk_key(0), ctx) == LookupResult.MISS
+    assert (m.counters["lookup_timeouts"], m.counters["timeout_misses"]) == (3, 1)
+    daemon.cmd("delay 0")
+    end_step(m)
+    assert m.lookup(ctx.chunk_key(0), ctx) == LookupResult.MISS, "the miss stands for miss_recheck_ms"
+    clock.t += 1.0
+    assert m.lookup(ctx.chunk_key(0), ctx) == LookupResult.HIT
+
+
+class _CountingLease:
+    """A lease that counts reads of its state."""
+
+    def __init__(self, lease: kvpool.Lease) -> None:
+        self._lease = lease
+        self.reads = 0
+
+    @property
+    def state(self) -> kvpool.LeaseState | None:
+        self.reads += 1
+        return self._lease.state
+
+    @property
+    def epoch(self) -> int | None:
+        return self._lease.epoch
+
+
+def test_a_step_reads_a_lease_state_once(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    toks = tokens(64, 18)
+    put(daemon, schema, toks, 64)
+    m = make_manager(daemon, schema, settings)
+    ctx = new_request(m, "long", toks)
+    assert m.lookup(ctx.chunk_key(0), ctx) == LookupResult.HIT
+    lr = m._requests["long"].leases[GROUP]
+    counting = _CountingLease(lr.lease)
+    lr.lease = counting  # type: ignore[assignment]
+    end_step(m)
+    assert all(m.lookup(k, ctx) == LookupResult.HIT for k in ctx.chunk_keys(0, 64))
+    assert counting.reads == 1
+    spec = m.prepare_load(ctx.chunk_keys(0, 64), ctx)
+    assert isinstance(spec, KvPoolSlots) and spec.valid and len(spec.slots[GROUP]) == 64
+    assert counting.reads == 2
+
+
+def test_gpu_events_of_a_keyed_request_reuse_its_keys(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    toks = tokens(6, 19)
+    m = make_manager(daemon, schema, settings, replica="n0/r1")
+    ctx = new_request(m, "k", toks)
+    # The scheduler looked the blocks up (they missed and were computed).
+    assert all(m.lookup(k, ctx) == LookupResult.MISS for k in ctx.chunk_keys(0, 6))
+    hashes = [f"k:{i}".encode() for i in range(6)]
+
+    def ev(lo: int, hi: int) -> BlockStored:
+        return BlockStored(
+            block_hashes=hashes[lo:hi],
+            parent_block_hash=hashes[lo - 1] if lo else None,
+            token_ids=toks[lo * BLOCK_TOKENS : hi * BLOCK_TOKENS],
+            block_size=BLOCK_TOKENS,
+            lora_id=None,
+            medium="GPU",
+            lora_name=None,
+            group_idx=GROUP,
+        )
+
+    import kvpool_vllm.events as events
+
+    def no_hashing(*a: object, **k: object) -> bytes:
+        raise AssertionError("the request's keys are known")
+
+    monkeypatch.setattr(events.kvpool, "chain_keys", no_hashing)
+    m.on_gpu_kv_events([ev(0, 4), ev(4, 6)])
+    assert m._events is not None and m._events.resident(GROUP) == schema.keys(GROUP, toks)
+    monkeypatch.undo()
+    # A run no live request resolved is hashed from its tokens.
+    other = tokens(3, 20)
+    m.on_gpu_kv_events([BlockStored(block_hashes=[b"o0", b"o1", b"o2"], parent_block_hash=None, token_ids=other, block_size=BLOCK_TOKENS,
+                                    lora_id=None, medium="GPU", lora_name=None, group_idx=GROUP)])
+    assert m._events.resident(GROUP) == schema.keys(GROUP, toks) + schema.keys(GROUP, other)
+
+
+def test_a_gpu_hit_touches_each_block_once_in_one_run(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    toks = tokens(8, 21)
+    m = make_manager(daemon, schema, settings)
+    ctx = new_request(m, "h", toks)
+    m.on_gpu_prefix_hit(ctx.chunk_keys(0, 5), ctx)
+    m.on_gpu_prefix_hit(ctx.chunk_keys(0, 8), ctx)
+    # Not a contiguous run: resolved key by key.
+    m.on_gpu_prefix_hit([ctx.chunk_key(0), ctx.chunk_key(7)], ctx)
+    assert m.counters["touched_blocks"] == 8
