@@ -8,7 +8,7 @@
 //! Every fake answers from its own threads; tests steer it through the
 //! public fields of its state (`FakeDaemon::state`, `FakeRouter::state`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -92,6 +92,8 @@ pub struct DaemonState {
     pub batches: u64,
     /// Ops received, by op name.
     pub ops: BTreeMap<&'static str, u64>,
+    /// Names of the ops received, in order.
+    pub op_log: Vec<&'static str>,
     pub hellos: u64,
     /// Delay before each batch reply (the ops take effect at once).
     pub reply_delay: Duration,
@@ -107,6 +109,9 @@ pub struct DaemonState {
     pub hello_error: Option<WireError>,
     /// Hello not answered at all.
     pub hello_silent: bool,
+    /// Answers to the next `register_replica` ops, taken in order (the
+    /// replica is registered once this is empty).
+    pub register_errors: VecDeque<WireError>,
     sessions: HashMap<SessionId, Arc<Peer>>,
     next_session: u64,
     fds: Vec<OwnedFd>,
@@ -133,6 +138,7 @@ impl DaemonState {
 
     fn count(&mut self, op: &'static str) {
         *self.ops.entry(op).or_insert(0) += 1;
+        self.op_log.push(op);
     }
 
     /// Leading host-ready keys, then leading filling keys after them.
@@ -287,6 +293,9 @@ impl DaemonState {
             }
             Op::RegisterReplica { spec } => {
                 self.count("register_replica");
+                if let Some(e) = self.register_errors.pop_front() {
+                    return OpResult::Error(e);
+                }
                 let g = self.generations.entry(spec.name).or_insert(0);
                 *g += 1;
                 OpResult::Registered { generation: ReplicaGeneration(*g) }
@@ -340,6 +349,7 @@ impl FakeDaemon {
             gpu_events: Vec::new(),
             batches: 0,
             ops: BTreeMap::new(),
+            op_log: Vec::new(),
             hellos: 0,
             reply_delay: Duration::ZERO,
             busy: HashMap::new(),
@@ -348,6 +358,7 @@ impl FakeDaemon {
             overloaded: None,
             hello_error: None,
             hello_silent: false,
+            register_errors: VecDeque::new(),
             sessions: HashMap::new(),
             next_session: 1,
             fds: vec![memfd(nslots as u64 * SLOT_BYTES)],

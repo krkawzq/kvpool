@@ -23,8 +23,12 @@
 //! thread (up to `timeout`, plus the hold the router announces) and is meant
 //! to be called from a worker thread (the Python binding releases the GIL;
 //! `kvpool.aio` wraps it for asyncio). Each connected endpoint has a reader
-//! thread; a probe thread runs while the client is open. The fallback is
-//! called on the routing thread.
+//! thread; a probe thread runs while the client is open. Connecting (with
+//! hello) runs on a thread of its own, one attempt per endpoint at a time;
+//! callers needing that endpoint wait for the attempt until their own
+//! deadline, so concurrent routes to a stalled router each give up after
+//! their own timeout rather than one after another. The fallback is called
+//! on the routing thread.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -422,9 +426,27 @@ struct Selector {
 }
 
 struct EndpointState {
-    conn: Mutex<Option<Arc<Conn>>>,
+    slot: Mutex<Slot>,
+    /// Signalled when a connection attempt ends.
+    attempted: Condvar,
     /// Connecting failed; skipped by routes until then (the probe retries).
     down_until: Mutex<Option<Instant>>,
+}
+
+#[derive(Default)]
+struct Slot {
+    conn: Option<Arc<Conn>>,
+    /// A connection attempt (connect and hello) runs on its own thread.
+    connecting: bool,
+    /// Attempts ended so far.
+    attempts: u64,
+}
+
+enum ConnectError {
+    /// The attempt failed (logged by the attempt).
+    Failed,
+    /// The caller's deadline passed while an attempt was still running.
+    Pending,
 }
 
 struct Inner {
@@ -456,14 +478,83 @@ impl Inner {
         *self.closed.lock()
     }
 
-    /// The endpoint's connection, connecting (with hello) if needed.
-    fn connection(&self, idx: usize) -> Result<Arc<Conn>, String> {
+    /// The endpoint's live connection. Without one, a single attempt
+    /// connects (with hello) on a thread of its own; every caller, the one
+    /// that started it included, waits for that attempt until its own
+    /// `deadline`, so a router that accepts but stalls delays each caller
+    /// by at most its deadline instead of queueing them behind each other.
+    /// A failed attempt marks the endpoint unreachable (`from_probe`: only
+    /// down until the next probe).
+    fn connection(self: &Arc<Self>, idx: usize, deadline: Instant, from_probe: bool) -> Result<Arc<Conn>, ConnectError> {
         let ep = &self.eps[idx];
-        let mut slot = ep.conn.lock();
-        if let Some(c) = slot.as_ref().filter(|c| c.alive.load(Ordering::Acquire)) {
+        let mut s = ep.slot.lock();
+        if let Some(c) = s.conn.as_ref().filter(|c| c.alive.load(Ordering::Acquire)) {
             return Ok(c.clone());
         }
-        *slot = None;
+        s.conn = None;
+        let seen = s.attempts;
+        if !s.connecting {
+            let inner = self.clone();
+            std::thread::Builder::new()
+                .name("kvpool-router-cn".into())
+                .spawn(move || inner.connect_main(idx, from_probe))
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "kvpool: cannot start a router connection attempt");
+                    ConnectError::Failed
+                })?;
+            s.connecting = true;
+        }
+        while s.attempts == seen {
+            if ep.attempted.wait_until(&mut s, deadline).timed_out() && s.attempts == seen {
+                return Err(ConnectError::Pending);
+            }
+        }
+        match s.conn.as_ref() {
+            Some(c) => Ok(c.clone()),
+            None => Err(ConnectError::Failed),
+        }
+    }
+
+    /// One connection attempt to endpoint `idx`; publishes its outcome.
+    fn connect_main(self: Arc<Self>, idx: usize, from_probe: bool) {
+        let result = self.handshake(idx);
+        let ep = &self.eps[idx];
+        let failed = {
+            let mut s = ep.slot.lock();
+            s.connecting = false;
+            s.attempts += 1;
+            let failed = match result {
+                // `close` takes the connections after setting `closed`, so
+                // one installed after that check is still killed.
+                Ok(c) if self.is_closed() => {
+                    c.kill();
+                    Some("client closed".to_string())
+                }
+                Ok(c) => {
+                    s.conn = Some(c);
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            ep.attempted.notify_all();
+            failed
+        };
+        match failed {
+            None => *ep.down_until.lock() = None,
+            Some(e) => {
+                tracing::debug!(endpoint = %self.cfg.endpoints[idx], error = %e, "kvpool: router unreachable");
+                if from_probe {
+                    *ep.down_until.lock() = Some(Instant::now() + self.cfg.probe_interval);
+                } else {
+                    self.mark_unreachable(idx);
+                }
+            }
+        }
+    }
+
+    /// Connects to endpoint `idx` and says hello; every step is bounded by
+    /// the route timeout.
+    fn handshake(&self, idx: usize) -> Result<Arc<Conn>, String> {
         let timeout = self.cfg.timeout.max(Duration::from_millis(1));
         let mut stream = open_stream(&self.cfg.endpoints[idx], timeout).map_err(|e| e.to_string())?;
         stream.set_timeouts(Some(timeout), Some(timeout)).map_err(|e| e.to_string())?;
@@ -488,8 +579,6 @@ impl Inner {
         let conn = Arc::new(Conn { writer: Mutex::new(stream), waiters: Mutex::new(Waiters::default()), alive: AtomicBool::new(true) });
         let (c, next) = (conn.clone(), self.next_req.clone());
         std::thread::Builder::new().name("kvpool-router-rd".into()).spawn(move || reader_main(c, reader, next)).map_err(|e| e.to_string())?;
-        *slot = Some(conn.clone());
-        *ep.down_until.lock() = None;
         Ok(conn)
     }
 
@@ -598,13 +687,15 @@ impl Inner {
         }
     }
 
-    fn probe(&self, idx: usize) -> bool {
-        let conn = match self.connection(idx) {
+    fn probe(self: &Arc<Self>, idx: usize) -> bool {
+        let deadline = Instant::now() + self.cfg.timeout.max(Duration::from_millis(10));
+        let conn = match self.connection(idx, deadline, true) {
             Ok(c) => c,
-            Err(_) => {
+            Err(ConnectError::Failed) => {
                 *self.eps[idx].down_until.lock() = Some(Instant::now() + self.cfg.probe_interval);
                 return false;
             }
+            Err(ConnectError::Pending) => return false,
         };
         let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
         let Ok(frame) = encode_frame(Flags::NONE, req_id, &FrontRequest::Ping) else { return false };
@@ -649,7 +740,7 @@ impl Inner {
 
     fn fire(&self, idx: Option<usize>, req: &FrontRequest) {
         let Some(idx) = idx else { return };
-        let conn = self.eps[idx].conn.lock().clone();
+        let conn = self.eps[idx].slot.lock().conn.clone();
         if let Some(conn) = conn {
             if let Ok(f) = encode_frame(Flags::NONE, self.next_req.fetch_add(1, Ordering::Relaxed), req) {
                 conn.send(&f);
@@ -675,7 +766,7 @@ impl RouterClient {
                 return Err(SdkError::Config(format!("schema {:?} configured twice", s.name)));
             }
         }
-        let eps = cfg.endpoints.iter().map(|_| EndpointState { conn: Mutex::new(None), down_until: Mutex::new(None) }).collect();
+        let eps = cfg.endpoints.iter().map(|_| EndpointState { slot: Mutex::new(Slot::default()), attempted: Condvar::new(), down_until: Mutex::new(None) }).collect();
         let active = (!cfg.endpoints.is_empty()).then_some(0);
         let inner = Arc::new(Inner {
             fallback,
@@ -754,12 +845,15 @@ impl RouterClient {
                 if inner.is_down(idx, Instant::now()) || start.elapsed() >= inner.cfg.timeout {
                     continue;
                 }
-                let conn = match inner.connection(idx) {
+                let conn = match inner.connection(idx, start + inner.cfg.timeout, false) {
                     Ok(c) => c,
-                    Err(e) => {
-                        tracing::debug!(endpoint = %inner.cfg.endpoints[idx], error = %e, "kvpool: router unreachable");
+                    Err(ConnectError::Failed) => {
                         inner.mark_unreachable(idx);
                         continue;
+                    }
+                    Err(ConnectError::Pending) => {
+                        reason = FallbackReason::Timeout;
+                        break;
                     }
                 };
                 tried_at = Some(idx);
@@ -817,7 +911,7 @@ impl RouterClient {
                         break;
                     }
                     Exchange::Broken => {
-                        inner.eps[idx].conn.lock().take();
+                        inner.eps[idx].slot.lock().conn.take();
                         inner.mark_unreachable(idx);
                     }
                 }
@@ -888,7 +982,7 @@ impl RouterClient {
             self.inner.closed_cv.notify_all();
         }
         for ep in &self.inner.eps {
-            if let Some(c) = ep.conn.lock().take() {
+            if let Some(c) = ep.slot.lock().conn.take() {
                 c.kill();
             }
         }

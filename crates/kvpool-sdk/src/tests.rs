@@ -352,8 +352,8 @@ fn events_raise_wakeups_on_the_fd() {
     assert_eq!(s.metrics()["kvpool_sdk_leases_lost_total{reason=\"expired\"}"], 1.0);
 
     // A bounded drain leaves the fd readable for the rest.
-    d.push_event(SessionEvent::GpuResyncRequested);
-    d.push_event(SessionEvent::GpuResyncRequested);
+    d.push_event(SessionEvent::QueryReady { notify: 1, prefix: Default::default() });
+    d.push_event(SessionEvent::QueryReady { notify: 2, prefix: Default::default() });
     assert!(wait_until(WAIT, || s.stats().live_leases == 0 && readable(s.wakeup_fd())));
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(s.drain_wakeups_upto(1).len(), 1);
@@ -399,6 +399,126 @@ fn reconnects_and_re_registers_after_a_drop() {
     assert!(s.drain_wakeups().contains(&Wakeup::GpuResyncRequested));
     assert_eq!(s.stats().reconnects, 1);
     assert_eq!(s.metrics()["kvpool_sdk_session_state{state=\"connected\"}"], 1.0);
+}
+
+#[test]
+fn repeated_wakeups_coalesce_and_the_queue_is_bounded() {
+    let d = FakeDaemon::start(sock("wake-cap"), schema(), 64);
+    let k = keys(4, 14);
+    d.state().put(&k[..1]);
+    d.state().filling.extend(k[1..].iter().copied());
+    let mut cfg = config(&d, Role::Scheduler);
+    cfg.max_wakeups = 8;
+    let s = CacheSession::connect(cfg).unwrap();
+    let l = s.acquire(8, &k, &AcquireOptions::default());
+    assert_eq!((l.ready, l.pending), (1, 3));
+    s.drain_wakeups();
+    let update = || {
+        let view = kvpool_proto::session::LeaseView { lease: l.id, epoch: kvpool_core::PoolEpoch(1), ready: 1, pending: 3, slots: vec![0], expires_in_ms: 1000 };
+        SessionEvent::LeaseUpdate(view)
+    };
+    for _ in 0..3 {
+        d.push_event(update());
+        d.push_event(SessionEvent::GpuResyncRequested);
+        d.push_event(SessionEvent::QueryReady { notify: 5, prefix: Default::default() });
+    }
+    d.push_event(SessionEvent::QueryReady { notify: 6, prefix: Default::default() });
+    // The reply comes after the events on the connection: they are in.
+    s.query(8, &k, &QueryOptions::default());
+    let ws = s.drain_wakeups();
+    assert_eq!(ws, vec![Wakeup::LeaseUpdated(l.id), Wakeup::GpuResyncRequested, Wakeup::QueryReady(5), Wakeup::QueryReady(6)]);
+    // Drained ones are queued again.
+    d.push_event(update());
+    assert!(wait_until(WAIT, || s.drain_wakeups() == vec![Wakeup::LeaseUpdated(l.id)]));
+
+    // Past the bound, hints are dropped and one StateChanged stands for them.
+    for tag in 0..20 {
+        d.push_event(SessionEvent::QueryReady { notify: 100 + tag, prefix: Default::default() });
+    }
+    d.push_event(SessionEvent::LeaseLost { lease: l.id, error: WireError::Expired });
+    assert!(wait_until(WAIT, || s.lease_state(l.id).unwrap().lost.is_some()));
+    let ws = s.drain_wakeups();
+    let tags: Vec<u64> = ws.iter().filter_map(|w| if let Wakeup::QueryReady(t) = w { Some(*t) } else { None }).collect();
+    assert_eq!(tags, (100..108).collect::<Vec<u64>>(), "{ws:?}");
+    assert_eq!(ws[8], Wakeup::StateChanged, "{ws:?}");
+    assert_eq!(ws[9], Wakeup::LeaseLost(l.id, WireError::Expired), "losses are kept: {ws:?}");
+    assert_eq!(ws.len(), 10);
+    assert_eq!(s.metrics()["kvpool_sdk_wakeups_dropped_total"], 12.0);
+    assert!(!readable(s.wakeup_fd()));
+}
+
+#[test]
+fn a_registration_the_daemon_cannot_take_now_is_retried() {
+    let d = FakeDaemon::start(sock("reg-retry"), schema(), 64);
+    d.state().register_errors.push_back(WireError::Busy { retry_after_ms: 5 });
+    let mut cfg = config(&d, Role::Scheduler);
+    cfg.replica = Some(spec("n0/r0"));
+    let s = CacheSession::connect(cfg.clone()).unwrap();
+    assert!(wait_until(WAIT, || connected(&s)));
+    assert_eq!(s.replica_generation(), Some(kvpool_core::ReplicaGeneration(1)));
+    assert_eq!((d.op_count("register_replica"), d.state().hellos), (2, 2));
+
+    // Also when reconnecting; the GPU resync follows the registration.
+    d.state().register_errors.extend([WireError::Overloaded { retry_after_ms: 5 }, WireError::internal("no")]);
+    s.drain_wakeups();
+    d.kill_sessions();
+    assert!(wait_until(WAIT, || s.replica_generation() == Some(kvpool_core::ReplicaGeneration(2)) && connected(&s)));
+    assert_eq!(d.op_count("register_replica"), 5);
+    assert!(s.drain_wakeups().contains(&Wakeup::GpuResyncRequested));
+
+    // A refusal of the spec: the reconnected session runs unregistered.
+    d.state().register_errors.push_back(WireError::bad_request("no such schema"));
+    d.kill_sessions();
+    assert!(wait_until(WAIT, || d.op_count("register_replica") == 6 && connected(&s)));
+    assert_eq!(s.replica_generation(), None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(d.op_count("register_replica"), 6, "not retried");
+    s.close();
+    // ... and fails the first connection.
+    d.state().register_errors.push_back(WireError::bad_request("no such schema"));
+    assert!(matches!(CacheSession::connect(cfg), Err(SdkError::Wire(WireError::BadRequest { .. }))));
+}
+
+#[test]
+fn deferred_ops_beyond_one_frame_are_split_in_order() {
+    let d = FakeDaemon::start(sock("split"), schema(), 64);
+    let k = keys(4, 15);
+    d.state().put(&k);
+    let s = connect(&d);
+    // 17.6 MB per op on the wire: four exceed one 64 MiB frame.
+    let big: Vec<BlockKey> = (1..=1_100_000u128).map(BlockKey).collect();
+    let r = s.reserve(8, &keys(1, 150), &[BlockKey::NONE], None, None);
+    assert_eq!(r.status, CallStatus::Ok);
+    for _ in 0..4 {
+        s.touch(8, &big);
+    }
+    s.commit(r.id, true, &[]);
+    let trips = s.stats().round_trips;
+    s.flush().unwrap();
+    assert!(wait_until(Duration::from_secs(30), || d.op_count("commit") == 1));
+    assert_eq!(d.op_count("touch"), 4);
+    assert!(s.stats().round_trips >= trips + 2);
+    let log = d.state().op_log.clone();
+    assert_eq!(&log[log.len() - 5..], &["touch", "touch", "touch", "touch", "commit"]);
+
+    // Ahead of a synchronous call, which still gets its answer.
+    for _ in 0..4 {
+        s.touch(8, &big);
+    }
+    let p = s.query(8, &k, &QueryOptions { deadline: Some(Duration::from_secs(30)), ..QueryOptions::default() });
+    assert_eq!((p.status, p.ready), (CallStatus::Ok, 4));
+    assert_eq!(d.op_count("touch"), 8);
+    assert_eq!(d.state().op_log.last(), Some(&"query"));
+
+    // An op that alone exceeds a frame cannot be sent: it is counted, the
+    // others still go.
+    let huge: Vec<BlockKey> = (1..=4_300_000u128).map(BlockKey).collect();
+    s.touch(8, &huge);
+    s.pin_prefix(8, &k, Duration::from_secs(1));
+    s.flush().unwrap();
+    assert!(wait_until(Duration::from_secs(30), || d.op_count("pin_prefix") == 1));
+    assert_eq!(d.op_count("touch"), 8);
+    assert_eq!(s.metrics()["kvpool_sdk_deferred_errors_total{op=\"touch\"}"], 1.0);
 }
 
 #[test]
@@ -705,6 +825,42 @@ fn unreachable_endpoints_are_skipped_and_probed_back() {
     assert_eq!(c.metrics()["kvpool_sdk_router_active_endpoint"], -1.0);
     primary.resume();
     assert!(wait_until(WAIT, || c.active_endpoint() == Some(0)));
+}
+
+#[test]
+fn concurrent_routes_to_a_stalled_router_each_keep_their_own_deadline() {
+    // Accepts connections but never answers hello.
+    let r = FakeRouter::start_unix(sock("stalled"), behave("n1/r0", 0));
+    r.state().mute = true;
+    let timeout = Duration::from_millis(300);
+    let mut cfg = router_cfg(&[r.endpoint()], timeout.as_millis() as u64);
+    // The first probe comes after the burst below.
+    cfg.probe_interval = Duration::from_secs(1);
+    let c = std::sync::Arc::new(RouterClient::new(cfg, Box::new(LeastInflight::new())).unwrap());
+    let t0 = std::time::Instant::now();
+    let threads: Vec<_> = (0..8u64)
+        .map(|i| {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                // Staggered starts: later callers join the attempt in flight.
+                std::thread::sleep(Duration::from_millis(i * 20));
+                let start = std::time::Instant::now();
+                let d = c.route(route_req(&format!("s{i}"), "test-schema", 64)).unwrap();
+                (d.source, start.elapsed())
+            })
+        })
+        .collect();
+    for t in threads {
+        let (source, took) = t.join().unwrap();
+        assert!(matches!(source, DecisionSource::Fallback(FallbackReason::Timeout | FallbackReason::Unreachable)), "{source:?}");
+        assert!(took < timeout + Duration::from_millis(150), "a route waited {took:?}");
+    }
+    assert!(t0.elapsed() < timeout * 3, "routes were serialised: {:?}", t0.elapsed());
+    assert_eq!(r.state().hellos, 1, "one connection attempt at a time");
+
+    // Once the router answers, the probe connects again.
+    r.state().mute = false;
+    assert!(wait_until(WAIT, || c.route(route_req("ok", "test-schema", 64)).unwrap().source == DecisionSource::Router { endpoint: 0 }));
 }
 
 #[test]

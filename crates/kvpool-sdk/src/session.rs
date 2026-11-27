@@ -16,6 +16,8 @@
 //! - **Events**: lease updates, query completions and state changes arrive
 //!   asynchronously; each one makes `wakeup_fd()` readable until
 //!   `drain_wakeups()` is called, so engines poll the fd instead of spinning.
+//!   Repeated wakeups coalesce while undrained and the queue is bounded
+//!   (`SessionConfig::max_wakeups`, see `drain_wakeups`).
 //!
 //! # Failure model
 //!
@@ -23,7 +25,12 @@
 //! unreachable the session is `Detached`: calls return misses with
 //! [`CallStatus::Detached`] and a background thread reconnects with
 //! exponential backoff (capped at `reconnect_backoff_max`, default 1 s),
-//! re-sending hello and the replica registration. `Busy { retry_after }`
+//! re-sending hello and the replica registration. A registration the daemon
+//! does not take for a passing reason (busy, overloaded, no answer in time)
+//! fails that attempt like an unreachable daemon, so the session reconnects
+//! until the replica is registered; only a refusal of the spec (bad request,
+//! schema mismatch) leaves a reconnected session unregistered (the first
+//! connection fails instead). `Busy { retry_after }`
 //! answers make the SDK treat further calls of that group as misses until
 //! the delay passed. A prefetching query whose fills the daemon's budget
 //! cut reports `Prefix::busy_retry_ms`: until then the group's queries are
@@ -129,6 +136,9 @@ pub struct SessionConfig {
     /// Workers: map the pool with `MAP_POPULATE` (default on; see the
     /// module docs for the cost).
     pub map_populate: bool,
+    /// Undrained wakeups beyond which new `LeaseUpdated` and `QueryReady`
+    /// are dropped (default 4096); see `CacheSession::drain_wakeups`.
+    pub max_wakeups: usize,
 }
 
 impl SessionConfig {
@@ -148,6 +158,7 @@ impl SessionConfig {
             want_pool: role == Role::Worker,
             populate: false,
             map_populate: true,
+            max_wakeups: 4096,
         }
     }
 }
@@ -401,6 +412,13 @@ struct ResEntry {
     lost: Option<WireError>,
 }
 
+/// One encoded batch request and what its ops were.
+struct BatchFrame {
+    req_id: u64,
+    frame: Vec<u8>,
+    metas: Vec<OpMeta>,
+}
+
 struct Pending {
     metas: Vec<OpMeta>,
     /// Index of the first op whose result goes back to the caller.
@@ -430,6 +448,7 @@ struct Shared {
     busy_tail: HashMap<u32, (Instant, BlockKey)>,
     overloaded_until: Option<Instant>,
     wakeups: VecDeque<Wakeup>,
+    queued: Queued,
     /// A refusal reconnecting cannot fix, seen by the first attempt.
     fatal: Option<WireError>,
     closing: bool,
@@ -438,6 +457,50 @@ struct Shared {
     /// How long `connect` keeps waiting for the handshake in progress
     /// beyond `connect_timeout` (daemon populate, pool mapping).
     handshake_until: Option<Instant>,
+}
+
+/// The wakeups of `Shared::wakeups` that a second one of the same kind
+/// adds nothing to: the engine reads the current state when it drains them.
+#[derive(Default)]
+struct Queued {
+    leases: std::collections::HashSet<LeaseId>,
+    queries: std::collections::HashSet<u64>,
+    state: bool,
+    gpu_resync: bool,
+}
+
+impl Queued {
+    fn contains(&self, w: &Wakeup) -> bool {
+        match w {
+            Wakeup::LeaseUpdated(id) => self.leases.contains(id),
+            Wakeup::QueryReady(tag) => self.queries.contains(tag),
+            Wakeup::StateChanged => self.state,
+            Wakeup::GpuResyncRequested => self.gpu_resync,
+            Wakeup::LeaseLost(..) | Wakeup::ReservationLost(..) => false,
+        }
+    }
+
+    fn set(&mut self, w: &Wakeup, on: bool) {
+        match w {
+            Wakeup::LeaseUpdated(id) => {
+                if on {
+                    self.leases.insert(*id);
+                } else {
+                    self.leases.remove(id);
+                }
+            }
+            Wakeup::QueryReady(tag) => {
+                if on {
+                    self.queries.insert(*tag);
+                } else {
+                    self.queries.remove(tag);
+                }
+            }
+            Wakeup::StateChanged => self.state = on,
+            Wakeup::GpuResyncRequested => self.gpu_resync = on,
+            Wakeup::LeaseLost(..) | Wakeup::ReservationLost(..) => {}
+        }
+    }
 }
 
 impl Shared {
@@ -490,8 +553,26 @@ enum Prepared {
 }
 
 impl Inner {
+    /// Queues `w` unless an undrained one says the same. `LeaseUpdated`
+    /// and `QueryReady` beyond `max_wakeups` are dropped (and counted) and
+    /// a `StateChanged` is queued in their place. Losses (`LeaseLost`,
+    /// `ReservationLost`) are always queued; there is at most one per lease
+    /// or reservation.
     fn push_wakeup(&self, sh: &mut Shared, w: Wakeup) {
-        sh.wakeups.push_back(w);
+        if sh.queued.contains(&w) {
+            return;
+        }
+        let hint = matches!(w, Wakeup::LeaseUpdated(_) | Wakeup::QueryReady(_));
+        if hint && sh.wakeups.len() >= self.cfg.max_wakeups {
+            self.metrics.inc("kvpool_sdk_wakeups_dropped_total", &[]);
+            if !sh.queued.state {
+                sh.queued.state = true;
+                sh.wakeups.push_back(Wakeup::StateChanged);
+            }
+        } else {
+            sh.queued.set(&w, true);
+            sh.wakeups.push_back(w);
+        }
         self.wake.signal();
     }
 
@@ -609,23 +690,59 @@ impl Inner {
         }
     }
 
-    /// Hands the deferred queue to the I/O thread as one fire-and-forget batch.
+    /// Hands the deferred queue to the I/O thread as fire-and-forget
+    /// batches: one, unless it exceeds the frame limit.
     fn flush_locked(&self, sh: &mut Shared) {
         sh.auto_flush_at = None;
         if sh.deferred.is_empty() || !sh.connected() {
             return;
         }
         let (ops, metas): (Vec<Op>, Vec<OpMeta>) = std::mem::take(&mut sh.deferred).into_iter().unzip();
+        let mut frames = Vec::new();
+        self.encode_batches(sh.epoch, ops, metas, &mut frames);
+        self.queue_unanswered(sh, frames);
+        self.cmd.signal();
+    }
+
+    /// Encodes `ops` as batch frames in order, splitting them where one
+    /// frame would exceed `MAX_FRAME`. The daemon executes a connection's
+    /// batches one after another, so the split keeps the order of the ops.
+    /// An op that alone exceeds the limit cannot be sent: it is logged and
+    /// counted as a deferred error.
+    fn encode_batches(&self, epoch: Option<PoolEpoch>, ops: Vec<Op>, mut metas: Vec<OpMeta>, out: &mut Vec<BatchFrame>) {
+        if ops.is_empty() {
+            return;
+        }
         let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
-        match encode_frame(Flags::NONE, req_id, &DaemonRequest::Batch(WireBatch { epoch: sh.epoch, ops })) {
+        let req = DaemonRequest::Batch(WireBatch { epoch, ops });
+        let err = match encode_frame(Flags::NONE, req_id, &req) {
             Ok(frame) => {
-                let first_sync = metas.len();
-                sh.pending.insert(req_id, Pending { metas, first_sync, reply: None, abandoned: false });
-                sh.outbound.push_back(frame);
-                self.metrics.inc("kvpool_sdk_round_trips_total", &[]);
-                self.cmd.signal();
+                out.push(BatchFrame { req_id, frame, metas });
+                return;
             }
-            Err(e) => tracing::warn!(error = %e, "kvpool: dropping deferred ops that cannot be encoded"),
+            Err(e) => e,
+        };
+        let DaemonRequest::Batch(WireBatch { ops: mut head, .. }) = req else { unreachable!("built as a batch") };
+        if head.len() == 1 {
+            let label = metas[0].label();
+            self.metrics.inc("kvpool_sdk_deferred_errors_total", &[("op", label)]);
+            tracing::warn!(op = label, error = %err, "kvpool: dropping a deferred op that does not fit in a frame");
+            return;
+        }
+        let mid = head.len() / 2;
+        let tail = head.split_off(mid);
+        let tail_metas = metas.split_off(mid);
+        self.encode_batches(epoch, head, metas, out);
+        self.encode_batches(epoch, tail, tail_metas, out);
+    }
+
+    /// Queues frames of deferred ops, whose results go back to no caller.
+    fn queue_unanswered(&self, sh: &mut Shared, frames: Vec<BatchFrame>) {
+        for f in frames {
+            let first_sync = f.metas.len();
+            sh.pending.insert(f.req_id, Pending { metas: f.metas, first_sync, reply: None, abandoned: false });
+            sh.outbound.push_back(f.frame);
+            self.metrics.inc("kvpool_sdk_round_trips_total", &[]);
         }
     }
 
@@ -884,6 +1001,11 @@ struct Connected {
     generation: Option<ReplicaGeneration>,
 }
 
+/// A `register_replica` refusal that registering again cannot change.
+fn refuses_registration(e: &WireError) -> bool {
+    matches!(e, WireError::BadRequest { .. } | WireError::SchemaMismatch { .. } | WireError::VersionMismatch { .. } | WireError::Unsupported { .. })
+}
+
 /// Waits for the reply to `req_id`, skipping events.
 fn await_reply(stream: &UnixStream, req_id: u64) -> Result<(Frame, Vec<std::os::fd::OwnedFd>), HandshakeError> {
     loop {
@@ -968,12 +1090,18 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
             DaemonResponse::Error(e) => Some(OpResult::Error(e)),
             _ => None,
         };
+        // Only a refusal of the spec itself is final; anything else (busy,
+        // overloaded, a lost or slow answer) fails this connection attempt,
+        // which is retried with back-off like an unreachable daemon.
         match result {
             Some(OpResult::Registered { generation: g }) => generation = Some(g),
-            Some(OpResult::Error(e)) if first && matches!(e, WireError::BadRequest { .. } | WireError::SchemaMismatch { .. }) => {
-                return Err(HandshakeError::Fatal(e));
+            Some(OpResult::Error(e)) if refuses_registration(&e) => {
+                if first {
+                    return Err(HandshakeError::Fatal(e));
+                }
+                tracing::error!(replica = %spec.name, error = %e, "kvpool: the daemon refused the replica registration; the session runs unregistered");
             }
-            other => tracing::warn!(replica = %spec.name, answer = ?other, "kvpool: replica registration failed"),
+            other => return Err(HandshakeError::Retry(format!("replica registration failed: {other:?}"))),
         }
     }
     stream.set_read_timeout(None)?;
@@ -1244,6 +1372,7 @@ impl CacheSession {
                 busy_tail: HashMap::new(),
                 overloaded_until: None,
                 wakeups: VecDeque::new(),
+                queued: Queued::default(),
                 fatal: None,
                 closing: false,
                 handshaking: None,
@@ -1466,6 +1595,14 @@ impl CacheSession {
         self.inner().wake.raw()
     }
 
+    /// Every undrained wakeup, oldest first. A wakeup is not queued again
+    /// while an undrained one says the same (`LeaseUpdated` of one lease,
+    /// `QueryReady` of one tag, `StateChanged`, `GpuResyncRequested`): the
+    /// state it points at is read when it is handled. Past
+    /// `SessionConfig::max_wakeups` undrained wakeups, new `LeaseUpdated`
+    /// and `QueryReady` are dropped (`kvpool_sdk_wakeups_dropped_total`)
+    /// and a `StateChanged` stands for them: after it, check the leases
+    /// (`lease_state`) and queries the engine waits on.
     pub fn drain_wakeups(&self) -> Vec<Wakeup> {
         self.drain_wakeups_upto(usize::MAX)
     }
@@ -1477,6 +1614,9 @@ impl CacheSession {
         let mut sh = inner.shared.lock();
         let n = max.min(sh.wakeups.len());
         let out: Vec<Wakeup> = sh.wakeups.drain(..n).collect();
+        for w in &out {
+            sh.queued.set(w, false);
+        }
         if sh.wakeups.is_empty() {
             inner.wake.reset();
         }
@@ -1544,11 +1684,24 @@ impl CacheSession {
             (sh.conn, sh.epoch, std::mem::take(&mut sh.deferred))
         };
         let (mut ops, mut metas): (Vec<Op>, Vec<OpMeta>) = deferred.into_iter().unzip();
-        let first_sync = ops.len();
+        let mut first_sync = ops.len();
         ops.extend(sync_ops);
         metas.extend(sync_metas.iter().cloned());
         let req_id = inner.next_req.fetch_add(1, Ordering::Relaxed);
-        let frame = encode_frame(Flags::NONE, req_id, &DaemonRequest::Batch(WireBatch { epoch, ops }));
+        let req = DaemonRequest::Batch(WireBatch { epoch, ops });
+        let mut frame = encode_frame(Flags::NONE, req_id, &req);
+        // Too large with the deferred ops: those go ahead in batches of
+        // their own, the synchronous ops in the answered one.
+        let mut ahead = Vec::new();
+        if frame.is_err() && first_sync > 0 {
+            let DaemonRequest::Batch(WireBatch { ops: mut deferred_ops, .. }) = req else { unreachable!("built as a batch") };
+            let own = deferred_ops.split_off(first_sync);
+            let own_metas = metas.split_off(first_sync);
+            inner.encode_batches(epoch, deferred_ops, metas, &mut ahead);
+            frame = encode_frame(Flags::NONE, req_id, &DaemonRequest::Batch(WireBatch { epoch, ops: own }));
+            metas = own_metas;
+            first_sync = 0;
+        }
         let miss_all = |out: &mut Vec<Option<BatchResult>>, status: CallStatus| {
             for (&i, meta) in positions.iter().zip(&sync_metas) {
                 out[i] = Some(miss_for(meta, status.clone()));
@@ -1559,10 +1712,15 @@ impl CacheSession {
             let mut sh = inner.shared.lock();
             if sh.closing || !sh.connected() || sh.conn != conn {
                 let st = if sh.closing { CallStatus::Closed } else { CallStatus::Detached };
+                let dropped = first_sync + ahead.iter().map(|f| f.metas.len()).sum::<usize>();
+                if dropped > 0 {
+                    inner.metrics.add("kvpool_sdk_dropped_ops_total", &[], dropped as f64);
+                }
                 drop(sh);
                 miss_all(&mut out, st);
                 return out.into_iter().map(Option::unwrap).collect();
             }
+            inner.queue_unanswered(&mut sh, ahead);
             match frame {
                 Ok(frame) => {
                     sh.pending.insert(req_id, Pending { metas, first_sync, reply: Some(tx), abandoned: false });
@@ -1571,6 +1729,7 @@ impl CacheSession {
                 }
                 Err(e) => {
                     drop(sh);
+                    inner.cmd.signal();
                     miss_all(&mut out, CallStatus::Error(WireError::bad_request(e.to_string())));
                     return out.into_iter().map(Option::unwrap).collect();
                 }
