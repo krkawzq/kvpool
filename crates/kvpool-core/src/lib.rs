@@ -1,17 +1,32 @@
-//! Storage core of the node-level KV block pool: block identity, slot
-//! headers, the shared host pool, preallocated slot files and the index that
-//! decides placement, pinning, write-back and eviction.
+//! kvpool core: the pieces every component shares and nothing
+//! backend-specific.
+//!
+//! - [`schema`]: the pool description adapters build from engine config;
+//! - [`key`]: the block key rule (the only implementation);
+//! - [`types`]: identifiers and records that also travel on the wire;
+//! - [`pool`]: host pool geometry as clients map it;
+//! - [`index`]: the [`index::BlockIndex`] contract of a node's placement state;
+//! - [`header`], [`alloc`]: slot header format and slot allocator.
 
 pub mod alloc;
+#[cfg(any(test, feature = "reference"))]
+pub mod conformance;
 pub mod header;
-pub mod hostpool;
 pub mod index;
 pub mod key;
-pub mod slotfile;
+pub mod pool;
+#[cfg(any(test, feature = "reference"))]
+pub mod reference;
+pub mod schema;
+pub mod types;
 
 use std::path::Path;
 
-pub use key::{chain_keys, BlockKey};
+pub use index::{BlockIndex, IndexConfig, IndexError, NowMs, SlotRef};
+pub use key::{BlockExtra, BlockKey, KeyChain, KeyList, Namespace, SHARDS};
+pub use pool::HostPoolView;
+pub use schema::{GroupKind, GroupSpec, Replication, Schema, SchemaError};
+pub use types::*;
 
 pub const PAGE: usize = 4096;
 
@@ -65,5 +80,13 @@ impl AlignedBuf {
 impl Drop for AlignedBuf {
     fn drop(&mut self) {
         unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reference_index_meets_the_contract() {
+        crate::conformance::run_all(&|cfg| Box::new(crate::reference::ReferenceIndex::new(cfg)));
     }
 }

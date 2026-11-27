@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "kvpool"
+version = "2.0.0"
+description = "kvpool v2 client: cache sessions, router client, transfer engine"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["mypy>=1.10", "pytest>=8"]
+
+[tool.maturin]
+manifest-path = "../crates/kvpool-py/Cargo.toml"
+module-name = "kvpool._native"
+python-source = "."
+features = ["pyo3/extension-module"]
+
+[tool.mypy]
+strict = true
+files = ["kvpool"]
+
+[tool.importlinter]
+root_package = "kvpool"
+
+[[tool.importlinter.contracts]]
+name = "kvpool core never imports a backend"
+type = "forbidden"
+source_modules = ["kvpool"]
+forbidden_modules = ["vllm", "dynamo", "sglang", "torch"]

@@ -1,0 +1,148 @@
+# kvpool v2 指标注册表
+
+覆盖 design §8。daemon 与 router 各自监听独立端口提供 Prometheus `/metrics`；SDK 与传输引擎的指标由 `CacheSession.stats()`、`TransferEngine.stats()`、`RouterClient` 暴露，由适配层并入引擎自身的 metrics（如 vLLM 的 Prometheus）。`stats` RPC（`StatsReply.counters`）使用同样的名字（不含标签时取总和，含标签时键名为 `name{label="v",...}`）。
+
+约定：
+
+- 前缀：`kvpool_daemon_`、`kvpool_router_`、`kvpool_sdk_`、`kvpool_transfer_`。
+- 单位后缀：`_seconds`、`_bytes`、`_total`（计数器）；带宽 `_bytes_per_second`。
+- 公共标签：daemon 指标都带 `node`；SDK/传输指标都带 `client`（`client_name`）与 `role`。下表只列额外标签。
+- 标签基数受控：`replica` ≤ 256，`peer`、`rail`、`dev` 为配置项数量；不使用请求 id 或 key 作标签。
+- 直方图桶：延迟类默认 `[50us, 100us, 250us, 500us, 1ms, 2.5ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 1s, 5s]`；带宽类 `[0.5, 1, 2, 5, 10, 20, 40, 60, 80, 120] GB/s`。
+- 本表为冻结的名字集合；实现包可新增指标（同前缀、同约定），新增项在其报告中列出，由集成者补入本表。
+
+## daemon（C1 本地面 / C2 网络面）
+
+| 名字 | 类型 | 标签 | 含义 | 归属 |
+|---|---|---|---|---|
+| `kvpool_daemon_info` | gauge | `version`, `epoch`, `schema` | 恒为 1 | C1 |
+| `kvpool_daemon_host_slots` | gauge | `class`, `numa` | host 槽位容量 | C1 |
+| `kvpool_daemon_host_used_slots` | gauge | `class`, `numa` | 已用 host 槽位 | C1 |
+| `kvpool_daemon_host_filling_slots` | gauge | `class` | 填充中的 host 槽位 | C1 |
+| `kvpool_daemon_host_pinned_slots` | gauge | `class` | 被 lease pin 的 host 槽位 | C1 |
+| `kvpool_daemon_host_protected_slots` | gauge | `class` | SLRU protected 段 | C1 |
+| `kvpool_daemon_disk_slots` | gauge | `class`, `dev` | 磁盘槽位容量 | C1 |
+| `kvpool_daemon_disk_used_slots` | gauge | `class`, `dev` | 已用磁盘槽位 | C1 |
+| `kvpool_daemon_disk_device_up` | gauge | `dev` | 设备在线（0/1） | C1 |
+| `kvpool_daemon_disk_io_errors_total` | counter | `dev`, `op`(`read`/`write`) | I/O 错误 | C1 |
+| `kvpool_daemon_blocks_held` | gauge | | 被持有的块 | C1 |
+| `kvpool_daemon_evictions_total` | counter | `tier`(`host`/`disk`), `kind`(`copy`/`last_copy`/`subtree`) | 驱逐速率 | C1 |
+| `kvpool_daemon_writeback_candidates_total` | counter | | 提供给准入的候选 | C1 |
+| `kvpool_daemon_writeback_admitted_total` | counter | `reason`(`hit`/`chain`/`pressure`) | 写回准入（准入率 = admitted / candidates） | C1 |
+| `kvpool_daemon_writeback_blocks_total` | counter | `result`(`ok`/`error`) | 写回完成 | C1 |
+| `kvpool_daemon_writeback_bytes_total` | counter | | 写回字节 | C1 |
+| `kvpool_daemon_writeback_backlog` | gauge | | 无磁盘副本的 host-ready 块 | C1 |
+| `kvpool_daemon_promotions_total` | counter | `result`(`ok`/`error`/`rejected`) | 提升次数（rejected = 准入拒绝） | C1 |
+| `kvpool_daemon_promotion_seconds` | histogram | | 单次提升延迟 | C1 |
+| `kvpool_daemon_promote_bytes_total` | counter | | 提升字节 | C1 |
+| `kvpool_daemon_fills_total` | counter | `origin`(`query`/`gather`), `result`(`ok`/`failed`/`rejected`) | 远端填充 | C2 |
+| `kvpool_daemon_rdma_pull_bytes_total` | counter | `peer` | 本节点从 peer 读到的字节 | C2 |
+| `kvpool_daemon_rdma_pull_seconds` | histogram | `peer` | 一次 pull（acquire→release）延迟 | C2 |
+| `kvpool_daemon_rdma_granted_bytes_total` | counter | | 授予 peer 读取的字节（源端） | C2 |
+| `kvpool_daemon_rdma_read_bytes_total` | counter | | peer 回执的实际读取字节（源端，B11） | C2 |
+| `kvpool_daemon_rdma_pull_failures_total` | counter | `scope`(`key`/`run`/`rail`/`peer`) | 按粒度的失败（B2） | C2 |
+| `kvpool_daemon_rail_up` | gauge | `rail` | rail 在线（0/1） | C2 |
+| `kvpool_daemon_peer_up` | gauge | `peer` | peer 可用（0/1） | C2 |
+| `kvpool_daemon_peer_backoff_seconds` | gauge | `peer` | 当前退避 | C2 |
+| `kvpool_daemon_shard_lock_wait_seconds_total` | counter | | 分片锁等待总时间 | C1（读 `IndexStats.lock_wait_ns`） |
+| `kvpool_daemon_dir_snapshot_lock_seconds` | histogram | | 单分片快照持锁时间 | C2 |
+| `kvpool_daemon_leases` | gauge | | 存活 lease | C1 |
+| `kvpool_daemon_lease_expired_total` | counter | | TTL 到期回收的 lease | C1 |
+| `kvpool_daemon_reservations` | gauge | | 存活 reservation | C1 |
+| `kvpool_daemon_reservation_expired_total` | counter | | 到期的 reservation | C1 |
+| `kvpool_daemon_soft_pins` | gauge | | soft pin 的块 | C1 |
+| `kvpool_daemon_sessions` | gauge | `role` | 连接数 | C1 |
+| `kvpool_daemon_requests_total` | counter | `op` | 请求/批内 op 数 | C1 |
+| `kvpool_daemon_op_errors_total` | counter | `op`, `code` | op 错误（`code` 为 `WireError` 名） | C1 |
+| `kvpool_daemon_batch_seconds` | histogram | | 一个 batch 的服务端处理时间 | C1 |
+| `kvpool_daemon_events_sent_total` | counter | `event` | 会话事件 | C1 |
+| `kvpool_daemon_replicas` | gauge | `state`(`attached`/`detached`) | 注册的副本 | C1 |
+| `kvpool_daemon_dir_flips_total` | counter | | 持有翻转（B15） | C2 |
+| `kvpool_daemon_dir_subscribers` | gauge | | 订阅者 | C2 |
+| `kvpool_daemon_dir_resets_total` | counter | `reason`(`backlog`/`requested`/`overflow`) | 分片重置（发布方） | C2 |
+| `kvpool_daemon_dir_resyncs_total` | counter | `peer` | 本节点作为订阅方的分片重同步 | C2 |
+| `kvpool_daemon_directory_entries` | gauge | | peer 目录条目 | C2 |
+
+## SDK 会话与 router 客户端（E）
+
+| 名字 | 类型 | 标签 | 含义 |
+|---|---|---|---|
+| `kvpool_sdk_rpc_seconds` | histogram | `op` | 同步调用延迟（含排队的延迟 op） |
+| `kvpool_sdk_round_trips_total` | counter | | 往返次数（验收：每步 ≤ 1） |
+| `kvpool_sdk_timeouts_total` | counter | `op` | 截止时间到期 |
+| `kvpool_sdk_busy_total` | counter | `op` | Busy（含本地退避期内的调用） |
+| `kvpool_sdk_overloaded_total` | counter | `op` | Overloaded |
+| `kvpool_sdk_skipped_queries_total` | counter | | 因 `min_useful_hit_tokens` 跳过 |
+| `kvpool_sdk_query_blocks_total` | counter | `result`(`ready`/`pending`/`absent`) | 查询块数 |
+| `kvpool_sdk_session_state` | gauge | `state`(`connecting`/`connected`/`detached`/`closed`) | 当前状态（one-hot） |
+| `kvpool_sdk_epoch` | gauge | | 当前 pool epoch |
+| `kvpool_sdk_reconnects_total` | counter | | 重连次数 |
+| `kvpool_sdk_deferred_ops_total` | counter | `op` | 延迟 op |
+| `kvpool_sdk_leases` | gauge | | 本地存活 lease |
+| `kvpool_sdk_leases_lost_total` | counter | `reason` | 非释放结束的 lease |
+| `kvpool_sdk_route_seconds` | histogram | | `route` 延迟（不含 hold） |
+| `kvpool_sdk_route_hold_seconds` | histogram | | 被 hold 的时长 |
+| `kvpool_sdk_route_fallback_total` | counter | `reason`(`timeout`/`unreachable`/`rejected`/`no_router`) | 回退放置 |
+| `kvpool_sdk_router_failovers_total` | counter | | 端点切换 |
+| `kvpool_sdk_router_active_endpoint` | gauge | | 当前端点下标（无可用为 -1） |
+
+## 传输引擎（B 产生，E 暴露）
+
+| 名字 | 类型 | 标签 | 含义 |
+|---|---|---|---|
+| `kvpool_transfer_bytes_total` | counter | `dir`(`h2d`/`d2h`) | 传输字节 |
+| `kvpool_transfer_busy_seconds_total` | counter | `dir` | 有 job 在途的时间（有效带宽 = bytes / busy） |
+| `kvpool_transfer_bandwidth_bytes_per_second` | histogram | `dir` | 每个 job 的有效带宽 |
+| `kvpool_transfer_job_seconds` | histogram | `kind`(`load`/`store`/`stage`/`scatter`) | job 延迟 |
+| `kvpool_transfer_jobs_failed_total` | counter | `kind`, `reason`(`epoch`/`cuda`/`invalid`/`shutdown`) | 失败 job |
+| `kvpool_transfer_staging_bytes` | gauge | | pinned staging 容量 |
+| `kvpool_transfer_staging_in_use_bytes` | gauge | | pinned staging 占用 |
+| `kvpool_transfer_gpu_staging_in_use_bytes` | gauge | | 设备 staging（含 gather 区）占用 |
+| `kvpool_transfer_staging_exhausted_total` | counter | | `StagingExhausted` 次数 |
+| `kvpool_transfer_inflight_jobs` | gauge | | 在途 job |
+| `kvpool_transfer_zero_copy` | gauge | | 是否走零拷贝路径（0/1） |
+
+## router（D）
+
+| 名字 | 类型 | 标签 | 含义 |
+|---|---|---|---|
+| `kvpool_router_info` | gauge | `version`, `role`(`primary`/`standby`) | 恒为 1 |
+| `kvpool_router_active` | gauge | | 是否 active（§contract 4.9） |
+| `kvpool_router_route_seconds` | histogram | | route 处理延迟（不含 hold，验收 p99 < 1 ms） |
+| `kvpool_router_routes_total` | counter | `result`(`routed`/`held`/`error`), `cacheable` | route 数 |
+| `kvpool_router_prompt_tokens_total` | counter | | 路由的 prompt token |
+| `kvpool_router_cached_tokens_total` | counter | `tier`(`gpu`/`host`/`disk`/`remote`) | 各层命中 token |
+| `kvpool_router_inflight` | gauge | | 在途请求 |
+| `kvpool_router_held` | gauge | | 被 hold 的请求 |
+| `kvpool_router_hold_seconds` | histogram | | hold 时长 |
+| `kvpool_router_hold_expired_total` | counter | | hold 截止到期 |
+| `kvpool_router_gathers_total` | counter | `result`(`ok`/`error`) | gather 请求 |
+| `kvpool_router_gather_blocks_total` | counter | `kind`(`promote`/`pull`) | gather 块数 |
+| `kvpool_router_calibrated_bandwidth_bytes_per_second` | gauge | `node`, `path`(`h2d`/`disk`/`rdma`) | 校准后的带宽 |
+| `kvpool_router_calibrated_prefill_tokens_per_second` | gauge | `replica` | 校准后的 prefill 速率 |
+| `kvpool_router_estimated_ttft_seconds` | gauge | `replica` | 最近一次对该副本的预估 TTFT |
+| `kvpool_router_ttft_error_seconds` | histogram | | 实际 TTFT − 预估 TTFT（`started` 到达时） |
+| `kvpool_router_replica_state` | gauge | `replica`, `state`(`attached`/`detached`) | 副本状态（one-hot） |
+| `kvpool_router_replica_generation` | gauge | `replica` | 当前代次 |
+| `kvpool_router_replica_reregistrations_total` | counter | | 同名重新注册（B1） |
+| `kvpool_router_gpu_view_mode` | gauge | `replica`, `mode`(`events`/`speculative`) | GPU 视图来源（one-hot） |
+| `kvpool_router_gpu_event_gaps_total` | counter | `replica` | GPU 事件序号缺口 |
+| `kvpool_router_gpu_view_error_tokens` | histogram | | 预估 GPU 命中 − 实际复用（由 `replica_load` 对账） |
+| `kvpool_router_directory_entries` | gauge | `node` | 目录条目 |
+| `kvpool_router_dir_resyncs_total` | counter | `node` | 分片重同步 |
+| `kvpool_router_daemon_connected` | gauge | `node` | daemon 订阅在线 |
+
+## 采样 trace
+
+替代 v1 每次 pull 一条 INFO 日志的做法。tracing target `kvpool::trace`，JSON 行，默认采样率 1%（`--trace-sample`），按请求记录：
+
+| 字段 | 来源 |
+|---|---|
+| `id`、`schema`、`prompt_tokens`、`cacheable` | router |
+| `candidates: [{replica, est_ttft_ms, queue_ms, transfer_ms, prefill_ms}]`、`chosen`、`held_ms` | router |
+| `cached: {gpu, host, disk, remote}` | router |
+| `gather: {promote_blocks, pull_blocks, sources}` | router |
+| `transfer: {h2d_bytes, h2d_ms, rdma_bytes, rdma_ms}` | daemon / 引擎（按 `id` 关联，各自以同一 target 输出） |
+| `actual_ttft_ms` | router（`started` 时） |
+
+daemon 的 pull 也按 1% 采样输出 `kvpool::trace` 记录（peer、块数、acquire/rdma/release 分段耗时），其余情况只更新指标。

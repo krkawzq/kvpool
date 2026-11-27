@@ -1,0 +1,13 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kvpool-dynamo"
+version = "2.0.0"
+description = "Dynamo frontend placement plugin for kvpool v2"
+requires-python = ">=3.10"
+dependencies = ["kvpool==2.0.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["kvpool_dynamo"]

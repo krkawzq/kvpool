@@ -1,0 +1,1113 @@
+//! Single-lock reference implementation of [`BlockIndex`], for tests only.
+//!
+//! It favours obviously-correct bookkeeping over speed: one mutex around
+//! everything, linear scans for eviction candidates and snapshots. Package A's
+//! sharded index must be observably equivalent on every operation (apart from
+//! eviction choices among equally old candidates and `protected_fraction`,
+//! which this implementation does not enforce), so it doubles as an oracle for
+//! differential tests. Enabled by the `reference` feature or in this crate's
+//! own tests.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use parking_lot::Mutex;
+
+use crate::index::*;
+use crate::key::{BlockKey, SHARDS};
+use crate::types::{ClassId, LeaseId, ReservationId, SessionId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filler {
+    Daemon,
+    Writer(SessionId, ReservationId),
+    Ticket(u64),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HostCopy {
+    slot: SlotRef,
+    ready: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DiskCopy {
+    dev: u8,
+    slot: SlotRef,
+    ready: bool,
+    trusted: bool,
+}
+
+#[derive(Debug)]
+struct Entry {
+    parent: BlockKey,
+    class: ClassId,
+    host: Option<HostCopy>,
+    disk: Option<DiskCopy>,
+    filler: Option<Filler>,
+    pins: u32,
+    soft_until: NowMs,
+    hits: u32,
+    tick: u64,
+    depth: u32,
+    doomed: bool,
+    /// Slots of dropped copies that readers may still be reading.
+    deferred: Vec<(Option<u8>, SlotRef)>,
+}
+
+impl Entry {
+    fn held(&self) -> bool {
+        !self.doomed && (self.host.is_some_and(|h| h.ready) || self.disk.is_some_and(|d| d.ready))
+    }
+}
+
+struct Slots {
+    free: Vec<Vec<u32>>,
+    owner: Vec<usize>,
+    numa: Vec<u16>,
+    generation: Vec<u32>,
+    capacity: u32,
+    used: u32,
+}
+
+impl Slots {
+    fn new(parts: &[(u16, u32, u32)]) -> Self {
+        let capacity: u32 = parts.iter().map(|p| p.2).sum();
+        let mut s = Slots {
+            free: Vec::new(),
+            owner: vec![0; capacity as usize],
+            numa: Vec::new(),
+            generation: vec![0; capacity as usize],
+            capacity,
+            used: 0,
+        };
+        for (i, &(numa, first, n)) in parts.iter().enumerate() {
+            s.numa.push(numa);
+            s.free.push((first..first + n).rev().collect());
+            for slot in first..first + n {
+                s.owner[slot as usize] = i;
+            }
+        }
+        s
+    }
+
+    fn alloc(&mut self, numa: Option<u16>) -> Option<(u32, u32)> {
+        let preferred = numa.and_then(|n| self.numa.iter().position(|&m| m == n));
+        let order = preferred.into_iter().chain(0..self.free.len());
+        for p in order {
+            if let Some(slot) = self.free[p].pop() {
+                self.used += 1;
+                return Some((slot, self.generation[slot as usize]));
+            }
+        }
+        None
+    }
+
+    fn take(&mut self, slot: u32) {
+        let p = self.owner[slot as usize];
+        if let Some(i) = self.free[p].iter().position(|&s| s == slot) {
+            self.free[p].swap_remove(i);
+            self.used += 1;
+        }
+    }
+
+    fn release(&mut self, slot: u32) {
+        self.generation[slot as usize] = self.generation[slot as usize].wrapping_add(1);
+        self.free[self.owner[slot as usize]].push(slot);
+        self.used -= 1;
+    }
+}
+
+struct Class {
+    host: Slots,
+    disks: Vec<(DiskConfig, Slots)>,
+    credit: Vec<i64>,
+}
+
+struct Lease {
+    /// Pinned keys. Pins are dropped only by release, expiry or session
+    /// close: a reader may still be copying a block whose lease was cut.
+    keys: Vec<BlockKey>,
+    /// Length of the prefix still usable; a failed fill or a damaged block
+    /// cuts it without unpinning.
+    valid: usize,
+    expires_at: NowMs,
+}
+
+struct Reservation {
+    keys: Vec<BlockKey>,
+    expires_at: NowMs,
+}
+
+struct Inner {
+    cfg: IndexConfig,
+    entries: HashMap<BlockKey, Entry>,
+    children: HashMap<BlockKey, HashSet<BlockKey>>,
+    classes: HashMap<ClassId, Class>,
+    leases: HashMap<(SessionId, LeaseId), Lease>,
+    reservations: HashMap<(SessionId, ReservationId), Reservation>,
+    next_ticket: u64,
+    clock: u64,
+    flips: Vec<VecDeque<Flip>>,
+    seqs: Vec<u64>,
+    overflowed: Vec<bool>,
+    dirty: Vec<u16>,
+    evicted_last: u64,
+    evicted_host: u64,
+    reclaimed: u64,
+}
+
+pub struct ReferenceIndex {
+    inner: Mutex<Inner>,
+    notify: Mutex<Option<FlipNotifier>>,
+}
+
+impl ReferenceIndex {
+    pub fn new(cfg: IndexConfig) -> Self {
+        let classes = cfg
+            .classes
+            .iter()
+            .map(|c| {
+                let host = Slots::new(&c.host.iter().map(|p| (p.numa, p.first_slot, p.nslots)).collect::<Vec<_>>());
+                let disks = c.disks.iter().map(|d| (*d, Slots::new(&[(0, 0, d.nslots)]))).collect::<Vec<_>>();
+                let credit = vec![0; disks.len()];
+                (c.id, Class { host, disks, credit })
+            })
+            .collect();
+        let n = SHARDS as usize;
+        ReferenceIndex {
+            inner: Mutex::new(Inner {
+                cfg,
+                entries: HashMap::new(),
+                children: HashMap::new(),
+                classes,
+                leases: HashMap::new(),
+                reservations: HashMap::new(),
+                next_ticket: 1,
+                clock: 1,
+                flips: (0..n).map(|_| VecDeque::new()).collect(),
+                seqs: vec![0; n],
+                overflowed: vec![false; n],
+                dirty: Vec::new(),
+                evicted_last: 0,
+                evicted_host: 0,
+                reclaimed: 0,
+            }),
+            notify: Mutex::new(None),
+        }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+        let (r, dirty) = {
+            let mut g = self.inner.lock();
+            let r = f(&mut g);
+            (r, std::mem::take(&mut g.dirty))
+        };
+        if !dirty.is_empty() {
+            if let Some(n) = self.notify.lock().as_ref() {
+                let mut seen = HashSet::new();
+                for s in dirty {
+                    if seen.insert(s) {
+                        n(s);
+                    }
+                }
+            }
+        }
+        r
+    }
+}
+
+impl Inner {
+    fn ttl(&self, ttl_ms: u32) -> Result<u64, IndexError> {
+        if ttl_ms == 0 {
+            return Err(IndexError::Invalid("ttl must be positive".into()));
+        }
+        Ok(ttl_ms.min(self.cfg.max_ttl_ms) as u64)
+    }
+
+    fn ticks(&mut self, n: usize) -> u64 {
+        let t = self.clock;
+        self.clock += n.max(1) as u64;
+        t
+    }
+
+    fn held(&self, key: &BlockKey) -> bool {
+        self.entries.get(key).is_some_and(Entry::held)
+    }
+
+    fn has_held_child(&self, key: &BlockKey) -> bool {
+        self.children.get(key).is_some_and(|c| c.iter().any(|k| self.held(k)))
+    }
+
+    fn flip(&mut self, key: BlockKey, parent: BlockKey, present: bool) {
+        let s = key.shard() as usize;
+        self.seqs[s] += 1;
+        if self.flips[s].len() >= self.cfg.flip_backlog {
+            self.flips[s].pop_front();
+            self.overflowed[s] = true;
+        }
+        self.flips[s].push_back(Flip { key, parent, present, seq: self.seqs[s] });
+        self.dirty.push(s as u16);
+    }
+
+    /// Applies `f` to an entry and emits a flip if its held state changed.
+    fn mutate(&mut self, key: BlockKey, f: impl FnOnce(&mut Entry)) {
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        let before = e.held();
+        f(e);
+        let (after, parent) = (e.held(), e.parent);
+        if before != after {
+            self.flip(key, parent, after);
+        }
+    }
+
+    fn insert(&mut self, key: BlockKey, parent: BlockKey, class: ClassId, tick: u64) {
+        let depth = self.entries.get(&parent).map_or(1, |p| p.depth + 1);
+        self.entries.insert(
+            key,
+            Entry { parent, class, host: None, disk: None, filler: None, pins: 0, soft_until: 0, hits: 0, tick, depth, doomed: false, deferred: Vec::new() },
+        );
+        if parent != BlockKey::NONE {
+            self.children.entry(parent).or_default().insert(key);
+        }
+    }
+
+    fn free_slot(&mut self, dev: Option<u8>, slot: SlotRef) {
+        let c = self.classes.get_mut(&slot.class).expect("class");
+        match dev {
+            None => c.host.release(slot.slot),
+            Some(d) => {
+                let i = c.disks.iter().position(|(cfg, _)| cfg.dev == d).expect("device");
+                c.disks[i].1.release(slot.slot)
+            }
+        }
+    }
+
+    /// Removes an entry with no pins, freeing whatever copies it has.
+    fn remove(&mut self, key: BlockKey) {
+        let Some(e) = self.entries.get(&key) else { return };
+        debug_assert_eq!(e.pins, 0);
+        let was_held = e.held();
+        let e = self.entries.remove(&key).unwrap();
+        if was_held {
+            self.flip(key, e.parent, false);
+        }
+        if let Some(h) = e.host {
+            self.free_slot(None, h.slot);
+        }
+        if let Some(d) = e.disk {
+            self.free_slot(Some(d.dev), d.slot);
+        }
+        for (dev, s) in e.deferred {
+            self.free_slot(dev, s);
+        }
+        if let Some(set) = self.children.get_mut(&e.parent) {
+            set.remove(&key);
+            if set.is_empty() {
+                self.children.remove(&e.parent);
+            }
+        }
+    }
+
+    fn maybe_remove(&mut self, key: BlockKey) {
+        if let Some(e) = self.entries.get(&key) {
+            let empty = e.host.is_none() && e.disk.is_none();
+            if e.pins == 0 && (e.doomed || empty) {
+                self.remove(key);
+            } else if e.pins == 0 && !e.deferred.is_empty() {
+                let deferred = std::mem::take(&mut self.entries.get_mut(&key).unwrap().deferred);
+                for (dev, s) in deferred {
+                    self.free_slot(dev, s);
+                }
+            }
+        }
+    }
+
+    fn unpin(&mut self, key: BlockKey) {
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.pins -= 1;
+        }
+        self.maybe_remove(key);
+    }
+
+    /// Leases whose usable prefix contains `key`.
+    fn waiters(&self, key: BlockKey) -> Vec<(SessionId, LeaseId)> {
+        let mut w: Vec<_> = self.leases.iter().filter(|(_, l)| l.keys[..l.valid].contains(&key)).map(|(id, _)| *id).collect();
+        w.sort();
+        w
+    }
+
+    /// Ends the usable prefix of every lease at `key`; pins stay.
+    fn cut_leases(&mut self, key: BlockKey) -> Vec<(SessionId, LeaseId)> {
+        let ids = self.waiters(key);
+        for id in &ids {
+            let lease = self.leases.get_mut(id).unwrap();
+            lease.valid = lease.keys[..lease.valid].iter().position(|k| *k == key).unwrap();
+        }
+        ids
+    }
+
+    /// Makes `key` and its subtree invisible; frees what is not pinned.
+    fn doom(&mut self, key: BlockKey) {
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            let Some(e) = self.entries.get(&k) else { continue };
+            if e.doomed {
+                continue;
+            }
+            if k != key {
+                self.reclaimed += 1;
+            }
+            self.mutate(k, |e| e.doomed = true);
+            self.cut_leases(k);
+            if let Some(c) = self.children.get(&k) {
+                stack.extend(c.iter().copied());
+            }
+            self.maybe_remove(k);
+        }
+    }
+
+    fn evictable_host(&self, key: &BlockKey, e: &Entry, now: NowMs) -> bool {
+        e.host.is_some_and(|h| h.ready)
+            && e.filler.is_none()
+            && e.pins == 0
+            && e.soft_until <= now
+            && !e.doomed
+            && (e.disk.is_some_and(|d| d.ready) || !self.has_held_child(key))
+    }
+
+    fn evictable_disk(&self, key: &BlockKey, e: &Entry, now: NowMs) -> bool {
+        e.disk.is_some_and(|d| d.ready)
+            && e.pins == 0
+            && e.soft_until <= now
+            && !e.doomed
+            && (e.host.is_some_and(|h| h.ready) || !self.has_held_child(key))
+    }
+
+    /// Segmented LRU order: probation (fewer than two hits) first, oldest first.
+    fn victim(&self, now: NowMs, ok: impl Fn(&BlockKey, &Entry) -> bool) -> Option<BlockKey> {
+        let _ = now;
+        self.entries.iter().filter(|(k, e)| ok(k, e)).min_by_key(|(k, e)| (e.hits >= 2, e.tick, **k)).map(|(k, _)| *k)
+    }
+
+    fn evict_host(&mut self, class: ClassId, now: NowMs) -> bool {
+        let Some(key) = self.victim(now, |k, e| e.class == class && self.evictable_host(k, e, now)) else { return false };
+        let last = !self.entries[&key].disk.is_some_and(|d| d.ready);
+        if last {
+            self.evicted_last += 1;
+            self.remove(key);
+        } else {
+            self.evicted_host += 1;
+            let h = self.entries.get_mut(&key).unwrap().host.take().unwrap();
+            self.free_slot(None, h.slot);
+        }
+        true
+    }
+
+    fn evict_disk(&mut self, class: ClassId, dev: u8, now: NowMs) -> bool {
+        let pick = self.victim(now, |k, e| e.class == class && e.disk.is_some_and(|d| d.dev == dev) && self.evictable_disk(k, e, now));
+        let Some(key) = pick else { return false };
+        let last = !self.entries[&key].host.is_some_and(|h| h.ready);
+        if last {
+            self.evicted_last += 1;
+            self.remove(key);
+        } else {
+            let d = self.entries.get_mut(&key).unwrap().disk.take().unwrap();
+            self.free_slot(Some(d.dev), d.slot);
+        }
+        true
+    }
+
+    fn alloc_host(&mut self, class: ClassId, numa: Option<u16>, now: NowMs) -> Option<SlotRef> {
+        loop {
+            if let Some((slot, generation)) = self.classes.get_mut(&class)?.host.alloc(numa) {
+                return Some(SlotRef { class, slot, generation });
+            }
+            if !self.evict_host(class, now) {
+                return None;
+            }
+        }
+    }
+
+    fn alloc_disk(&mut self, class: ClassId, now: NowMs) -> Option<(u8, SlotRef)> {
+        let c = self.classes.get_mut(&class)?;
+        if c.disks.is_empty() {
+            return None;
+        }
+        // Smooth weighted round-robin over devices.
+        let total: i64 = c.disks.iter().map(|(d, _)| d.weight.max(1) as i64).sum();
+        for (i, (d, _)) in c.disks.iter().enumerate() {
+            c.credit[i] += d.weight.max(1) as i64;
+        }
+        let i = (0..c.disks.len()).max_by_key(|&i| (c.credit[i], std::cmp::Reverse(i))).unwrap();
+        c.credit[i] -= total;
+        let dev = c.disks[i].0.dev;
+        loop {
+            let c = self.classes.get_mut(&class)?;
+            if let Some((slot, generation)) = c.disks[i].1.alloc(None) {
+                return Some((dev, SlotRef { class, slot, generation }));
+            }
+            if !self.evict_disk(class, dev, now) {
+                return None;
+            }
+        }
+    }
+
+    fn grant(&self, id: &(SessionId, LeaseId)) -> LeaseGrant {
+        let l = &self.leases[id];
+        let mut ready = Vec::new();
+        for k in &l.keys[..l.valid] {
+            match self.entries.get(k).and_then(|e| e.host) {
+                Some(h) if h.ready => ready.push(h.slot),
+                _ => break,
+            }
+        }
+        let pending = (l.valid - ready.len()) as u32;
+        LeaseGrant { ready, pending, expires_at: l.expires_at }
+    }
+
+    fn end_lease(&mut self, id: (SessionId, LeaseId)) {
+        if let Some(l) = self.leases.remove(&id) {
+            for k in l.keys {
+                self.unpin(k);
+            }
+        }
+    }
+
+    fn end_reservation(&mut self, id: (SessionId, ReservationId)) -> bool {
+        let Some(r) = self.reservations.remove(&id) else { return false };
+        for k in r.keys {
+            self.abandon_fill(k, Filler::Writer(id.0, id.1));
+        }
+        true
+    }
+
+    /// Frees a host copy that `filler` was filling.
+    fn abandon_fill(&mut self, key: BlockKey, filler: Filler) {
+        let Some(e) = self.entries.get(&key) else { return };
+        if e.filler != Some(filler) {
+            return;
+        }
+        self.cut_leases(key);
+        let Some(e) = self.entries.get_mut(&key) else { return };
+        e.filler = None;
+        if let Some(h) = e.host.take() {
+            if e.pins == 0 {
+                self.free_slot(None, h.slot);
+            } else {
+                e.deferred.push((None, h.slot));
+            }
+        }
+        self.maybe_remove(key);
+    }
+
+    fn publish_fill(&mut self, key: BlockKey, filler: Filler, now: NowMs) -> FillOutcome {
+        let Some(e) = self.entries.get(&key) else { return FillOutcome::default() };
+        if e.filler != Some(filler) {
+            return FillOutcome::default();
+        }
+        if e.doomed {
+            self.abandon_fill(key, filler);
+            return FillOutcome::default();
+        }
+        let _ = now;
+        self.mutate(key, |e| {
+            e.filler = None;
+            if let Some(h) = e.host.as_mut() {
+                h.ready = true;
+            }
+        });
+        FillOutcome { published: true, waiters: self.waiters(key) }
+    }
+}
+
+impl BlockIndex for ReferenceIndex {
+    fn scan(&self, keys: &[BlockKey]) -> Vec<Presence> {
+        self.with(|g| {
+            let mut out = Vec::new();
+            for k in keys {
+                let Some(e) = g.entries.get(k).filter(|e| !e.doomed) else { break };
+                let p = match (e.host, e.disk) {
+                    (Some(h), _) if h.ready => Presence::HostReady(h.slot),
+                    (Some(_), _) => Presence::HostFilling,
+                    (None, Some(d)) if d.ready => Presence::Disk { dev: d.dev },
+                    _ => break,
+                };
+                out.push(p);
+            }
+            out
+        })
+    }
+
+    fn held_prefix(&self, keys: &[BlockKey]) -> usize {
+        self.with(|g| keys.iter().take_while(|k| g.held(k)).count())
+    }
+
+    fn begin_promotions(&self, keys: &[BlockKey], numa: Option<u16>, max: usize, now: NowMs) -> Vec<Promotion> {
+        self.with(|g| {
+            let mut out = Vec::new();
+            for &key in keys {
+                if out.len() >= max {
+                    break;
+                }
+                let Some(e) = g.entries.get(&key).filter(|e| !e.doomed) else { break };
+                if e.host.is_some() {
+                    continue;
+                }
+                let Some(d) = e.disk.filter(|d| d.ready) else { break };
+                let (class, verify) = (e.class, !d.trusted);
+                let Some(host) = g.alloc_host(class, numa, now) else { break };
+                let e = g.entries.get_mut(&key).unwrap();
+                e.host = Some(HostCopy { slot: host, ready: false });
+                e.filler = Some(Filler::Daemon);
+                e.pins += 1;
+                out.push(Promotion { key, dev: d.dev, disk: d.slot, host, verify });
+            }
+            out
+        })
+    }
+
+    fn finish_promotion(&self, key: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+        self.with(|g| {
+            let promoting = g.entries.get(&key).is_some_and(|e| e.filler == Some(Filler::Daemon) && e.disk.is_some());
+            if !promoting {
+                return FillOutcome::default();
+            }
+            let out = if ok {
+                if let Some(d) = g.entries.get_mut(&key).unwrap().disk.as_mut() {
+                    d.trusted = true;
+                }
+                g.publish_fill(key, Filler::Daemon, now)
+            } else {
+                let waiters = g.waiters(key);
+                g.abandon_fill(key, Filler::Daemon);
+                g.mutate(key, |e| {
+                    if let Some(d) = e.disk.take() {
+                        e.deferred.push((Some(d.dev), d.slot));
+                    }
+                });
+                g.doom(key);
+                FillOutcome { published: false, waiters }
+            };
+            g.unpin(key);
+            out
+        })
+    }
+
+    fn begin_fills(&self, class: ClassId, blocks: &[(BlockKey, BlockKey)], numa: Option<u16>, now: NowMs) -> Result<Vec<Option<SlotRef>>, IndexError> {
+        self.with(|g| {
+            if !g.classes.contains_key(&class) {
+                return Err(IndexError::UnknownClass(class));
+            }
+            let base = g.ticks(blocks.len());
+            let mut out = Vec::with_capacity(blocks.len());
+            for (i, &(key, parent)) in blocks.iter().enumerate() {
+                if g.entries.contains_key(&key) {
+                    out.push(None);
+                    continue;
+                }
+                let Some(slot) = g.alloc_host(class, numa, now) else {
+                    out.push(None);
+                    continue;
+                };
+                g.insert(key, parent, class, base + (blocks.len() - 1 - i) as u64);
+                let e = g.entries.get_mut(&key).unwrap();
+                e.host = Some(HostCopy { slot, ready: false });
+                e.filler = Some(Filler::Daemon);
+                out.push(Some(slot));
+            }
+            Ok(out)
+        })
+    }
+
+    fn finish_fill(&self, key: BlockKey, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome {
+        self.with(|g| {
+            let fill = g.entries.get(&key).is_some_and(|e| e.filler == Some(Filler::Daemon) && e.disk.is_none());
+            if !fill {
+                return FillOutcome::default();
+            }
+            if !ok {
+                let waiters = g.waiters(key);
+                g.abandon_fill(key, Filler::Daemon);
+                return FillOutcome { published: false, waiters };
+            }
+            let old = g.entries[&key].parent;
+            if old != parent {
+                if let Some(set) = g.children.get_mut(&old) {
+                    set.remove(&key);
+                }
+                if parent != BlockKey::NONE {
+                    g.children.entry(parent).or_default().insert(key);
+                }
+                let depth = g.entries.get(&parent).map_or(1, |p| p.depth + 1);
+                let e = g.entries.get_mut(&key).unwrap();
+                e.parent = parent;
+                e.depth = depth;
+            }
+            g.publish_fill(key, Filler::Daemon, now)
+        })
+    }
+
+    fn acquire(&self, holder: SessionId, lease: LeaseId, keys: &[BlockKey], ttl_ms: u32, now: NowMs) -> Result<LeaseGrant, IndexError> {
+        self.with(|g| {
+            let ttl = g.ttl(ttl_ms)?;
+            if g.leases.contains_key(&(holder, lease)) {
+                return Err(IndexError::Duplicate);
+            }
+            let mut pinned = Vec::new();
+            for &k in keys {
+                match g.entries.get_mut(&k) {
+                    Some(e) if !e.doomed && e.host.is_some() => {
+                        e.pins += 1;
+                        e.hits = e.hits.saturating_add(1);
+                        pinned.push(k);
+                    }
+                    _ => break,
+                }
+            }
+            if pinned.is_empty() {
+                return Ok(LeaseGrant { ready: Vec::new(), pending: 0, expires_at: now + ttl });
+            }
+            let id = (holder, lease);
+            let valid = pinned.len();
+            g.leases.insert(id, Lease { keys: pinned, valid, expires_at: now + ttl });
+            Ok(g.grant(&id))
+        })
+    }
+
+    fn lease(&self, holder: SessionId, lease: LeaseId, now: NowMs) -> Result<LeaseGrant, IndexError> {
+        self.with(|g| {
+            let l = g.leases.get(&(holder, lease)).ok_or(IndexError::Gone)?;
+            if l.expires_at <= now {
+                return Err(IndexError::Expired);
+            }
+            Ok(g.grant(&(holder, lease)))
+        })
+    }
+
+    fn extend_lease(&self, holder: SessionId, lease: LeaseId, ttl_ms: u32, now: NowMs) -> Result<NowMs, IndexError> {
+        self.with(|g| {
+            let ttl = g.ttl(ttl_ms)?;
+            let l = g.leases.get_mut(&(holder, lease)).ok_or(IndexError::Gone)?;
+            if l.expires_at <= now {
+                return Err(IndexError::Expired);
+            }
+            l.expires_at = now + ttl;
+            Ok(l.expires_at)
+        })
+    }
+
+    fn release(&self, holder: SessionId, lease: LeaseId, from: u32, now: NowMs) -> Result<(), IndexError> {
+        self.with(|g| {
+            let id = (holder, lease);
+            let l = g.leases.get_mut(&id).ok_or(IndexError::Gone)?;
+            let expired = l.expires_at <= now;
+            if from == 0 {
+                g.end_lease(id);
+            } else {
+                let at = (from as usize).min(l.keys.len());
+                l.valid = l.valid.min(at);
+                let dropped: Vec<_> = l.keys.drain(at..).collect();
+                for k in dropped {
+                    g.unpin(k);
+                }
+            }
+            if expired {
+                Err(IndexError::Expired)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reserve(
+        &self,
+        holder: SessionId,
+        reservation: ReservationId,
+        class: ClassId,
+        blocks: &[(BlockKey, BlockKey)],
+        numa: Option<u16>,
+        ttl_ms: u32,
+        now: NowMs,
+    ) -> Result<Vec<ReserveSlot>, IndexError> {
+        self.with(|g| {
+            let ttl = g.ttl(ttl_ms)?;
+            if !g.classes.contains_key(&class) {
+                return Err(IndexError::UnknownClass(class));
+            }
+            let id = (holder, reservation);
+            if g.reservations.contains_key(&id) {
+                return Err(IndexError::Duplicate);
+            }
+            let base = g.ticks(blocks.len());
+            let mut out = Vec::with_capacity(blocks.len());
+            let mut keys = Vec::new();
+            for (i, &(key, parent)) in blocks.iter().enumerate() {
+                if g.entries.get(&key).is_some_and(|e| !e.doomed) || keys.contains(&key) {
+                    out.push(ReserveSlot::Present);
+                    continue;
+                }
+                let Some(slot) = g.alloc_host(class, numa, now) else {
+                    out.push(ReserveSlot::Full);
+                    continue;
+                };
+                g.insert(key, parent, class, base + (blocks.len() - 1 - i) as u64);
+                let e = g.entries.get_mut(&key).unwrap();
+                e.host = Some(HostCopy { slot, ready: false });
+                e.filler = Some(Filler::Writer(holder, reservation));
+                keys.push(key);
+                out.push(ReserveSlot::Reserved(slot));
+            }
+            g.reservations.insert(id, Reservation { keys, expires_at: now + ttl });
+            Ok(out)
+        })
+    }
+
+    fn take_reservation(&self, holder: SessionId, reservation: ReservationId, now: NowMs) -> Result<CommitTicket, IndexError> {
+        self.with(|g| {
+            let id = (holder, reservation);
+            let r = g.reservations.get(&id).ok_or(IndexError::Gone)?;
+            if r.expires_at <= now {
+                g.end_reservation(id);
+                return Err(IndexError::Expired);
+            }
+            let r = g.reservations.remove(&id).unwrap();
+            let ticket = g.next_ticket;
+            g.next_ticket += 1;
+            let mut items = Vec::new();
+            for key in r.keys {
+                let Some(e) = g.entries.get_mut(&key) else { continue };
+                if e.filler != Some(Filler::Writer(holder, reservation)) {
+                    continue;
+                }
+                e.filler = Some(Filler::Ticket(ticket));
+                items.push(CommitItem { key, parent: e.parent, slot: e.host.unwrap().slot });
+            }
+            Ok(CommitTicket { ticket, items })
+        })
+    }
+
+    fn publish(&self, ticket: CommitTicket, ok: &[bool], now: NowMs) -> Vec<BlockKey> {
+        self.with(|g| {
+            let mut published = Vec::new();
+            for (i, item) in ticket.items.iter().enumerate() {
+                let filler = Filler::Ticket(ticket.ticket);
+                if ok.get(i).copied().unwrap_or(false) {
+                    if g.publish_fill(item.key, filler, now).published {
+                        published.push(item.key);
+                    }
+                } else {
+                    g.abandon_fill(item.key, filler);
+                }
+            }
+            published
+        })
+    }
+
+    fn abort_reservation(&self, holder: SessionId, reservation: ReservationId) -> Result<(), IndexError> {
+        self.with(|g| if g.end_reservation((holder, reservation)) { Ok(()) } else { Err(IndexError::Gone) })
+    }
+
+    fn touch(&self, keys: &[BlockKey], _now: NowMs) {
+        self.with(|g| {
+            let base = g.ticks(keys.len());
+            let n = keys.len() as u64;
+            for (i, k) in keys.iter().enumerate() {
+                if let Some(e) = g.entries.get_mut(k) {
+                    e.tick = base + (n - 1 - i as u64);
+                    if e.held() {
+                        e.hits = e.hits.saturating_add(1);
+                    }
+                }
+            }
+        })
+    }
+
+    fn pin_prefix(&self, keys: &[BlockKey], ttl_ms: u32, now: NowMs) -> usize {
+        self.with(|g| {
+            let Ok(ttl) = g.ttl(ttl_ms) else { return 0 };
+            let mut n = 0;
+            for k in keys {
+                if let Some(e) = g.entries.get_mut(k).filter(|e| e.held()) {
+                    e.soft_until = e.soft_until.max(now + ttl);
+                    n += 1;
+                }
+            }
+            n
+        })
+    }
+
+    fn take_writebacks(&self, max: usize, admit: &mut dyn FnMut(&WritebackCandidate) -> bool, now: NowMs) -> Vec<WriteBack> {
+        // Candidates are collected under the lock, offered with no lock held,
+        // then allocated after re-checking each one.
+        let candidates: Vec<WritebackCandidate> = self.with(|g| {
+            let mut c: Vec<_> = g
+                .entries
+                .iter()
+                .filter(|(_, e)| {
+                    e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed && !g.classes[&e.class].disks.is_empty()
+                })
+                .map(|(k, e)| {
+                    let c = &g.classes[&e.class].host;
+                    WritebackCandidate {
+                        key: *k,
+                        parent: e.parent,
+                        class: e.class,
+                        hits: e.hits,
+                        depth: e.depth,
+                        host_usage: c.used as f32 / c.capacity.max(1) as f32,
+                    }
+                })
+                .collect();
+            c.sort_by_key(|c| (g.entries[&c.key].tick, c.key));
+            c
+        });
+        let mut admitted = Vec::new();
+        for c in &candidates {
+            if admitted.len() >= max {
+                break;
+            }
+            if admit(c) {
+                admitted.push(*c);
+            }
+        }
+        self.with(|g| {
+            let mut out = Vec::new();
+            for c in admitted {
+                let ok = g.entries.get(&c.key).is_some_and(|e| e.host.is_some_and(|h| h.ready) && e.disk.is_none() && e.filler.is_none() && !e.doomed);
+                if !ok {
+                    continue;
+                }
+                let Some((dev, disk)) = g.alloc_disk(c.class, now) else { break };
+                let Some(e) = g.entries.get_mut(&c.key) else {
+                    g.free_slot(Some(dev), disk);
+                    continue;
+                };
+                e.disk = Some(DiskCopy { dev, slot: disk, ready: false, trusted: true });
+                e.pins += 1;
+                out.push(WriteBack { key: c.key, parent: e.parent, host: e.host.unwrap().slot, dev, disk });
+            }
+            out
+        })
+    }
+
+    fn finish_writeback(&self, key: BlockKey, ok: bool, now: NowMs) {
+        let _ = now;
+        self.with(|g| {
+            let writing = g.entries.get(&key).is_some_and(|e| e.disk.is_some_and(|d| !d.ready));
+            if !writing {
+                return;
+            }
+            if ok {
+                g.mutate(key, |e| e.disk.as_mut().unwrap().ready = true);
+            } else {
+                let e = g.entries.get_mut(&key).unwrap();
+                let d = e.disk.take().unwrap();
+                e.deferred.push((Some(d.dev), d.slot));
+            }
+            g.unpin(key);
+        })
+    }
+
+    fn drop_copy(&self, key: BlockKey, tier: CopyTier, now: NowMs) -> usize {
+        let _ = now;
+        self.with(|g| {
+            let Some(e) = g.entries.get(&key) else { return 0 };
+            if e.doomed {
+                return 0;
+            }
+            let other_ready = match tier {
+                CopyTier::Host => e.disk.is_some_and(|d| d.ready),
+                CopyTier::Disk => e.host.is_some_and(|h| h.ready),
+            };
+            if other_ready {
+                if tier == CopyTier::Host {
+                    g.cut_leases(key);
+                }
+                let e = g.entries.get_mut(&key).unwrap();
+                let dropped = match tier {
+                    CopyTier::Host => e.host.take().map(|h| (None, h.slot)),
+                    CopyTier::Disk => e.disk.take().map(|d| (Some(d.dev), d.slot)),
+                };
+                if let Some(d) = dropped {
+                    e.deferred.push(d);
+                }
+                g.maybe_remove(key);
+                return 0;
+            }
+            let reclaimed_before = g.reclaimed;
+            g.doom(key);
+            1 + (g.reclaimed - reclaimed_before) as usize
+        })
+    }
+
+    fn recover(&self, class: ClassId, dev: u8, blocks: Vec<RecoveredBlock>, generations: Vec<u32>) -> Result<(), IndexError> {
+        self.with(|g| {
+            let c = g.classes.get_mut(&class).ok_or(IndexError::UnknownClass(class))?;
+            let i = c.disks.iter().position(|(d, _)| d.dev == dev).ok_or_else(|| IndexError::Invalid(format!("no device {dev}")))?;
+            let slots = &mut c.disks[i].1;
+            if generations.len() != slots.generation.len() {
+                return Err(IndexError::Invalid("generation count differs from the slot count".into()));
+            }
+            slots.generation = generations;
+            for b in blocks {
+                if b.slot >= g.classes[&class].disks[i].1.capacity {
+                    return Err(IndexError::Invalid(format!("slot {} out of range", b.slot)));
+                }
+                if g.entries.contains_key(&b.key) {
+                    continue;
+                }
+                g.classes.get_mut(&class).unwrap().disks[i].1.take(b.slot);
+                let tick = g.ticks(1);
+                g.insert(b.key, b.parent, class, tick);
+                let slot = SlotRef { class, slot: b.slot, generation: b.generation };
+                g.mutate(b.key, |e| e.disk = Some(DiskCopy { dev, slot, ready: true, trusted: false }));
+            }
+            Ok(())
+        })
+    }
+
+    fn close_session(&self, holder: SessionId) {
+        self.with(|g| {
+            let leases: Vec<_> = g.leases.keys().filter(|(s, _)| *s == holder).copied().collect();
+            for id in leases {
+                g.end_lease(id);
+            }
+            let res: Vec<_> = g.reservations.keys().filter(|(s, _)| *s == holder).copied().collect();
+            for id in res {
+                g.end_reservation(id);
+            }
+        })
+    }
+
+    fn tick(&self, now: NowMs) -> TickReport {
+        self.with(|g| {
+            let mut r = TickReport::default();
+            let mut expired: Vec<_> = g.leases.iter().filter(|(_, l)| l.expires_at <= now).map(|(id, _)| *id).collect();
+            expired.sort();
+            for id in &expired {
+                g.end_lease(*id);
+            }
+            r.expired_leases = expired;
+            let mut expired: Vec<_> = g.reservations.iter().filter(|(_, x)| x.expires_at <= now).map(|(id, _)| *id).collect();
+            expired.sort();
+            for id in &expired {
+                g.end_reservation(*id);
+            }
+            r.expired_reservations = expired;
+            for e in g.entries.values_mut() {
+                if e.soft_until != 0 && e.soft_until <= now {
+                    e.soft_until = 0;
+                    r.expired_soft_pins += 1;
+                }
+            }
+            let (hi, lo) = (g.cfg.high_watermark as f64, g.cfg.low_watermark as f64);
+            let classes: Vec<ClassId> = g.classes.keys().copied().collect();
+            for class in classes {
+                let c = &g.classes[&class].host;
+                if c.used as f64 > hi * c.capacity as f64 {
+                    while (g.classes[&class].host.used as f64) > lo * g.classes[&class].host.capacity as f64 {
+                        if !g.evict_host(class, now) {
+                            break;
+                        }
+                        r.evicted_host += 1;
+                    }
+                }
+                let devs: Vec<u8> = g.classes[&class].disks.iter().map(|(d, _)| d.dev).collect();
+                for (i, dev) in devs.into_iter().enumerate() {
+                    let s = &g.classes[&class].disks[i].1;
+                    if s.used as f64 > hi * s.capacity as f64 {
+                        while (g.classes[&class].disks[i].1.used as f64) > lo * g.classes[&class].disks[i].1.capacity as f64 {
+                            if !g.evict_disk(class, dev, now) {
+                                break;
+                            }
+                            r.evicted_disk += 1;
+                        }
+                    }
+                }
+            }
+            r
+        })
+    }
+
+    fn take_flips(&self, shard: u16, max: usize, out: &mut Vec<Flip>) -> FlipBatch {
+        self.with(|g| {
+            let s = shard as usize % SHARDS as usize;
+            let n = max.min(g.flips[s].len());
+            out.extend(g.flips[s].drain(..n));
+            let seq = if g.flips[s].is_empty() { g.seqs[s] } else { out.last().map_or(g.seqs[s], |f| f.seq) };
+            let overflowed = std::mem::take(&mut g.overflowed[s]);
+            FlipBatch { seq, overflowed }
+        })
+    }
+
+    fn shard_snapshot(&self, shard: u16) -> ShardSnapshot {
+        self.with(|g| {
+            let mut keys: Vec<BlockKey> = g.entries.iter().filter(|(k, e)| k.shard() == shard && e.held()).map(|(k, _)| *k).collect();
+            keys.sort();
+            ShardSnapshot { shard, seq: g.seqs[shard as usize % SHARDS as usize], keys }
+        })
+    }
+
+    fn set_flip_notifier(&self, notify: FlipNotifier) {
+        *self.notify.lock() = Some(notify);
+    }
+
+    fn stats(&self) -> IndexStats {
+        self.with(|g| {
+            let mut classes: Vec<ClassStats> = g
+                .classes
+                .iter()
+                .map(|(id, c)| {
+                    let mut numa: Vec<(u16, u32, u32)> = Vec::new();
+                    for (p, free) in c.host.free.iter().enumerate() {
+                        let cap = c.host.owner.iter().filter(|&&o| o == p).count() as u32;
+                        numa.push((c.host.numa[p], cap - free.len() as u32, cap));
+                    }
+                    let mine = g.entries.values().filter(|e| e.class == *id);
+                    let (mut filling, mut pinned, mut protected) = (0, 0, 0);
+                    for e in mine {
+                        if e.host.is_some_and(|h| !h.ready) {
+                            filling += 1;
+                        }
+                        if e.host.is_some() && e.pins > 0 {
+                            pinned += 1;
+                        }
+                        if e.host.is_some_and(|h| h.ready) && e.hits >= 2 {
+                            protected += 1;
+                        }
+                    }
+                    ClassStats {
+                        class: *id,
+                        host_capacity: c.host.capacity,
+                        host_used: c.host.used,
+                        host_numa: numa,
+                        host_filling: filling,
+                        host_pinned: pinned,
+                        host_protected: protected,
+                        disk_capacity: c.disks.iter().map(|(_, s)| s.capacity).sum(),
+                        disk_used: c.disks.iter().map(|(_, s)| s.used).sum(),
+                    }
+                })
+                .collect();
+            classes.sort_by_key(|c| c.class);
+            IndexStats {
+                blocks: g.entries.len() as u64,
+                held: g.entries.values().filter(|e| e.held()).count() as u64,
+                classes,
+                leases: g.leases.len() as u64,
+                reservations: g.reservations.len() as u64,
+                soft_pins: g.entries.values().filter(|e| e.soft_until != 0).count() as u64,
+                writeback_backlog: g
+                    .entries
+                    .values()
+                    .filter(|e| e.host.is_some_and(|h| h.ready) && e.disk.is_none() && !g.classes[&e.class].disks.is_empty())
+                    .count() as u64,
+                lock_wait_ns: 0,
+                evicted_last_copies: g.evicted_last,
+                evicted_host_copies: g.evicted_host,
+                subtree_reclaimed: g.reclaimed,
+            }
+        })
+    }
+}

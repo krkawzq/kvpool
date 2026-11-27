@@ -1,0 +1,401 @@
+# kvpool v2.0.0 接口契约（B0 冻结）
+
+状态：B0 冻结版（分支 `v2-contract`）。依据 `design.md` 与 `implementation-plan.md`。
+
+本文件与以下源码共同构成契约，**源码中的签名与文档注释优先于本文的复述**：
+
+| 契约面 | 权威位置 |
+|---|---|
+| 线协议（帧、消息、错误码） | `crates/kvpool-proto/src/*.rs`（完整实现，含 round-trip 测试） |
+| Schema、key 规则、共享类型、池几何 | `crates/kvpool-core/src/{schema,key,types,pool}.rs`（完整实现） |
+| 索引契约 | `crates/kvpool-core/src/index.rs`（trait）+ `conformance.rs`（行为测试）+ `reference.rs`（单锁参考实现） |
+| SDK Rust API | `crates/kvpool-sdk/src/{session,router,pool,keys}.rs` |
+| C ABI | `include/kvpool.h` + `crates/kvpool-sdk/src/capi.rs` |
+| Python API | `python/kvpool/_native.pyi` + `python/kvpool/*.py` |
+| 传输引擎 | `crates/kvpool-cuda/src/lib.rs` |
+| daemon 内部 C1/C2 边界 | `crates/kvpool-node/src/iface.rs`、`crates/kvpool-node/src/net/mod.rs::start` |
+
+## 0. 冻结规则
+
+- B1 各包**不得修改** `kvpool-proto`、`kvpool-core` 的公共类型与 `BlockIndex` trait、`kvpool-node/src/iface.rs`、`include/kvpool.h`、`python/kvpool/_native.pyi` 的已有签名。确需修改时回报集成者，由集成者统一改后再分发。
+- 允许的扩展：在各自 crate 内新增私有模块、私有类型、实现细节；在自己 crate 的 `Cargo.toml` 中使用 workspace 已有依赖。需要**新的** workspace 依赖时，在报告中列出（名称、版本、理由），由集成者合并进根 `Cargo.toml`/`Cargo.lock`。
+- 所有 `todo!("package X")` 指明归属；B1 完成后不应留下属于自己的 `todo!`。
+- 版本：workspace 与 Python 包均为 `2.0.0`；协议主版本 `PROTO_MAJOR = 2`，次版本 `PROTO_MINOR = 0`。
+
+## 1. workspace 布局与归属
+
+```text
+Cargo.toml                    workspace 2.0.0（B0/集成者）
+crates/
+  kvpool-proto/               线协议，完整实现（B0）
+  kvpool-core/                schema、key、类型、池几何、BlockIndex 契约（B0）；索引实现、header、alloc（A）
+  kvpool-node/                daemon：iface.rs（B0），本地面（C1），网络面（C2）
+  kvpool-router/              router（D）
+  kvpool-sdk/                 CacheSession、RouterClient、C ABI（E）
+  kvpool-cuda/                TransferEngine（B）
+  kvpool-py/                  PyO3 模块 kvpool._native（E）
+python/                       kvpool 纯 Python 层 + .pyi + pyproject（maturin）（E）
+adapters/kvpool-vllm/         vLLM 适配层骨架（F）
+adapters/kvpool-dynamo/       Dynamo frontend 适配层骨架（G）
+include/kvpool.h              C ABI 声明（B0；实现 E）
+tests/e2e/                    mock 引擎端到端骨架（I）
+scripts/check-deps.sh         核心不依赖后端的检查（B0）
+```
+
+### 1.1 v1 文件去向
+
+v1 源码移到各 crate 的 `v1-ref/`（**不参与编译**，仅供参考），由对应 B1 包按 v2 契约重写后删除：
+
+| v1 文件（现位置） | 重写者 | v2 位置 |
+|---|---|---|
+| `kvpool-core/v1-ref/index.rs` | A | `kvpool-core/src/` 下新建分片索引（实现 `BlockIndex`） |
+| `kvpool-core/src/header.rs`（保留编译） | A | 同文件；crc32fast → crc32c（B12），header 版本号升为 2 |
+| `kvpool-core/src/alloc.rs`（保留编译） | A | 同文件或并入索引；支持 NUMA 分区与多 slot class |
+| `kvpool-node/v1-ref/{node,server,proto,telemetry,concurrency,main}.rs` | C1 | `node.rs`、`server.rs`、`session.rs`、`telemetry.rs`、`config.rs`、`main.rs`（`proto.rs` 已由 `kvpool-proto` 取代，删除） |
+| `kvpool-node/v1-ref/{hostpool,slotfile,io}.rs` | C1 | `hostpool.rs`、`disk.rs` |
+| `kvpool-node/v1-ref/{net,nixl,dir}.rs` | C2 | `net/`、`dir.rs`、`publish.rs` |
+| `kvpool-node/v1-ref/build.rs` | C2 | 仅在 `nixl` feature 下链接 NIXL；未开 feature 时 `cargo check` 不需要 `NIXL_LIB_DIR` |
+| `kvpool-node/v1-ref/bin/kvpool-bench.rs` | B | 移到 `kvpool-cuda`（`kvpool-bench h2d/d2h`）；RDMA 吞吐部分归 C2 |
+| `kvpool-router/v1-ref/*` | D | `kvpool-router/src/*`（`wire.rs`、`keys.rs` 已由 proto/core 取代，删除） |
+| `python/kvpool_vllm/*`、`python/tests/*`、`kvpool-py`（kvpool_native） | — | 已删除；由 `python/kvpool` + `adapters/kvpool-vllm` 取代 |
+| `docs/*.md`（v1 文档） | L | B4 全部重写 |
+
+## 2. 通用约定
+
+### 2.1 key 规则（`kvpool_core::key`，唯一实现）
+
+```text
+ns    = xxh3_64 ( fingerprint_le64 ‖ tenant_salt [‖ "\0lora:" ‖ adapter_id] ‖ "\0kvgroup:" ‖ decimal(group_id) )
+key_i = max(1, xxh3_128 ( ns_le64 ‖ key_{i-1}_le128 ‖ tokens_i 各 u32_le [‖ extra_i_le128] ))
+key_{-1} = 0（BlockKey::NONE，表示“无父块”）
+```
+
+- `design.md` 中 `ns = H(fingerprint, group_id, tenant_salt, adapter_id)` 指逻辑输入；字节顺序固定为上式。
+- **与 v1 的映射（精确）**：v1 的 `namespace(fp, salt)` = `xxh3_64(fp_le ‖ salt)`，其中 v1 的组 salt = `cache_salt [‖ "\0lora:" name "\0" path] ‖ "\0kvgroup:" group`。因此 v2 `namespace(fp, group, tenant_salt = cache_salt, adapter_id = name ‖ "\0" ‖ path)` 与 v1 逐字节相同；无 LoRA 时 `adapter_id = None`。`extra` 为空时 `key_i` 与 v1 相同。`key.rs` 测试用 v1 实测黄金值（fp `0xd5f41a64`、group 8、64 token）和独立重写的 v1 规则双重对照。
+- `adapter_id = Some(b"")` 与 `None` 不同（空适配器名仍是适配器）。
+- `extra_i`：每块可选的 16 字节内容哈希（如该块覆盖的多模态内容），以**绝对块序号**标注（`BlockExtra { block, hash }`，按 block 严格递增）。多项内容用 `combine_extra(parts)`（各部分带 u64 长度前缀后 xxh3_128）合成一个。因每块 token 字节数固定，追加 16 字节不会与无 extra 的块碰撞。
+- 线上编码：单个 key 为 16 字节 LE 的 msgpack bin；key 列表 `KeyList` 为一个 bin（16 字节/个拼接）；`BlockExtra.hash` 同样为 16 字节 bin（msgpack 无 128 位整数）。
+- 分片：`BlockKey::shard() = (key >> 122) % 64`，`SHARDS = 64` 由协议固定（目录帧携带分片号）。`BlockKey::short()` 为低 64 位，只用于误判仅影响定价的结构。
+
+### 2.2 Schema（`kvpool_core::schema`）
+
+- `Schema { name, fingerprint, block_tokens, min_useful_hit_tokens, groups }`；`GroupSpec { id, kind: Full|Sliding{window_tokens}|State, bytes_per_block, replication: Replicated{ranks}|PerRank{ranks}, cacheable, block_tokens: Option }`。
+- `bytes_per_block` 是**一个槽位的全部数据字节**；PerRank 组由 `ranks` 个等长分段按 rank 顺序组成，rank `r` 只读写第 `r` 段（`Replication::section`）。
+- `GroupSpec.block_tokens` 覆盖 schema 的默认值（vLLM 各组块大小可能不同）。
+- `route_group()` = 第一个 `cacheable && kind == Full` 的组；router 只在该组上做前缀匹配。
+- `min_useful_blocks(g) = ceil(min_useful_hit_tokens / block_tokens(g))`；SDK 据此跳过/截断（§5.1）。
+- 兼容性：`check_compatible` 要求 fingerprint、block_tokens、min_useful_hit_tokens 与全部组完全相同（名字可不同），错误信息指出第一处差异。daemon 在 hello 时用它拒绝 `SchemaMismatch`。
+
+### 2.3 标识与时间
+
+| 类型 | 选择者 | 作用域 | 说明 |
+|---|---|---|---|
+| `SessionId(u64)` | daemon | daemon 进程 | 0 = `DAEMON`（daemon 自己发起的填充） |
+| `LeaseId(u64)` | **客户端** | 会话 | 客户端选 id，超时放弃的请求仍可释放，杜绝 pin 泄漏 |
+| `ReservationId(u64)` | **客户端** | 会话 | 同上 |
+| `PoolEpoch(u64)` | daemon | 一次 daemon 生命周期 | 重启即变；所有槽位号都隐含 epoch |
+| `ClassId(u16)` | daemon 配置 | daemon | 一个 slot class = 一种槽位大小 + 独立预算与 LRU |
+| `ReplicaName` | 部署 | 集群 | `1..=64` 字节 `[A-Za-z0-9._:/-]`，如 `n0/r1`，重启不变 |
+| `ReplicaGeneration(u64)` | daemon | 副本名 | 每次（重新）注册加一 |
+
+- 索引内部时间为调用方传入的单调毫秒 `NowMs`；线上 TTL/延迟一律 `*_ms: u32`；时间戳 `at_ms`/`since_ms` 为 Unix 毫秒。
+- 累计计数器的 `busy_us` = 至少有一个传输在途的墙钟时间，`bytes / busy_us` 即有效带宽（在线校准用）。
+
+### 2.4 错误码（`kvpool_proto::error`）
+
+| `WireError` | 数值 | 含义与调用方动作 |
+|---|---|---|
+| `Busy{retry_after_ms}` | 1 | 资源暂时被占（填充准入、提升预算、槽位填充中）；未 pin、未分配；同一操作在 `retry_after_ms` 后重试。SDK 对该 group 退避并计数 |
+| `Overloaded{retry_after_ms}` | 2 | 服务端整体过载（队列满）；按未命中处理并降速 |
+| `Gone` | 3 | lease/reservation/块/副本不存在（或已被回收） |
+| `Expired` | 4 | lease/reservation 存在但 TTL 已过；在其下读到的数据必须丢弃 |
+| `EpochChanged{current}` | 5 | 请求的 epoch 与 daemon 不符；重新映射池并丢弃全部旧槽位 |
+| `SchemaMismatch{reason}` | 6 | schema 不符；不重试 |
+| `VersionMismatch{expected,got}` | 7 | 协议主版本不符；服务端回复后关闭连接 |
+| `BadRequest{message}` | 8 | 请求非法（未知 group、重复 id、角色不允许的操作等） |
+| `Unsupported{what}` | 9 | 已知但本服务端不支持（如未启用 RDMA） |
+| `Internal{message}` | 10 | 内部错误 |
+
+SDK 本地码（不上线）：`Timeout = 100`、`Detached = 101`、`Closed = 102`；C ABI 另有 `SKIPPED = 103`、`INVALID_ARGUMENT = 104`、`BUFFER_TOO_SMALL = 105`、`CUDA_ERROR = 106`、`STAGING_EXHAUSTED = 107`。不再有 -1/-2/-3 槽位魔数：槽位状态由 `ready/pending` 计数和 `Option<u32>` 表达。`IndexError → WireError` 的映射见 `impl From<IndexError> for WireError`。
+
+### 2.5 槽位与池几何
+
+- 槽位布局：数据从偏移 0 开始，`HEADER_BYTES`（512）字节的槽位头在槽位末尾（沿用 v1）；数据区 `[0, data_bytes)` 由写入方（传输引擎）写，头由 daemon 在 commit 时写（含 crc32c）。
+- 一个 slot class 由若干 memfd 段组成（每 NUMA 至少一段），段覆盖 `0..nslots` 且按 `first_slot` 有序；hello 回复的 `PoolInfo.classes[].segments[].fd_index` 指向随帧附带的 SCM_RIGHTS 描述符。
+- 客户端映射后得到 `HostPoolView { epoch, classes: [MappedClass { segments: [MappedSegment { base_ptr, len, ... }] }], owner }`；指针为整数，`owner` 保持映射存活（任一 view 克隆存活则不解除映射，保证旧 epoch 在途传输不触碰已解除映射的内存）。
+- group → class：`SlotClass.groups`；同一 class 可服务多个 group（槽位大小相同时）。
+
+### 2.6 线程与所有权总则
+
+- 所有公共句柄（`CacheSession`、`RouterClient`、`TransferEngine`、`BlockIndex` 实现、`PoolHandle`）都是 `Send + Sync`，方法取 `&self`，内部加锁。
+- 任何组件不得在持锁时调用另一组件（索引回调、iface 调用、SDK 回调）。
+- pin 只能由持有者的 release、TTL 到期或会话关闭解除；lease 被“截断”（填充失败、块损坏）只缩短可用前缀，**不解除 pin**——读者可能仍在拷贝该槽位。
+
+## 3. kvpool-core
+
+### 3.1 `BlockIndex`（A 实现，C1/C2 使用）
+
+模型、并发与驱逐规则见 `index.rs` 模块文档，要点：
+
+- 条目：parent、class、host 副本、disk 副本（各自 `Filling|Ready`，带 slot 与 generation）、pins、soft pin 截止、命中数、recency、子树关系。**持有**（held）= 至少一个 `Ready` 副本；目录翻转（flip）只在持有状态变化时产生（B15），填充中与第二副本的增删都不产生。
+- 并发：多 key 方法按 shard 分组、按 shard 升序逐片加锁，不跨调用持锁；每个 key 的回答在访问其分片时精确；前缀类回答在第一个不满足的 key 处停止；成功返回的 pin 在释放前保持有效。
+- 驱逐：分配时按需驱逐；`tick` 在超过高水位（0.90）时驱逐到低水位（0.85）。只驱逐未 pin、未 soft pin 的副本；非最后副本可随时丢弃（无 flip）；最后副本只从**叶子**（没有被持有的子块）按 SLRU（probation 先于 protected，第二次命中晋升）驱逐（B5）。`drop_copy` 丢最后副本时整棵持有子树不可见并回收，被 pin 的后代在解除 pin 时释放。
+
+方法一览（签名见源码）：
+
+| 组 | 方法 | 语义要点 |
+|---|---|---|
+| 查询 | `scan` | 前导 key 的 `HostReady(slot)`/`HostFilling`/`Disk{dev}`，第一个不存在即停；纯读 |
+| | `held_prefix` | 前导被持有的 key 数 |
+| 提升 | `begin_promotions` / `finish_promotion` | 为前导仅磁盘的 key 分配 host 槽（优先 `numa`），最多 `max` 个；失败丢弃两份副本并回收子树 |
+| 远端填充 | `begin_fills` / `finish_fill` | `DAEMON` 拥有的填充槽；`finish_fill` 带槽位头里的规范 parent |
+| lease | `acquire` / `lease` / `extend_lease` / `release` | pin 前导 host-ready 或填充中的 key，**不发起填充**（B4）；仅磁盘的 key 截止前缀；空 grant 不建 lease；`release(from)`；过期未回收的 lease 释放时返回 `Expired` |
+| reservation | `reserve` / `take_reservation` / `publish` / `abort_reservation` | 写入槽对读者不可见；`take_reservation` 把所有权交给 `CommitTicket`（会话关闭也不回收），C1 在锁外写头算 CRC，再 `publish(ticket, ok)`；ticket 必须恰好 publish 一次 |
+| 热度 | `touch` / `pin_prefix` | touch 尾部最旧、计命中（B8）；soft pin 只延长不缩短，无永久 pin |
+| 写回 | `take_writebacks(max, admit)` / `finish_writeback` | 由最旧到新提供候选（含 hits、depth、host_usage），`admit` 决定（C1 的选择性写回策略，B23）；拒绝的候选以后再次提供 |
+| 维护 | `drop_copy` / `recover` / `close_session` / `tick` | 损坏副本回收；启动恢复；会话关闭释放全部；TTL 回收与水位驱逐 |
+| 目录 | `take_flips` / `shard_snapshot` / `set_flip_notifier` | 每分片 seq 每翻转加 1；快照在 seq 处精确（含 `<= seq` 的全部翻转）；缓冲溢出报告 `overflowed`，消费者需用快照重同步并丢弃 `seq <= 快照 seq` 的旧翻转；notifier 在无锁时调用，不得回调索引 |
+| 统计 | `stats` | 含分片锁等待 `lock_wait_ns`、驱逐计数、每 NUMA 用量 |
+
+`FillOutcome.waiters` 返回 pin 住该块的 lease，C1 据此推送 `lease_update`。
+
+### 3.2 参考实现与一致性测试
+
+- `kvpool_core::reference::ReferenceIndex`：单锁、线性扫描，**仅测试用**（feature `reference`，或本 crate 测试）。C1/C2 在 A 完成前用它开发：`[dev-dependencies] kvpool-core = { workspace = true, features = ["reference"] }`（已配置）。
+- `kvpool_core::conformance::run_all(&|cfg| Box::new(Impl::new(cfg)))`：可执行的行为契约，A 必须让分片索引通过（同一 feature）。A 可增加更严格的测试（proptest 不变量、并发压力），但不得放宽现有断言。
+- 参考实现不执行 `protected_fraction`；同样旧的候选之间的驱逐顺序不作约束。
+
+## 4. kvpool-proto
+
+### 4.1 帧与多路复用
+
+`[u32 len][u32 flags][u64 req_id][msgpack body]`，小端，`len` 只计 body，上限 64 MiB。
+
+| flag | 值 | 含义 |
+|---|---|---|
+| `REPLY` | 1 | 回答同 `req_id` 的请求 |
+| `MORE` | 2 | 该 `req_id` 还有后续帧（订阅流、hold 中的 route） |
+| `EVENT` | 4 | 服务端主动事件；`req_id` 必须为 0，且不得同时带 `REPLY` |
+| `FDS` | 8 | 首字节附带 SCM_RIGHTS 描述符（仅 Unix socket） |
+
+- 请求 `flags = 0`（或 `FDS`），`req_id` 由客户端选，在本连接未完成请求中唯一。回复可乱序；一个连接可同时有多个请求在途（上限 `Limits.max_inflight`，超出回 `overloaded`）。
+- 未知 flag 位、超长帧、截断帧均为协议错误（`FrameError`），连接应关闭。
+- 消息体为具名字段的 msgpack map；请求以 `op` 标记，回复/流帧以 `kind` 标记，会话事件在 `kind = "event"` 内以 `event` 标记；v1 的 op（如 `lookup`）解码失败。
+- 帮助函数：`encode_frame`/`write_frame`/`read_frame`（阻塞），`FrameDecoder`（非阻塞增量），`send_frame_with_fds`/`recv_frame_with_fds`（描述符为 `OwnedFd`，错误路径也会关闭）。
+
+### 4.2 端点与消息
+
+| 端点 | 请求枚举 | 回复枚举 |
+|---|---|---|
+| daemon Unix 会话 socket、daemon TCP peer 端口 | `DaemonRequest` | `DaemonResponse` |
+| router frontend 端口（Unix 或 TCP） | `FrontRequest` | `FrontResponse` |
+
+router 与 daemon 之间：router 以 `role = router` 连 daemon 的 TCP peer 端口，在同一连接上 `subscribe`（目录 + 遥测）并发送 `gather`。
+
+### 4.3 hello
+
+- 每个连接第一帧必须是 `hello { proto_major, proto_minor, role, client_name, numa, schema, want_pool_fds, populate, node }`；之前的其他请求回 `bad_request`。
+- 服务端：`proto_major != 2` → `version_mismatch` 后关闭；scheduler/worker 必须带 schema，`check_schema` 失败 → `schema_mismatch` 后关闭。
+- 回复 `HelloReply { server: daemon|router, server_name, node, session, pool: Option<PoolInfo>, limits, active }`；worker 且 `want_pool_fds` 时随回复帧附带全部段的 memfd（`FDS`）；`populate` 时 daemon 先预触全部页再回复。
+- 角色权限（`DaemonRequest::allowed_for`）：`batch` → scheduler/worker；`net_hello`/`peer_*` → peer；`subscribe`/`resync` → router/peer/tool；`gather` → router；`hello`/`ping`/`stats` → 全部。越权回 `bad_request`。
+
+### 4.4 batch（会话操作）
+
+`batch { epoch: Option, ops: [Op] }` → `batch { results: [OpResult] }`（与 ops 一一对应）。daemon 按顺序执行，op 之间相互独立；`epoch` 已设且不符时每个 op 都回 `epoch_changed`。
+
+| op | 参数 | 结果 | 语义 |
+|---|---|---|---|
+| `query` | group, keys, prefetch=true, notify | `prefix {ready, pending, eta_ms, tiers}` | `ready` = 前导 host-ready 数；之后若 `prefetch`：填充中的块、准入成功的磁盘提升、准入成功的远端拉取依次计入 `pending`，**只有已被接纳的填充才算 pending**（B3），准入失败处停止；`notify != 0` 时 pending 结束后推送 `query_ready{notify}`。不 pin |
+| `acquire` | group, lease, keys, ttl_ms, notify | `lease {lease, epoch, ready, pending, slots, expires_in_ms}` | 见 §3.1 `acquire`；不发起填充（B4）；`notify` 时 pending 变 ready 或 lease 被截断推送 `lease_update`（daemon 可合并，但最后一个 pending 解决后至少推送一次） |
+| `lease_state` | lease | `lease` | 当前状态 |
+| `extend` | lease, ttl_ms | `ok` | 截止时间改为 now + ttl |
+| `release` | lease, from | `ok` | 释放 `from` 之后的 key；0 结束 lease |
+| `reserve` | group, reservation, keys, parents（与 keys 平行）, ttl_ms | `reserved {reservation, epoch, slots: [Option<u32>], present, full}` | `None` 表示已存在/正在写（present）或无空间（full） |
+| `commit` | reservation, ok, failed | `committed {published}` | `ok` 时发布除 `failed` 下标外的全部；`ok = false` 全部丢弃；daemon 写头（crc32c）后发布 |
+| `touch` | group, keys | `ok` | GPU 命中等使用后刷新热度（B8） |
+| `pin_prefix` | group, keys, ttl_ms | `pinned {count}` | soft pin |
+| `register_replica` | spec | `registered {generation}` | 每会话至多一个副本；同名重新注册就地替换（generation+1），旧会话的注册失效（其后续上报回 `gone`）（B1） |
+| `report_load` | report | `ok` | daemon 填 `at_ms`；`report.replica` 必须是本会话注册的副本 |
+| `gpu_events` | events | `ok` | 本会话副本的 GPU 前缀缓存变化，按上报顺序转发（B18） |
+| `ping` | — | `pong` | |
+
+会话事件（`EVENT` 帧，`DaemonResponse::Event`）：`lease_update(LeaseView)`、`lease_lost{lease, error}`、`query_ready{notify, prefix}`、`reservation_lost{reservation, error}`。
+
+### 4.5 peer（daemon 间 RDMA 读）
+
+1. `hello(role = peer, node)` → `net_hello {node, rails}` → `net_hello {node, epoch, rails: [{device, metadata}], classes: [PeerClass {class, slot_bytes, data_bytes, nslots, segments: [{numa, first_slot, nslots, addr, len}]}]}`。
+2. `peer_acquire {lease, keys, ttl_ms}` → `peer_grant {lease, epoch, slots: [PeerSlot {class, slot, generation}], ttl_ms}`：源端以 peer 会话为持有者 pin 前导 host-ready 的 key（带 TTL），计 `granted_bytes`。
+3. 拉取方按 rail 条带 RDMA 读，校验槽位头（key、crc32c）。
+4. `peer_release {lease, read_bytes}` → `peer_released {intact}`：`intact = false` 表示 lease 已过期，槽位可能已被复用，**丢弃该 lease 下读到的一切**；`read_bytes` 计入源端 `read_bytes`（B11）。
+- 源端死亡：其 lease 随之消失，拉取方传输失败按 rail/peer 处理；拉取方死亡：源端 TTL 到期自动释放。
+- 失败粒度（B2）：块级（`gone`、代次变化、CRC 不符）只影响该 key/run；rail 级错误只停用该 rail；只有 peer 不可达才对整个 peer 指数退避（有上限）。
+
+### 4.6 订阅（目录同步与遥测）
+
+`subscribe {subscriber, directory, telemetry, shards: Option}` 的回复是该 `req_id` 上无尽的 `REPLY | MORE` 流：
+
+- 每个请求的分片：`dir_snapshot {shard, seq, keys, last}` 分块（同一 seq），然后 `dir_delta {shard, base_seq, seq, present, absent}`，覆盖 `(base_seq, seq]` 的翻转，同一 key 在一帧中最多出现一次（取最终状态）。
+- 订阅方规则：`base_seq == 当前 seq` 则应用；`seq <= 当前 seq` 为陈旧帧，跳过；否则为缺口 → 在同一连接发 `resync {shard}`（回 `ok`，快照从订阅流到达），其他分片照常。
+- 订阅方积压超过 `subscriber_backlog`：daemon 发 `dir_reset {shard, reason: backlog}` 并重发该分片快照，**不断开连接**；daemon 自身翻转缓冲溢出时 `reason: overflow`。
+- 全部初始快照发完后发 `snapshots_done`；`heartbeat {node, epoch, at_ms, seqs}` 每秒一次，带所有订阅分片的当前 seq，用于发现静默缺口。
+- `telemetry = true` 时另有：`replicas {node, replicas: [ReplicaState {spec, generation, attached, since_ms}]}`（首发及每次变化）；`replica_load(LoadReport)`；`gpu_events {replica, generation, seq, events}`（seq 每帧加 1，缺口表示丢失事件）；`node_stats(NodeStats)` 每秒一次（含 promote/writeback/rdma_pull 的 `XferStat {bytes, ops, busy_us, failures}`、`rdma_granted_bytes`、`rdma_read_bytes`、rail/设备健康）。
+- `attached = false`：副本的 scheduler 会话断开期间；router 按无池成本计价（`pool_detached`，B6）。
+- epoch 变化（daemon 重启）表现为连接断开；重连后的快照即新 epoch 的完整状态。
+
+### 4.7 gather（router → daemon）
+
+`gather {group, keys, parents, sources: [{node, addr, from, to}], promote, request_id}` → `gathered {promoting, pulling, rejected}`：为某请求预先把块带到副本所在节点；仅磁盘的块（`promote` 时）提升，`keys[from..to]` 从各源拉取；不为任何人 pin。
+
+### 4.8 frontend ↔ router
+
+- `route(RouteRequest {id, schema, tenant, adapter, input: keys{group, keys} | tokens{tokens}, prompt_tokens, extra_block_hashes, cacheable, candidates: [ReplicaName], session})`。
+- 回复：可选若干 `held {id, until_ms}`（`REPLY | MORE`），最终 `routed(Routed {id, replica: {name, node, generation, attrs}, cached: {gpu, host, disk, remote}, prompt_tokens, held_ms, est_ttft_ms, keys, gathering})` 或 `error`。
+- `cached` 为所选副本将实际复用的 token 分层明细，其和即计费口径（B10）；`keys` 在 tokens 输入时返回 route group 的 key 供引擎侧复用（B24）。
+- `cacheable = false`：不做前缀匹配、不 hold、不 gather，只按负载放置（B9）。
+- `started {id}`、`finished {id, outcome: completed|failed|cancelled}` → `ok`；`finished` 也适用于仍在 hold 的请求。
+- `stats` → `StatsReply {counters, info}`（键名即 `metrics.md` 的指标名）。
+
+### 4.9 router 高可用语义
+
+- router 状态全部可由订阅流与副本上报重建，不持久化。两个 router 进程（不同节点）都订阅全部 daemon。
+- `RouterClient` 只把请求发给当前端点（默认第一个），因此正常情况下只有一个 router 收到流量。**收到 route 的 router 即 active**：在最近 5 秒内处理过 route 的 router 才发 gather；`HelloReply.active` 报告该状态。备节点平时只订阅、不发 gather；切换或抖动期间两个 router 都可能发 gather，gather 是幂等预取，无害。
+- frontend、etcd、NATS 的高可用不在范围内。
+
+## 5. kvpool-sdk（E）
+
+### 5.1 `CacheSession`
+
+调用模型、失败模型、epoch、线程见 `session.rs` 模块文档，要点：
+
+- **同步带截止时间**：`query`、`acquire`、`reserve`、`Batch::send`；默认 5 ms；超时返回 `CallStatus::Timeout` 的未命中，会话不断开。一次往返同时捎带所有排队的延迟操作。
+- **延迟操作**：`release`、`commit`、`touch`、`pin_prefix`、`extend`、`report`；在下一次同步调用或 `flush()` 时发出（`flush` 不等待 daemon）。引擎每步末 `flush()` 一次，满足“每步 ≤ 1 次往返”。
+- **超时后的授予**：id 由 SDK 选，迟到的 grant 自动释放（lease）或丢弃（reservation）。
+- **Busy**：按 `retry_after_ms` 对该 group 本地退避，期间调用直接返回 `Busy` 未命中，并计入指标。
+- **min_useful_hit_tokens**（B21）：key 数 × block_tokens 不足时不发送（`Skipped`）；命中（ready + pending）不足 `min_useful_blocks` 时按 absent 报告并立即释放已授予的 pin。
+- **wakeup_fd**：eventfd；有未取走的 `Wakeup`（`LeaseUpdated`、`LeaseLost`、`QueryReady`、`ReservationLost`、`StateChanged`）时可读，`drain_wakeups()` 清空（B20）。
+- **重连**（B6）：断开后后台指数退避重连（上限 1 s），期间一切调用返回 `Detached` 未命中、不抛异常；重连后自动重发 hello 与 `register_replica`。
+- **epoch**（B7）：重连得到新 epoch 时，全部旧 lease/reservation 置为 lost（`EpochChanged`），触发 `StateChanged`；worker 会话的 `pool()` 返回新 `PoolHandle`，传输引擎必须 `remap` 后才能使用新 epoch 的槽位。
+- 副本注册、负载上报、GPU 事件与缓存操作走同一会话（不再有独立的 replica/load 连接）。
+- `Lease.state`（Python）/`lease_state(id)` 返回会话本地维护的最新状态（由回复与事件更新），不发 RPC。
+
+### 5.2 `RouterClient` 与 `Fallback`
+
+- 端点字符串：`/path`、`label:/path`（Unix）、`host:port`（TCP）；按序主备；连续 `failover_after`（默认 2）次超时切到下一个，每 `probe_interval`（1 s）探测前面的端点，可用即切回。
+- `route` 只在路由不可达且请求没有候选时失败（`NoCandidates`），否则由 `Fallback` 在 `candidates` 中选择，`RouteDecision.source` 标明 `Router{endpoint}` 或 `Fallback(reason)`。
+- `RouterConfig.schemas` 中的 schema 由客户端本地算 key（frontend 只算一次）；未知 schema 的 tokens 输入交给 router 计算。
+- 内置 `LeastInflight`（本客户端已路由未完成数最少，平手按候选顺序）、`Random`。Python 中任意实现 `kvpool.Fallback` 协议的对象均可注入（由 SDK 线程调用，须线程安全）。
+- 阻塞调用；Python 绑定释放 GIL，asyncio 用 `kvpool.aio.route`。
+
+### 5.3 key、C ABI、Python
+
+- `kvpool_sdk::keys` 再导出 core 的 key 函数并提供 `request_keys(schema, group, tenant, adapter, tokens, extras)`。
+- C ABI：`include/kvpool.h`，由 `kvpool-sdk`（cdylib/staticlib）导出；`cuda` feature 打开时导出 `kvpool_engine_*`。约定见头文件开头（状态码、线程安全、调用方缓冲区与 `BUFFER_TOO_SMALL`、复杂记录用 msgpack）。key 相关函数（`kvpool_namespace`、`kvpool_chain_keys`、`kvpool_combine_extra`、`kvpool_shard_range`、`kvpool_status_str`、`kvpool_version`）已完整实现并测试。
+- Python：`kvpool._native`（PyO3，`crates/kvpool-py`，lib 名 `_native`）+ 纯 Python 层（`collective.CollectiveHook`、`load_sharded`、`fallback.Fallback`、`aio`）。`.pyi` 是权威签名，已通过 `mypy --strict`。key 以 `bytes` 传递（16 字节/个拼接）；`release` 的起始参数在 Python 中名为 `start`（`from` 为关键字）。key 函数与 `KeyChain`、`shard_range` 已实现。
+
+## 6. kvpool-cuda（B）
+
+见 `lib.rs` 模块文档，要点：
+
+- `KvLayout { device, groups: [GroupLayout { group_id, blocks_per_slot, replication, tensors: [TensorLayout { base_ptr, num_blocks, block_stride_bytes, page_bytes, page_offset }] }] }`。GPU 块 `b` 在张量 `t` 中的字节为 `[base_ptr + b·block_stride_bytes + page_offset, +page_bytes)`。
+- **槽位数据布局（冻结）**：一个分段（section）按张量优先：对组内每个张量（`tensors` 顺序），对槽位的 `blocks_per_slot` 个 GPU 块（顺序），依次 `page_bytes` 字节。Replicated 组一个槽位 = 一个分段，`section_bytes == data_bytes`；PerRank 组一个槽位 = `ranks` 个分段按 rank 顺序，`section_bytes × ranks == data_bytes`。`LoadRequest.gpu_blocks` 每个槽位 `blocks_per_slot` 项，按槽位顺序。
+- 请求：`load(LoadRequest {group, epoch, slots, gpu_blocks, after_stream, priority})`、`store(StoreRequest {...})` 立即返回 `JobId`；`poll()` 非阻塞取完成结果，`wait(jobs, timeout)` 阻塞；每个 job 恰好报告一次。`after_stream`（整数 `cudaStream_t`，0 为无）：引擎在该流此前提交的工作完成后才写/读 GPU 块。`Priority::Expedited` 不排在普通 job 之后。
+- **TP 分片加载**（Replicated 组）：rank `r` 用 `shard_range(n, ranks, r)` 的槽位调用 `stage` → 得到 `Staged {id, job, gather_ptr, gather_bytes, shard_offset, shard_bytes, shard_slots}`（引擎拥有的设备 gather 区，`ranks × shard_slots × section_bytes`，本 rank 分片在 `shard_offset`，短分片补零）；`job` 完成后适配层在 NVLink 上原地 all_gather；再以全部 `n` 个槽位的 `gpu_blocks` 调用 `scatter(ScatterRequest {gathered_ptr, gathered_bytes, total_slots, gpu_blocks, after_stream, release})`。gathered 缓冲可以是任意同布局的设备缓冲。没有集合通信时每个 rank 直接 `load` 全部槽位。分片写回无需集合通信：rank `r` 只 `store` 自己 `shard_range` 的槽位。`shard_range` 为连续分片，前 `n % ranks` 个分片多一个；`padded_shard_slots = ceil(n / ranks)`。
+- Python 侧 `Staged` 实现 `__cuda_array_interface__`（已实现），适配层可 `torch.as_tensor(staged, device="cuda")` 后 `all_gather_into_tensor`；核心不依赖 torch。
+- **epoch**：请求必须带槽位所属 epoch；`remap(new_view)` 后旧 epoch 的在途 job 以 `EpochChanged` 结束（数据作废），新提交的旧 epoch 请求被拒；pinned staging 不受影响。
+- 错误：`InvalidArgument`、`EpochChanged{engine, request}`、`StagingExhausted`（暂时，poll 后重试）、`Cuda{code, message}`、`Unsupported`、`ShutDown`。
+- 线程：`&self` 方法，`Send + Sync`；提交不阻塞；拷贝线程绑本 NUMA 的核；独立 CUDA stream。
+- `cargo check --workspace` 必须在无 GPU 的 CPU pod 上通过（pod 有 nvcc）；需要 GPU 的测试加 `#[ignore]`。
+
+## 7. kvpool-node：C1 / C2 边界
+
+模块归属（`src/lib.rs`）：
+
+| 包 | 模块 |
+|---|---|
+| B0（冻结） | `iface.rs`；`net/mod.rs` 中 `NetConfig` 与 `start()` 的签名 |
+| C1 本地面 | `config`、`node`、`server`、`session`、`hostpool`、`disk`、`writeback`、`promote`、`telemetry`、`metrics`、`main.rs`、`lib.rs` |
+| C2 网络面 | `net/{mod 的实现, nixl, rails, pull, peer}`、`dir`、`publish` |
+
+内部接口（`iface.rs`）：
+
+- `LocalPool`（C1 实现，C2 使用）：节点名、epoch、schema、`index()`、group → class、class 几何、全部 host 段（RDMA 注册）、`slot_ptr`、`verify_slot`（头 + crc32c，返回规范 parent）、`admit_fill`（远端填充预算，返回 `FillPermit`）、`fills_done`（C2 调 `finish_fill` 后通知 C1 推送 lease/query 事件）、`telemetry()`、`now_ms()`。
+- `TelemetrySource`（C1 实现）：`replicas()`、`watch()`（遥测帧接收端，落后时丢最旧并补发 `replicas`）、`node_stats()`（本地部分）。
+- `RemotePlane`（C2 实现，C1 使用）：`locate`（目录查询远端前导 run）、`start_pull`（准入 + `begin_fills` + 排队，立即返回 `PullStarted {started, eta_ms}`）、`handle_peer`、`subscribe`/`resync`/`unsubscribe`（订阅发布）、`close_session`、`net_stats`、`shutdown`。
+- `StreamSink`（C1 的 server 提供）：绑定连接与 `req_id`，`send` 不阻塞，`backlog()` 供发布方判断积压。
+- 启动：C1 的 `Node` 构造索引、host 池、磁盘，然后 `net::start(Arc<dyn LocalPool>, NetConfig) -> Arc<dyn RemotePlane>`。
+
+请求分发（C1 server）：`batch`/`stats`/`ping` → C1；`net_hello`/`peer_*` → `RemotePlane::handle_peer`；`subscribe`/`resync` → `RemotePlane`；`gather` → C1 自行提升，拉取部分调 `start_pull`。连接关闭 → `BlockIndex::close_session` + `RemotePlane::close_session`。
+
+`query(prefetch)` 的执行顺序（C1）：`scan` 得本地前缀 → 仅磁盘部分 `begin_promotions`（准入控制）→ 本地之后的部分 `RemotePlane::locate` + `start_pull` → 汇总 `ready/pending/tiers/eta`。
+
+C2 拉取流程：`admit_fill` → `index.begin_fills` → `peer_acquire` → RDMA → `peer_release` → `verify_slot` → `index.finish_fill(ok)` → `LocalPool::fills_done`。
+
+锁规则：iface 调用期间双方都不持有自己的锁；索引 notifier 只做唤醒（C2 的发布线程再调 `take_flips`）。
+
+## 8. kvpool-router（D）要点
+
+- 副本身份 = `ReplicaName` + generation；同名重新注册就地替换并清理旧代的 GPU 视图、负载与预约（B1）；持有集合用动态 bitset（无 64 上限）。
+- 定时器最小堆管理 hold 截止与过期，按 key 的等待表唤醒 hold，单事件 O(log n)（B17）。
+- GPU 视图来自 `gpu_events`（B18）；副本无事件时退回推测模式（首 token 插入，带 TTL）；事件出现缺口时继续应用后续事件并计数，可能遗漏的块按推测条目的 TTL 老化。
+- 打分：所有候选按预估 TTFT 取最小（B19），带宽与 prefill 速率由 `node_stats`（promote/rdma_pull 的 `bytes/busy_us`）和 `replica_load`（`transfer` 计数器、`step_prefill_tokens/step_ms`）在线 EWMA 校准，先验来自配置。
+- 输入可带 key 或 token；回复分层 `cached`（B10、B24）；`cacheable=false` 不进入 hold 与前缀匹配（B9）。
+- HA 见 §4.9；sim 场景覆盖重启 1000 次、多模态、1000 inflight。
+
+## 9. B1 各包须知
+
+| 包 | 必须遵守 |
+|---|---|
+| A core | 实现 `BlockIndex` 并通过 `conformance::run_all`；64 分片、分片锁等待计入 `lock_wait_ns`；快照单分片持锁 < 1 ms（1000 万块）；header 改 crc32c；不修改 `index.rs`/`key.rs`/`schema.rs`/`types.rs`/`pool.rs` 的公共签名 |
+| B cuda | 遵守冻结的槽位数据布局与 TP 分片划分（`shard_range`）；只写槽位数据区，不碰槽位头；`KvLayout::validate` 实现文档所列检查；kernel 构建不得破坏 CPU pod 上的 `cargo check --workspace` |
+| C1 node 本地 | 按 §4.3–4.4 的语义实现服务端（含角色权限、epoch 检查、事件推送、客户端 id 重复检测）；commit 时写头算 crc32c；`register_replica` 替换语义；`attached` 状态；只通过 `iface` 与 C2 交互；不改 `iface.rs` |
+| C2 node 网络 | §4.5–4.6 的协议与失败粒度；`peer_release.intact`；`granted_bytes`/`read_bytes` 分开；目录按分片缺口重同步、积压 reset 不断连；`nixl` feature 关闭时 `cargo check` 无需 NIXL |
+| D router | §4.7–4.9、§8；frontend 端口乱序回复；不依赖 daemon 私有行为 |
+| E sdk/py | §5 全部语义；C ABI 与 `.pyi` 一字不改地实现；`pool()`/`PoolHandle` 的映射寿命规则；测试用假 daemon/router（可直接用 `kvpool-proto` 写） |
+
+所有包：注释只写设计意图；测试验证当前行为；不在开发机编译；Python 用 uv。
+
+## 10. 缺陷 → 接口落点
+
+| # | 接口落点 |
+|---|---|
+| B1 | `ReplicaName` + `ReplicaGeneration`；`register_replica` 替换语义；router bitset（D） |
+| B2 | §4.5 失败粒度；`RemotePlane`/C2 |
+| B3 | `query` 的 pending 只计已接纳填充；`PrefixState` |
+| B4 | `acquire` 不发起填充 |
+| B5 | `BlockIndex` 叶子优先驱逐、子树回收（conformance：`eviction_is_leaf_first`、`damaged_blocks_take_their_subtree`） |
+| B6 | SDK 统一会话重连；`ReplicaState.attached` |
+| B7 | `PoolEpoch`：`Batch.epoch`、`LeaseView.epoch`、`EpochChanged`、`TransferEngine::remap` |
+| B8 | `touch` op 与 SDK 延迟批量 |
+| B9 | `BlockExtra`/`extra_block_hashes`；`RouteRequest.cacheable` |
+| B10 | `CachedTokens`（分层，和即计费口径） |
+| B11 | `peer_release.read_bytes`；`NodeStats.rdma_granted_bytes/rdma_read_bytes` |
+| B12 | header crc32c（A） |
+| B13 | rail 预注册（C2）；指标替代逐次日志（metrics.md） |
+| B14 | `NodeStats.rails_up/devices_up`；只下线出错的 rail/设备（C1/C2） |
+| B15 | flip 只在持有状态翻转（conformance：`flips_follow_holding_only`） |
+| B16 | 分片索引 + `shard_snapshot` + 按分片流式快照 |
+| B17 | router 定时器堆（D） |
+| B18 | `GpuEvent` + `gpu_events` 流 |
+| B19 | TTFT 打分（D） |
+| B20 | 带截止时间的异步批量会话 + `wakeup_fd` |
+| B21 | `Schema.min_useful_hit_tokens` + SDK 跳过 |
+| B22 | 跨步 lease（TTL、`extend`、`lease_state`） |
+| B23 | `take_writebacks(admit)` 选择性写回；`recover` 热启动 |
+| B24 | `RouterConfig.schemas` 本地算 key；`Routed.keys` |
+| B25 | `Hello.numa` + `HostPartition` + `reserve/begin_* (numa)` |
+| B26 | `TransferEngine` 独立线程/流、TP 分片写回 |
+
+## 11. 相对 design.md 的决定
+
+1. **lease/reservation id 由客户端选择**（design 未规定）：使超时放弃的请求仍能精确释放，同时允许一次 batch 内流水。
+2. **`acquire` 与 `query` 分工**：只有 `query(prefetch)` 发起填充；`acquire` 只 pin。lease 被截断只缩短可用前缀、不解除 pin（读者可能仍在拷贝）。
+3. **`Schema.route_group()`** 与 `GroupSpec.block_tokens` 覆盖：design 的 Schema 只有全局 `block_tokens`；vLLM 各组块大小可能不同，router 需要明确在哪个组上匹配前缀。
+4. **namespace 字节顺序**：采用与 v1 完全一致的拼接，`adapter_id` 为不透明字节串（v1 LoRA 等价于 `name\0path`），保证 extra 为空时 key 不变。
+5. **`BlockExtra` 使用绝对块序号**的稀疏列表，续算链时无需重排。
+6. **commit 由 daemon 写槽位头**（与 v1 相同）：传输引擎只写数据区；`CommitTicket` 让 CRC 计算在索引锁外进行且不受会话关闭影响。
+7. **peer 读后校验经 `peer_release.intact`**：除槽位头校验外，用 lease 是否过期判断槽位是否可能被复用。
+8. **TP 分片**：`stage` 返回引擎拥有的设备 gather 区（含本 rank 分片），并通过 `__cuda_array_interface__` 交给适配层原地 all_gather；`scatter` 接受任意同布局缓冲。划分固定为连续分片。
+9. **C ABI 中复杂记录用 msgpack**（LoadReport、ReplicaSpec、GpuEvent），字段名与线协议一致，避免维护第二套 C 结构。
+10. **router HA 的 active 判定**为“最近 5 秒处理过 route”，不引入选主协议；gather 幂等，双发无害。
+11. **stats 回复为名字到数值的映射**，名字即指标注册表，便于工具与新增计数而无需改协议。
+12. **SessionEvent 用 `event` 作标签**，避免与外层 `kind` 冲突（内部标签枚举嵌套）。

@@ -1,0 +1,11 @@
+[package]
+name = "kvpool-cuda"
+description = "kvpool GPU <-> host pool transfer engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kvpool-core.workspace = true
+thiserror.workspace = true

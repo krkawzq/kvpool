@@ -1,0 +1,98 @@
+"""kvpool v2 client: cache sessions, router client, transfer engine and the
+block key rule.
+
+Everything native lives in ``kvpool._native`` (see ``_native.pyi``); this
+package re-exports it and adds the pure-Python pieces: the
+``CollectiveHook`` and ``Fallback`` protocols, the sharded-load helper and
+asyncio wrappers. Nothing here imports an inference backend.
+"""
+
+from kvpool._native import (
+    PROTO_MAJOR,
+    SHARDS,
+    BadRequest,
+    CacheSession,
+    CudaError,
+    EpochChanged,
+    GpuEvent,
+    GroupLayout,
+    GroupSpec,
+    JobResult,
+    KeyChain,
+    KvLayout,
+    KvpoolError,
+    Lease,
+    LeaseState,
+    LeastInflight,
+    LoadReport,
+    PoolHandle,
+    Prefix,
+    Random,
+    ReplicaSpec,
+    Reservation,
+    RouteDecision,
+    RouteRequest,
+    RouterClient,
+    Schema,
+    SchemaMismatch,
+    SessionBatch,
+    Staged,
+    TensorLayout,
+    TransferEngine,
+    VersionMismatch,
+    Wakeup,
+    chain_keys,
+    combine_extra,
+    namespace,
+    padded_shard_slots,
+    shard_range,
+)
+from kvpool.collective import CollectiveHook, load_sharded
+from kvpool.fallback import Fallback
+
+__version__ = "2.0.0"
+
+__all__ = [
+    "PROTO_MAJOR",
+    "SHARDS",
+    "BadRequest",
+    "CacheSession",
+    "CollectiveHook",
+    "CudaError",
+    "EpochChanged",
+    "Fallback",
+    "GpuEvent",
+    "GroupLayout",
+    "GroupSpec",
+    "JobResult",
+    "KeyChain",
+    "KvLayout",
+    "KvpoolError",
+    "Lease",
+    "LeaseState",
+    "LeastInflight",
+    "LoadReport",
+    "PoolHandle",
+    "Prefix",
+    "Random",
+    "ReplicaSpec",
+    "Reservation",
+    "RouteDecision",
+    "RouteRequest",
+    "RouterClient",
+    "Schema",
+    "SchemaMismatch",
+    "SessionBatch",
+    "Staged",
+    "TensorLayout",
+    "TransferEngine",
+    "VersionMismatch",
+    "Wakeup",
+    "__version__",
+    "chain_keys",
+    "combine_extra",
+    "load_sharded",
+    "namespace",
+    "padded_shard_slots",
+    "shard_range",
+]

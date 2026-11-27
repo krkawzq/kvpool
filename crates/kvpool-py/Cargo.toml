@@ -1,14 +1,22 @@
 [package]
 name = "kvpool-py"
-description = "Python bindings: block keys shared with the router and node daemons"
+description = "Python bindings of kvpool (module kvpool._native)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
-name = "kvpool_native"
+name = "_native"
 crate-type = ["cdylib"]
+# The module links against libpython only when loaded by Python; tests of
+# the bindings run from Python (maturin develop + pytest).
+test = false
+doctest = false
 
 [dependencies]
-kvpool-core = { path = "../kvpool-core" }
-pyo3 = { version = "=0.29.2", features = ["extension-module", "abi3-py310"] }
+kvpool-core.workspace = true
+kvpool-proto.workspace = true
+kvpool-sdk.workspace = true
+kvpool-cuda.workspace = true
+pyo3.workspace = true

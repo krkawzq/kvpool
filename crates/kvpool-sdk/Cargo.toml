@@ -1,0 +1,27 @@
+[package]
+name = "kvpool-sdk"
+description = "kvpool client SDK: cache sessions, router client, key computation and the C ABI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+# rlib for Rust users and the Python bindings; cdylib/staticlib are
+# libkvpool for C callers (include/kvpool.h).
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+# Exports the TransferEngine part of the C ABI.
+cuda = ["dep:kvpool-cuda"]
+
+[dependencies]
+kvpool-core.workspace = true
+kvpool-proto.workspace = true
+kvpool-cuda = { workspace = true, optional = true }
+crossbeam-channel.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

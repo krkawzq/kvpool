@@ -1,0 +1,15 @@
+[package]
+name = "kvpool-proto"
+description = "kvpool wire protocol v2: framing, messages and error codes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+kvpool-core.workspace = true
+libc.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true

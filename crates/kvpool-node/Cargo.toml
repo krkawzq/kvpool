@@ -1,23 +1,35 @@
 [package]
 name = "kvpool-node"
-description = "Per-node KV block pool daemon"
+description = "kvpool node daemon: host pool, disk tier, peer transfers, directory and telemetry"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kvpool-node"
+path = "src/main.rs"
+
+[features]
+default = []
+# Links NIXL (libnixl_capi from NIXL_LIB_DIR) for RDMA rails. Without it the
+# network plane has no rails and peer pulls answer `unsupported`, which keeps
+# `cargo check` and CPU-only tests free of the NIXL wheel.
+nixl = []
 
 [dependencies]
-kvpool-core = { path = "../kvpool-core" }
+kvpool-core.workspace = true
+kvpool-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
-crc32fast.workspace = true
+io-uring.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
-rmp-serde.workspace = true
 serde.workspace = true
-serde_bytes = "0.11"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+kvpool-core = { workspace = true, features = ["reference"] }
 tempfile.workspace = true
