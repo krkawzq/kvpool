@@ -28,8 +28,22 @@ ATTR_DP_RANK = "dynamo.dp_rank"
 """Data-parallel rank the replica is, if the instance serves several."""
 ATTR_DP_SIZE = "dynamo.dp_size"
 """Number of replicas (DP ranks) the instance registers; default 1."""
+ATTR_NAMESPACE = "dynamo.namespace"
+ATTR_COMPONENT = "dynamo.component"
 ATTR_ENDPOINT = "dynamo.endpoint"
-"""``namespace.component.endpoint`` the instance serves."""
+"""The Dynamo namespace, component and endpoint name the instance serves;
+together they form the path ``namespace.component.endpoint``."""
+
+
+def endpoint_path(attrs: Mapping[str, str]) -> str | None:
+    """``namespace.component.endpoint`` of replica attributes, if given."""
+    namespace, component = attrs.get(ATTR_NAMESPACE), attrs.get(ATTR_COMPONENT)
+    endpoint = attrs.get(ATTR_ENDPOINT)
+    if endpoint is None:
+        return None
+    if namespace is None or component is None:
+        return endpoint
+    return f"{namespace}.{component}.{endpoint}"
 
 
 def replica_attrs(
@@ -39,10 +53,14 @@ def replica_attrs(
     dp_rank: int | None = None,
     dp_size: int = 1,
 ) -> dict[str, str]:
-    """The ``ReplicaSpec.attrs`` a Dynamo worker registers for one replica."""
+    """The ``ReplicaSpec.attrs`` a Dynamo worker registers for one replica of
+    the endpoint ``namespace.component.endpoint``."""
+    namespace, component, name = endpoint.rsplit(".", 2)
     attrs = {
         ATTR_INSTANCE_ID: str(int(instance_id)),
-        ATTR_ENDPOINT: endpoint,
+        ATTR_NAMESPACE: namespace,
+        ATTR_COMPONENT: component,
+        ATTR_ENDPOINT: name,
         ATTR_DP_SIZE: str(int(dp_size)),
     }
     if dp_rank is not None:
@@ -73,7 +91,7 @@ def parse_attrs(
     raw = attrs.get(ATTR_INSTANCE_ID)
     if raw is None:
         return None
-    served = attrs.get(ATTR_ENDPOINT)
+    served = endpoint_path(attrs)
     if endpoint is not None and served is not None and served != endpoint:
         return None
     try:
@@ -194,12 +212,15 @@ class LearnedDirectory:
 
 __all__ = [
     "ATTR_DP_RANK",
+    "ATTR_COMPONENT",
     "ATTR_DP_SIZE",
     "ATTR_ENDPOINT",
     "ATTR_INSTANCE_ID",
+    "ATTR_NAMESPACE",
     "LearnedDirectory",
     "ReplicaDirectory",
     "Target",
+    "endpoint_path",
     "parse_attrs",
     "replica_attrs",
 ]

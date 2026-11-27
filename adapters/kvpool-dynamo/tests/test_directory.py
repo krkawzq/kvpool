@@ -53,3 +53,21 @@ def test_retain_forgets_departed_instances() -> None:
     d.learn("b", replica_attrs(2, ENDPOINT))
     d.retain([2])
     assert d.lookup("a") is None and d.lookup("b") == Target(2) and len(d) == 1
+
+
+def test_deployment_attrs_with_the_workers_instance_id() -> None:
+    # As the deployment writes them, plus what the Dynamo worker adds.
+    attrs = {
+        "deployment.name": "dsv41",
+        "deployment.rank": "0",
+        "deployment.slot": "1",
+        "dynamo.namespace": "dynamo",
+        "dynamo.component": "backend",
+        "dynamo.endpoint": "generate",
+        ATTR_INSTANCE_ID: "7",
+    }
+    assert parse_attrs(attrs, ENDPOINT) == (Target(7, None), 1)
+    assert parse_attrs({**attrs, "dynamo.namespace": "other"}, ENDPOINT) is None
+    assert replica_attrs(7, ENDPOINT).items() >= {
+        k: v for k, v in attrs.items() if k.startswith("dynamo.")
+    }.items()

@@ -6,13 +6,16 @@ cache-identity rules shared with the engine-side adapter. See README.md.
 """
 
 from kvpool_dynamo.directory import (
+    ATTR_COMPONENT,
     ATTR_DP_RANK,
     ATTR_DP_SIZE,
     ATTR_ENDPOINT,
     ATTR_INSTANCE_ID,
+    ATTR_NAMESPACE,
     LearnedDirectory,
     ReplicaDirectory,
     Target,
+    endpoint_path,
     parse_attrs,
     replica_attrs,
 )
@@ -22,10 +25,12 @@ from kvpool_dynamo.placement import TIERS, Placement, Placer
 __version__ = "2.0.0"
 
 __all__ = [
+    "ATTR_COMPONENT",
     "ATTR_DP_RANK",
     "ATTR_DP_SIZE",
     "ATTR_ENDPOINT",
     "ATTR_INSTANCE_ID",
+    "ATTR_NAMESPACE",
     "TIERS",
     "LearnedDirectory",
     "MediaSpan",
@@ -36,6 +41,7 @@ __all__ = [
     "__version__",
     "adapter_id",
     "block_extras",
+    "endpoint_path",
     "parse_attrs",
     "replica_attrs",
     "tenant_bytes",

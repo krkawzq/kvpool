@@ -53,11 +53,11 @@ held 的 route 会占用一个线程直到 router 回答，因此 frontend 应�
 | attr | 值 | 必需 |
 |---|---|---|
 | `dynamo.instance_id` | `Endpoint.connection_id()`，十进制（也接受 `0x` 十六进制） | 是 |
-| `dynamo.endpoint` | `namespace.component.endpoint` | 建议（frontend 据此忽略其他 endpoint 的副本） |
+| `dynamo.namespace`、`dynamo.component`、`dynamo.endpoint` | 该 instance 所服务的 endpoint 路径的三段（如 `dynamo`/`backend`/`generate`） | 建议（frontend 据此忽略其他 endpoint 的副本；只给 `dynamo.endpoint` 时按完整路径比较） |
 | `dynamo.dp_rank` | 该副本的 DP rank | DP > 1 时 |
 | `dynamo.dp_size` | 该 instance 注册的副本数（本地 DP 数），默认 1 | DP > 1 时 |
 
-`kvpool_dynamo.replica_attrs(instance_id, endpoint, dp_rank=..., dp_size=...)` 生成这组 attrs；Dynamo worker 在 `CacheSession.connect(replica=ReplicaSpec(name, node, fp, blocks, attrs=...))` 时传入（dynamo-wzq `components/src/dynamo/vllm/kvpool.py` 调 F 包时提供 instance id 与 endpoint）。
+部署（H）把副本名 `n{rank}/r{slot}`、`kvpool_node_name` 与静态 attrs（`deployment.name/rank/slot`、`dynamo.namespace/component/endpoint`）写进 worker 的 `kv_connector_extra_config`（`kvpool_replica_name`、`kvpool_node_name`、`kvpool_replica_attrs`）。`dynamo.instance_id` 只有 Dynamo worker 运行时才知道：dynamo-wzq 的 `components/src/dynamo/vllm/kvpool.py` 在创建 vLLM 引擎之前把它（及 DP rank）并入 `kvpool_replica_attrs`，vLLM 适配层（F）原样传给 `ReplicaSpec.attrs`。`kvpool_dynamo.replica_attrs(instance_id, "ns.component.endpoint", dp_rank=..., dp_size=...)` 生成同样的 Dynamo 部分，供测试与其他部署使用。
 
 `LearnedDirectory` 从 router 决定中学习 `name → (instance, rank)`：
 
