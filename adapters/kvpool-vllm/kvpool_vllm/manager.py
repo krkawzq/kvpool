@@ -61,7 +61,6 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     get_offload_group_idx,
-    make_offload_key,
 )
 from vllm.logger import init_logger
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -177,9 +176,11 @@ class KvPoolManager(OffloadingManager):
         self._clock = clock
         self._replica = replica
         self._requests: dict[str, _Req] = {}
-        # Offload key -> the live request that resolved it last; GPU events
-        # take a known run's pool keys from it instead of hashing again.
-        self._owners: dict[OffloadKey, _Req] = {}
+        # Last 8 bytes of a block hash (what GPU events carry, as bytes or as
+        # the 64-bit int vLLM publishes by default) -> the live request that
+        # resolved the block last and its offload key; GPU events take a
+        # known run's pool keys from it instead of hashing again.
+        self._owners: dict[bytes, tuple[_Req, OffloadKey]] = {}
         self._fenced_leases: list[_LeaseRef] = []
         self._fenced_reservations: list[_ResRef] = []
         self._events = GpuEventTranslator(self._schema, self._block_tokens, gpu_event_blocks, self._known_run) if replica else None
@@ -223,7 +224,7 @@ class KvPoolManager(OffloadingManager):
         if bt is None or end is None or end <= 0 or end % bt:
             return None
         loc = r.index[key] = (g, end // bt - 1)
-        self._owners[key] = r
+        self._owners[key[-12:-4]] = (r, key)
         return loc
 
     def _locate(self, key: OffloadKey, req_context: ReqContext) -> tuple[_Req, int, int] | None:
@@ -676,34 +677,49 @@ class KvPoolManager(OffloadingManager):
             if self._requests.pop(r.req_id, None) is not None:
                 owners = self._owners
                 for key in r.index:
-                    if owners.get(key) is r:
-                        del owners[key]
+                    o = owners.get(key[-12:-4])
+                    if o is not None and o[0] is r:
+                        del owners[key[-12:-4]]
 
     def _known_run(self, group: int, hashes: Sequence[Any], parent: bytes | None) -> tuple[bytes, int] | None:
         """Pool keys and namespace of a stored GPU run whose blocks a live
         request has resolved, in order from the block after ``parent`` (its
         pool key; None for a run from the first block); None otherwise."""
-        if not hashes or type(hashes[0]) is not bytes or type(hashes[-1]) is not bytes:
+        if not hashes:
             return None
-        tag = group.to_bytes(4, "big")
-        first = make_offload_key(hashes[0], group)
-        r = self._owners.get(first)
-        if r is None or r.keys is None or not r.keys.plain:
+        first = self._owner(hashes[0], group)
+        last = self._owner(hashes[-1], group)
+        if first is None or last is None or first[0] is not last[0]:
             return None
-        index = r.index
-        start = index.get(first)
-        if start is None or start[0] != group:
+        r = first[0]
+        if r.keys is None or not r.keys.plain:
             return None
-        i0 = start[1]
+        i0, i1 = first[1], last[1]
         n = len(hashes)
-        last = index.get(OffloadKey(hashes[-1] + tag))
-        if last is None or last[1] != i0 + n - 1:
-            return None
-        if self._ensure_keys(r, group, i0 + n) < i0 + n:
+        if i1 != i0 + n - 1 or self._ensure_keys(r, group, i0 + n) < i0 + n:
             return None
         if (parent is None) != (i0 == 0) or (parent is not None and r.keys.key(group, i0 - 1) != parent):
             return None
         return r.keys.keys(group, i0, i0 + n), r.keys.namespace(group)
+
+    def _owner(self, block_hash: Any, group: int) -> tuple[_Req, int] | None:
+        """(request, block index) of an event's block hash in ``group``."""
+        if type(block_hash) is int:
+            tail = (block_hash & 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "big")
+        elif type(block_hash) is bytes and len(block_hash) >= 8:
+            tail = block_hash[-8:]
+        else:
+            return None
+        o = self._owners.get(tail)
+        if o is None:
+            return None
+        r, key = o
+        loc = r.index.get(key)
+        if loc is None or loc[0] != group or get_offload_group_idx(key) != group:
+            return None
+        if type(block_hash) is bytes and key[:-4] != block_hash:
+            return None
+        return r, loc[1]
 
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         # Scheduled (or preempted) requests no longer need what they leased

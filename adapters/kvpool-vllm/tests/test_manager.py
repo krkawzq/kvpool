@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from kvpool_vllm.config import Settings, build_schema, pool_groups
 from kvpool_vllm.manager import KvPoolManager
 from kvpool_vllm.spec_types import KvPoolSlots
 from vllm.distributed.kv_events import BlockStored
-from vllm.v1.kv_offload.base import LookupResult, ScheduleEndContext
+from vllm.v1.kv_offload.base import LookupResult, ScheduleEndContext, make_offload_key
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 EXTRA = {"kvpool_socket": "/s", "kvpool_fingerprint": "d5f41a64", "kvpool_deadline_ms": 500}
@@ -401,18 +402,26 @@ def test_a_step_reads_a_lease_state_once(daemon: FakeDaemon, schema: kvpool.Sche
     assert counting.reads == 2
 
 
-def test_gpu_events_of_a_keyed_request_reuse_its_keys(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("as_int", [False, True])
+def test_gpu_events_of_a_keyed_request_reuse_its_keys(
+    daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings, monkeypatch: pytest.MonkeyPatch, as_int: bool
+) -> None:
     toks = tokens(6, 19)
     m = make_manager(daemon, schema, settings, replica="n0/r1")
     ctx = new_request(m, "k", toks)
+    hashes = [hashlib.sha256(b"k%d" % i).digest() for i in range(6)]
+    keys = [make_offload_key(h, GROUP) for h in hashes]
+    for i, k in enumerate(keys):
+        ctx.set_offload_key_position(k, (i + 1) * BLOCK_TOKENS)
     # The scheduler looked the blocks up (they missed and were computed).
-    assert all(m.lookup(k, ctx) == LookupResult.MISS for k in ctx.chunk_keys(0, 6))
-    hashes = [f"k:{i}".encode() for i in range(6)]
+    assert all(m.lookup(k, ctx) == LookupResult.MISS for k in keys)
+    # vLLM publishes 64-bit int block hashes unless told otherwise.
+    published = [int.from_bytes(h, "big") & ((1 << 64) - 1) for h in hashes] if as_int else hashes
 
     def ev(lo: int, hi: int) -> BlockStored:
         return BlockStored(
-            block_hashes=hashes[lo:hi],
-            parent_block_hash=hashes[lo - 1] if lo else None,
+            block_hashes=published[lo:hi],
+            parent_block_hash=published[lo - 1] if lo else None,
             token_ids=toks[lo * BLOCK_TOKENS : hi * BLOCK_TOKENS],
             block_size=BLOCK_TOKENS,
             lora_id=None,
