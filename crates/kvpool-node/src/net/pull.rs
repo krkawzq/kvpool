@@ -1,2 +1,673 @@
 //! Pull jobs (package C2): `peer_acquire`, striped RDMA reads, `peer_release`
 //! with read bytes, header verification, `finish_fill`, `fills_done`.
+//!
+//! `start_pull` admits the run (`admit_fill`), allocates the destination
+//! fills (`begin_fills`) and queues a job; a pool of workers executes jobs.
+//! Every peer has a link with a few control connections (each one a peer
+//! session on the source, which holds that connection's read leases), the
+//! peer's `net_hello` (epoch, slot class geometry, one loaded remote agent
+//! per paired rail) and per-rail health for that peer.
+//!
+//! Failure scopes (B2): a key the source no longer grants, a run the source
+//! refuses or whose lease expired (`intact = false`), and a slot whose
+//! header does not verify fail only those keys; a rail error disables that
+//! rail for this peer (with back-off) and the blocks are re-read on the
+//! remaining rails; only a transport failure of the control connection
+//! backs the whole peer off.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, TrySendError};
+use parking_lot::{Condvar, Mutex};
+use tracing::{debug, info, warn};
+
+use kvpool_core::index::{FillOutcome, SlotRef};
+use kvpool_core::{BlockKey, ClassId, KeyList, LeaseId, PoolEpoch};
+use kvpool_proto::peer::{NetHello, PeerAcquire, PeerClass, PeerRelease, PeerSlot};
+use kvpool_proto::{DaemonRequest, DaemonResponse, WireError};
+
+use super::conn::{kind, Conn};
+use super::rails::{RailJob, RailResult, RailSet, ReadOp, RemoteId};
+use super::stats::{FillResult, Histogram, NetCounters, Scope};
+use crate::dir::PeerHealth;
+use crate::iface::{FillPermit, LocalPool, PullOrigin, PullRequest, PullStarted};
+
+/// Bandwidth assumed for ETAs before the first pull completes (10 GB/s).
+const DEFAULT_BYTES_PER_MS: u64 = 10_000_000;
+/// One pull in this many emits a `kvpool::trace` record.
+const TRACE_EVERY: u64 = 100;
+
+pub(crate) struct PullSettings {
+    pub node: String,
+    pub conns_per_peer: usize,
+    pub lease_ttl_ms: u32,
+    pub workers: usize,
+    pub queue_jobs: usize,
+    pub rail_backoff_ms: (u32, u32),
+}
+
+struct Fill {
+    key: BlockKey,
+    parent: BlockKey,
+    slot: SlotRef,
+}
+
+struct PullJob {
+    addr: String,
+    origin: PullOrigin,
+    fills: Vec<Fill>,
+    permit: Box<dyn FillPermit>,
+    bytes: u64,
+    slot_bytes: u64,
+}
+
+/// What happened to one block of a job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Done(BlockKey),
+    Failed(Scope),
+    /// Its destination may still be written by a request whose release
+    /// failed; the fill is never finished, so the slot is never reused.
+    Quarantined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadState {
+    Ok,
+    Failed,
+    Poisoned,
+}
+
+/// What a link learned from `net_hello`.
+pub(crate) struct PeerInfo {
+    epoch: PoolEpoch,
+    classes: HashMap<ClassId, PeerClass>,
+    /// Loaded remote agent per local rail (`None`: unpaired or failed).
+    remote: Vec<Option<RemoteId>>,
+    rails: Arc<RailSet>,
+}
+
+impl Drop for PeerInfo {
+    fn drop(&mut self) {
+        for (r, id) in self.remote.iter().enumerate() {
+            if let (Some(id), Some(rail)) = (id, self.rails.get(r)) {
+                rail.backend.disconnect(id);
+            }
+        }
+    }
+}
+
+impl PeerInfo {
+    /// Registered address of a granted slot in the peer, if the grant is
+    /// consistent with the peer's geometry and ours.
+    fn remote_addr(&self, s: &PeerSlot, slot_bytes: u64) -> Option<u64> {
+        let c = self.classes.get(&s.class)?;
+        if c.slot_bytes != slot_bytes || s.slot >= c.nslots {
+            return None;
+        }
+        let seg = c.segments.iter().find(|g| s.slot >= g.first_slot && s.slot - g.first_slot < g.nslots)?;
+        let off = (s.slot - seg.first_slot) as u64 * slot_bytes;
+        (off + slot_bytes <= seg.len).then_some(seg.addr + off)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RailHealth {
+    failures: u32,
+    backoff_ms: u32,
+    until: Option<Instant>,
+}
+
+struct Conns {
+    idle: Vec<Conn>,
+    open: usize,
+}
+
+pub(crate) struct PeerLink {
+    pub addr: String,
+    conns: Mutex<Conns>,
+    returned: Condvar,
+    info: Mutex<Option<Arc<PeerInfo>>>,
+    rails: Mutex<Vec<RailHealth>>,
+    pub bytes: AtomicU64,
+    pub pull_seconds: Histogram,
+}
+
+impl PeerLink {
+    fn new(addr: &str, rails: usize) -> PeerLink {
+        PeerLink {
+            addr: addr.to_string(),
+            conns: Mutex::new(Conns { idle: Vec::new(), open: 0 }),
+            returned: Condvar::new(),
+            info: Mutex::new(None),
+            rails: Mutex::new(vec![RailHealth::default(); rails]),
+            bytes: AtomicU64::new(0),
+            pull_seconds: Histogram::latency(),
+        }
+    }
+
+    pub fn info(&self) -> Option<Arc<PeerInfo>> {
+        self.info.lock().clone()
+    }
+
+    fn checkin(&self, c: Conn) {
+        self.conns.lock().idle.push(c);
+        self.returned.notify_one();
+    }
+
+    fn discard(&self) {
+        let mut g = self.conns.lock();
+        g.open = g.open.saturating_sub(1);
+        self.returned.notify_one();
+    }
+
+    /// Forgets every idle connection and the peer's hello (after a
+    /// transport failure or a restart of the peer).
+    fn reset(&self) {
+        {
+            let mut g = self.conns.lock();
+            let n = g.idle.len();
+            g.idle.clear();
+            g.open = g.open.saturating_sub(n);
+        }
+        self.returned.notify_all();
+        self.info.lock().take();
+    }
+
+    /// Paired rails usable for this peer now.
+    fn usable_rails(&self, info: &PeerInfo, rails: &RailSet) -> Vec<usize> {
+        let now = Instant::now();
+        let health = self.rails.lock();
+        (0..info.remote.len())
+            .filter(|&r| info.remote[r].is_some() && rails.get(r).is_some_and(|x| x.up()) && health.get(r).is_none_or(|h| h.until.is_none_or(|t| t <= now)))
+            .collect()
+    }
+
+    /// Whether rail `r` is unusable for this peer right now.
+    pub fn rail_disabled(&self, r: usize) -> bool {
+        let now = Instant::now();
+        let paired = self.info().is_some_and(|i| i.remote.get(r).is_some_and(|x| x.is_some()));
+        !paired || self.rails.lock().get(r).is_some_and(|h| h.until.is_some_and(|t| t > now))
+    }
+
+    fn rail_ok(&self, r: usize) {
+        if let Some(h) = self.rails.lock().get_mut(r) {
+            *h = RailHealth::default();
+        }
+    }
+
+    fn rail_failed(&self, r: usize, device: &str, backoff: (u32, u32), error: &str) {
+        let mut rails = self.rails.lock();
+        let Some(h) = rails.get_mut(r) else { return };
+        h.backoff_ms = if h.failures == 0 { backoff.0.max(1) } else { h.backoff_ms.saturating_mul(2).min(backoff.1.max(backoff.0)) };
+        h.failures += 1;
+        h.until = Some(Instant::now() + Duration::from_millis(h.backoff_ms as u64));
+        if h.failures == 1 {
+            warn!(peer = self.addr, rail = device, error, backoff_ms = h.backoff_ms, "rail disabled for this peer; striping over the others");
+        }
+    }
+}
+
+pub(crate) struct Puller {
+    local: Arc<dyn LocalPool>,
+    rails: Arc<RailSet>,
+    health: Arc<PeerHealth>,
+    counters: Arc<NetCounters>,
+    cfg: PullSettings,
+    links: Mutex<HashMap<String, Arc<PeerLink>>>,
+    tx: Mutex<Option<Sender<PullJob>>>,
+    queued: AtomicUsize,
+    queued_bytes: AtomicU64,
+    bytes_per_ms: AtomicU64,
+    next_lease: AtomicU64,
+    jobs_done: AtomicU64,
+    stop: AtomicBool,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+impl Puller {
+    pub fn start(local: Arc<dyn LocalPool>, rails: Arc<RailSet>, health: Arc<PeerHealth>, counters: Arc<NetCounters>, cfg: PullSettings) -> anyhow::Result<Arc<Puller>> {
+        let (tx, rx) = crossbeam_channel::bounded(cfg.queue_jobs.max(1));
+        let workers = cfg.workers.max(1);
+        let p = Arc::new(Puller {
+            local,
+            rails,
+            health,
+            counters,
+            cfg,
+            links: Mutex::new(HashMap::new()),
+            tx: Mutex::new(Some(tx)),
+            queued: AtomicUsize::new(0),
+            queued_bytes: AtomicU64::new(0),
+            bytes_per_ms: AtomicU64::new(DEFAULT_BYTES_PER_MS),
+            next_lease: AtomicU64::new(1),
+            jobs_done: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+        });
+        for i in 0..workers {
+            let (me, rx): (Arc<Puller>, Receiver<PullJob>) = (p.clone(), rx.clone());
+            let h = std::thread::Builder::new().name(format!("kvpool-pull-{i}")).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    me.queued.fetch_sub(1, Ordering::AcqRel);
+                    me.queued_bytes.fetch_sub(job.bytes, Ordering::AcqRel);
+                    if me.stop.load(Ordering::Acquire) {
+                        let n = job.fills.len();
+                        me.finish(job, vec![Block::Failed(Scope::Run); n]);
+                    } else {
+                        me.run(job);
+                    }
+                }
+            })?;
+            p.workers.lock().push(h);
+        }
+        Ok(p)
+    }
+
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.tx.lock().take();
+        let workers = std::mem::take(&mut *self.workers.lock());
+        for w in workers {
+            let _ = w.join();
+        }
+        self.links.lock().clear();
+    }
+
+    pub fn links(&self) -> Vec<Arc<PeerLink>> {
+        let mut v: Vec<_> = self.links.lock().values().cloned().collect();
+        v.sort_by(|a, b| a.addr.cmp(&b.addr));
+        v
+    }
+
+    fn link(&self, addr: &str) -> Arc<PeerLink> {
+        self.links.lock().entry(addr.to_string()).or_insert_with(|| Arc::new(PeerLink::new(addr, self.rails.len()))).clone()
+    }
+
+    /// See `RemotePlane::start_pull`.
+    pub fn start_pull(&self, req: PullRequest) -> Result<PullStarted, WireError> {
+        if self.rails.up_count() == 0 {
+            return Err(WireError::Unsupported { what: "RDMA rails".into() });
+        }
+        let n = req.blocks.len();
+        if n == 0 {
+            return Ok(PullStarted::default());
+        }
+        let Some((slot_bytes, _)) = self.local.class_geometry(req.class) else {
+            return Err(WireError::bad_request(format!("unknown slot class {}", req.class)));
+        };
+        if !self.health.usable(&req.addr) || self.stop.load(Ordering::Acquire) {
+            self.counters.fill(req.origin, FillResult::Rejected, n);
+            return Ok(PullStarted::default());
+        }
+        if self.queued.load(Ordering::Acquire) >= self.cfg.queue_jobs {
+            self.counters.fill(req.origin, FillResult::Rejected, n);
+            return Err(WireError::Overloaded { retry_after_ms: 10 });
+        }
+        let Some(mut permit) = self.local.admit_fill(n) else {
+            self.counters.fill(req.origin, FillResult::Rejected, n);
+            return Err(WireError::Busy { retry_after_ms: 5 });
+        };
+        let index = self.local.index();
+        let now = self.local.now_ms();
+        let slots = index.begin_fills(req.class, &req.blocks, req.numa, now)?;
+        let lead = slots.iter().take_while(|s| s.is_some()).count();
+        // Fills after a gap are not part of the leading run; give them back.
+        let mut undone = Vec::new();
+        for (i, s) in slots.iter().enumerate().skip(lead) {
+            if s.is_some() {
+                let (key, parent) = req.blocks[i];
+                undone.push((key, index.finish_fill(key, parent, false, now)));
+            }
+        }
+        if !undone.is_empty() {
+            self.local.fills_done(undone);
+        }
+        self.counters.fill(req.origin, FillResult::Rejected, n - lead);
+        if lead == 0 {
+            return Ok(PullStarted::default());
+        }
+        permit.shrink(n - lead);
+        let fills: Vec<Fill> = (0..lead).map(|i| Fill { key: req.blocks[i].0, parent: req.blocks[i].1, slot: slots[i].unwrap() }).collect();
+        let bytes = lead as u64 * slot_bytes;
+        let job = PullJob { addr: req.addr, origin: req.origin, fills, permit, bytes, slot_bytes };
+        let ahead = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let sent = match self.tx.lock().as_ref() {
+            Some(tx) => tx.try_send(job),
+            None => Err(TrySendError::Disconnected(job)),
+        };
+        if let Err(e) = sent {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            self.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            let job = e.into_inner();
+            self.finish_rejected(job);
+            return Err(WireError::Overloaded { retry_after_ms: 10 });
+        }
+        let bw = self.bytes_per_ms.load(Ordering::Relaxed).max(1);
+        let eta_ms = (1 + (ahead + bytes) / bw).min(u32::MAX as u64) as u32;
+        Ok(PullStarted { started: lead as u32, eta_ms })
+    }
+
+    /// Undoes a job that was never queued.
+    fn finish_rejected(&self, job: PullJob) {
+        let now = self.local.now_ms();
+        let index = self.local.index();
+        let outcomes: Vec<(BlockKey, FillOutcome)> = job.fills.iter().map(|f| (f.key, index.finish_fill(f.key, f.parent, false, now))).collect();
+        self.counters.fill(job.origin, FillResult::Rejected, outcomes.len());
+        self.local.fills_done(outcomes);
+    }
+
+    fn run(&self, job: PullJob) {
+        let t0 = Instant::now();
+        self.counters.pull_busy.enter();
+        let link = self.link(&job.addr);
+        let (blocks, trace) = self.execute(&link, &job);
+        self.counters.pull_busy.exit();
+        link.pull_seconds.observe(t0.elapsed());
+        let n = self.jobs_done.fetch_add(1, Ordering::Relaxed);
+        if n % TRACE_EVERY == 0 {
+            self.counters.pulls_sampled.fetch_add(1, Ordering::Relaxed);
+            debug!(target: "kvpool::trace", peer = job.addr, blocks = job.fills.len(), ok = blocks.iter().filter(|b| matches!(b, Block::Done(_))).count(),
+                acquire_ms = trace.0, rdma_ms = trace.1, release_ms = trace.2, "pull");
+        }
+        self.finish(job, blocks);
+    }
+
+    /// Finishes every fill of the job and tells C1.
+    fn finish(&self, job: PullJob, blocks: Vec<Block>) {
+        let index = self.local.index();
+        let now = self.local.now_ms();
+        let (mut ok, mut failed, mut keys, mut run) = (0usize, 0usize, 0u64, false);
+        let mut outcomes = Vec::with_capacity(job.fills.len());
+        for (f, b) in job.fills.iter().zip(&blocks) {
+            match *b {
+                Block::Done(parent) => {
+                    let o = index.finish_fill(f.key, parent, true, now);
+                    if o.published {
+                        ok += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    outcomes.push((f.key, o));
+                }
+                Block::Failed(scope) => {
+                    failed += 1;
+                    match scope {
+                        Scope::Key => keys += 1,
+                        Scope::Run => run = true,
+                        Scope::Rail | Scope::Peer => {}
+                    }
+                    outcomes.push((f.key, index.finish_fill(f.key, f.parent, false, now)));
+                }
+                Block::Quarantined => failed += 1,
+            }
+        }
+        self.counters.fill(job.origin, FillResult::Ok, ok);
+        self.counters.fill(job.origin, FillResult::Failed, failed);
+        self.counters.failure(Scope::Key, keys);
+        self.counters.failure(Scope::Run, run as u64);
+        self.counters.pull_ops.fetch_add(1, Ordering::Relaxed);
+        if failed > 0 {
+            self.counters.pull_failed_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        if !outcomes.is_empty() {
+            self.local.fills_done(outcomes);
+        }
+        drop(job.permit);
+    }
+
+    fn peer_failed(&self, link: &PeerLink, what: &str, e: &anyhow::Error) {
+        let first = self.health.usable(&link.addr);
+        let d = self.health.failure(&link.addr);
+        link.reset();
+        self.counters.failure(Scope::Peer, 1);
+        if first {
+            warn!(peer = link.addr, error = %format!("{e:#}"), during = what, backoff_ms = d.as_millis() as u64, "peer unreachable; backing off");
+        }
+    }
+
+    /// A control connection with the peer's hello.
+    fn checkout(&self, link: &PeerLink) -> anyhow::Result<(Conn, Arc<PeerInfo>)> {
+        let mut conn = {
+            let mut g = link.conns.lock();
+            loop {
+                if let Some(c) = g.idle.pop() {
+                    break Some(c);
+                }
+                if g.open < self.cfg.conns_per_peer.max(1) {
+                    g.open += 1;
+                    break None;
+                }
+                if self.stop.load(Ordering::Acquire) {
+                    anyhow::bail!("shutting down");
+                }
+                link.returned.wait_for(&mut g, Duration::from_millis(100));
+            }
+        };
+        if conn.is_none() {
+            match Conn::open(&link.addr, &self.cfg.node, &format!("{}/pull", self.cfg.node), Duration::from_secs(2), Duration::from_secs(5)) {
+                Ok(c) => conn = Some(c),
+                Err(e) => {
+                    link.discard();
+                    return Err(e);
+                }
+            }
+        }
+        let mut conn = conn.unwrap();
+        if let Some(info) = link.info() {
+            return Ok((conn, info));
+        }
+        match self.hello(&mut conn) {
+            Ok(info) => {
+                let info = Arc::new(info);
+                let mut slot = link.info.lock();
+                let info = slot.get_or_insert(info).clone();
+                Ok((conn, info))
+            }
+            Err(e) => {
+                link.discard();
+                Err(e)
+            }
+        }
+    }
+
+    fn hello(&self, conn: &mut Conn) -> anyhow::Result<PeerInfo> {
+        let reply = match conn.call(&DaemonRequest::NetHello(NetHello { node: self.cfg.node.clone(), rails: self.rails.len() as u32 }))? {
+            DaemonResponse::NetHello(r) => r,
+            DaemonResponse::Error(e) => anyhow::bail!("net_hello refused: {e}"),
+            r => anyhow::bail!("net_hello answered with {}", kind(&r)),
+        };
+        let mut remote = vec![None; self.rails.len()];
+        for (r, md) in reply.rails.iter().enumerate().take(self.rails.len()) {
+            let rail = self.rails.get(r).unwrap();
+            match rail.backend.connect(&md.metadata) {
+                Ok(id) => remote[r] = Some(id),
+                Err(e) => warn!(peer = reply.node, rail = rail.device(), remote = md.device, error = %format!("{e:#}"), "cannot load the peer's rail metadata; rail unused for this peer"),
+            }
+        }
+        info!(peer = reply.node, rails = remote.iter().filter(|r| r.is_some()).count(), epoch = %reply.epoch, "connected to peer");
+        Ok(PeerInfo { epoch: reply.epoch, classes: reply.classes.into_iter().map(|c| (c.class, c)).collect(), remote, rails: self.rails.clone() })
+    }
+
+    /// Runs the job's transfer; returns each block's fate and the acquire,
+    /// RDMA and release durations in ms.
+    fn execute(&self, link: &PeerLink, job: &PullJob) -> (Vec<Block>, (f64, f64, f64)) {
+        let n = job.fills.len();
+        let mut trace = (0.0, 0.0, 0.0);
+        if !self.health.usable(&link.addr) {
+            return (vec![Block::Failed(Scope::Peer); n], trace);
+        }
+        let (mut conn, info) = match self.checkout(link) {
+            Ok(x) => x,
+            Err(e) => {
+                self.peer_failed(link, "connect", &e);
+                return (vec![Block::Failed(Scope::Peer); n], trace);
+            }
+        };
+        let rails = link.usable_rails(&info, &self.rails);
+        if rails.is_empty() {
+            link.checkin(conn);
+            return (vec![Block::Failed(Scope::Rail); n], trace);
+        }
+        let lease = LeaseId(self.next_lease.fetch_add(1, Ordering::Relaxed));
+        let keys = KeyList::new(job.fills.iter().map(|f| f.key).collect());
+        let t0 = Instant::now();
+        let grant = match conn.call(&DaemonRequest::PeerAcquire(PeerAcquire { lease, keys, ttl_ms: self.cfg.lease_ttl_ms })) {
+            Ok(DaemonResponse::PeerGrant(g)) if g.lease == lease => g,
+            Ok(DaemonResponse::Error(e)) => {
+                debug!(peer = link.addr, error = %e, "peer refused a read lease");
+                link.checkin(conn);
+                return (vec![Block::Failed(Scope::Run); n], trace);
+            }
+            Ok(other) => {
+                link.discard();
+                self.peer_failed(link, "acquire", &anyhow::anyhow!("unexpected {} reply", kind(&other)));
+                return (vec![Block::Failed(Scope::Peer); n], trace);
+            }
+            Err(e) => {
+                link.discard();
+                self.peer_failed(link, "acquire", &e);
+                return (vec![Block::Failed(Scope::Peer); n], trace);
+            }
+        };
+        let t1 = Instant::now();
+        trace.0 = ms(t0, t1);
+        let mut blocks = vec![Block::Failed(Scope::Run); n];
+        let mut ops = Vec::new();
+        if grant.epoch == info.epoch {
+            for (i, s) in grant.slots.iter().take(n).enumerate() {
+                let Some(remote) = info.remote_addr(s, job.slot_bytes) else { break };
+                ops.push(ReadOp { remote, local: self.local.slot_ptr(job.fills[i].slot) as u64, len: job.slot_bytes });
+            }
+        } else {
+            // The peer restarted since its hello: its geometry is stale.
+            link.info.lock().take();
+        }
+        // Reads must end well inside the lease, leaving time to re-read a
+        // failed rail's blocks and to release.
+        let ttl = Duration::from_millis(self.cfg.lease_ttl_ms as u64);
+        let deadlines = [t1 + ttl / 2, t1 + ttl * 3 / 4];
+        let reads = if ops.is_empty() { Vec::new() } else { self.read_striped(link, &info, rails, &ops, deadlines) };
+        let t2 = Instant::now();
+        trace.1 = ms(t1, t2);
+        let read_ok = reads.iter().filter(|r| **r == ReadState::Ok).count() as u64;
+        let read_bytes = read_ok * job.slot_bytes;
+        self.counters.pull_bytes.fetch_add(read_bytes, Ordering::Relaxed);
+        link.bytes.fetch_add(read_bytes, Ordering::Relaxed);
+        let rdma_ms = ms(t1, t2).max(0.001);
+        if read_bytes > 0 {
+            let sample = (read_bytes as f64 / rdma_ms) as u64;
+            let old = self.bytes_per_ms.load(Ordering::Relaxed);
+            self.bytes_per_ms.store((old / 5 * 4 + sample / 5).max(1), Ordering::Relaxed);
+        }
+        let intact = if grant.slots.is_empty() {
+            link.checkin(conn);
+            false
+        } else {
+            match conn.call(&DaemonRequest::PeerRelease(PeerRelease { lease, read_bytes })) {
+                Ok(DaemonResponse::PeerReleased(r)) => {
+                    link.checkin(conn);
+                    self.health.success(&link.addr);
+                    r.intact
+                }
+                Ok(DaemonResponse::Error(e)) => {
+                    debug!(peer = link.addr, error = %e, "peer release refused");
+                    link.checkin(conn);
+                    false
+                }
+                Ok(other) => {
+                    link.discard();
+                    self.peer_failed(link, "release", &anyhow::anyhow!("unexpected {} reply", kind(&other)));
+                    false
+                }
+                Err(e) => {
+                    link.discard();
+                    self.peer_failed(link, "release", &e);
+                    false
+                }
+            }
+        };
+        trace.2 = ms(t2, Instant::now());
+        for (i, r) in reads.iter().enumerate() {
+            blocks[i] = match r {
+                ReadState::Poisoned => Block::Quarantined,
+                ReadState::Failed => Block::Failed(Scope::Rail),
+                ReadState::Ok if !intact => Block::Failed(Scope::Run),
+                ReadState::Ok => match self.local.verify_slot(job.fills[i].slot, job.fills[i].key) {
+                    Some(parent) => Block::Done(parent),
+                    None => Block::Failed(Scope::Key),
+                },
+            };
+        }
+        (blocks, trace)
+    }
+
+    /// Reads `ops` striped round-robin over `rails` by `deadlines[0]`;
+    /// blocks of a rail that fails are read again once over the rails still
+    /// working, by `deadlines[1]`.
+    fn read_striped(&self, link: &PeerLink, info: &PeerInfo, mut rails: Vec<usize>, ops: &[ReadOp], deadlines: [Instant; 2]) -> Vec<ReadState> {
+        let mut state = vec![ReadState::Failed; ops.len()];
+        let mut pending: Vec<usize> = (0..ops.len()).collect();
+        for deadline in deadlines {
+            if pending.is_empty() || rails.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            let mut per: Vec<Vec<usize>> = vec![Vec::new(); rails.len()];
+            for (k, &i) in pending.iter().enumerate() {
+                per[k % rails.len()].push(i);
+            }
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let mut submitted = 0;
+            for (slot, ids) in per.iter().enumerate() {
+                if ids.is_empty() {
+                    continue;
+                }
+                let r = rails[slot];
+                let remote = info.remote[r].clone().expect("usable rails are paired");
+                self.rails.submit(r, RailJob { remote, ops: ids.iter().map(|&i| ops[i]).collect(), deadline, done: tx.clone(), tag: slot });
+                submitted += 1;
+            }
+            drop(tx);
+            let mut failed = Vec::new();
+            let mut retry = Vec::new();
+            for _ in 0..submitted {
+                let Ok((slot, result)) = rx.recv() else { break };
+                let r = rails[slot];
+                match result {
+                    RailResult::Done => {
+                        link.rail_ok(r);
+                        for &i in &per[slot] {
+                            state[i] = ReadState::Ok;
+                        }
+                    }
+                    RailResult::Failed(e) => {
+                        link.rail_failed(r, self.rails.get(r).map_or("?", |x| x.device()), self.cfg.rail_backoff_ms, &e);
+                        self.counters.failure(Scope::Rail, 1);
+                        failed.push(r);
+                        retry.extend_from_slice(&per[slot]);
+                    }
+                    RailResult::Poisoned(e) => {
+                        link.rail_failed(r, self.rails.get(r).map_or("?", |x| x.device()), self.cfg.rail_backoff_ms, &e);
+                        self.counters.failure(Scope::Rail, 1);
+                        failed.push(r);
+                        for &i in &per[slot] {
+                            state[i] = ReadState::Poisoned;
+                        }
+                    }
+                }
+            }
+            rails.retain(|r| !failed.contains(r));
+            retry.sort_unstable();
+            pending = retry;
+        }
+        state
+    }
+}
+
+fn ms(a: Instant, b: Instant) -> f64 {
+    b.saturating_duration_since(a).as_secs_f64() * 1e3
+}

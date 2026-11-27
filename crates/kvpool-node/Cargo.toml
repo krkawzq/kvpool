@@ -10,11 +10,18 @@ license.workspace = true
 name = "kvpool-node"
 path = "src/main.rs"
 
+# RDMA read throughput between two hosts' rails (or one host's, `loop`).
+[[bin]]
+name = "kvpool-rdma-bench"
+path = "src/bin/kvpool-rdma-bench.rs"
+required-features = ["nixl"]
+
 [features]
 default = []
-# Links NIXL (libnixl_capi from NIXL_LIB_DIR) for RDMA rails. Without it the
-# network plane has no rails and peer pulls answer `unsupported`, which keeps
-# `cargo check` and CPU-only tests free of the NIXL wheel.
+# Links NIXL (libnixl_capi from NIXL_LIB_DIR, see build.rs) for RDMA rails.
+# Without it only the in-process `loopback` rails exist (tests), so a daemon
+# configured with UCX rails fails to start and one without rails answers
+# pulls with `unsupported`; `cargo check` and CPU-only tests need no NIXL.
 nixl = []
 
 [dependencies]

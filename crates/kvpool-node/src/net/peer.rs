@@ -1,3 +1,164 @@
-//! Peer request handlers (package C2): `net_hello`, `peer_acquire` (index
-//! lease with TTL for the peer's session), `peer_release` (reports whether
-//! the lease was intact).
+//! Peer request handlers (package C2), the source side of a pull:
+//! `net_hello` (rail metadata and the registered geometry of every slot
+//! class), `peer_acquire` (an index lease held by the peer's session, with
+//! a TTL, over the leading host-ready keys) and `peer_release` (reports
+//! whether the lease was still intact).
+//!
+//! Leases are pinned in the index under the peer connection's session, so
+//! a closed connection releases them with the session. A puller that stops
+//! talking is covered by the TTL: the maintenance sweep releases expired
+//! leases itself, and a late `peer_release` of such a lease answers
+//! `intact = false`.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use kvpool_core::{ClassId, IndexError, LeaseId, NowMs, SessionId};
+use kvpool_proto::peer::{NetHello, NetHelloReply, PeerAcquire, PeerClass, PeerGrant, PeerRelease, PeerReleased, PeerSlot, RailInfo, RemoteSegment};
+use kvpool_proto::{DaemonRequest, DaemonResponse, WireError};
+
+use super::stats::NetCounters;
+use crate::iface::LocalPool;
+
+/// Expired leases are remembered this long, so their late release still
+/// answers `intact = false` rather than `gone`.
+const TOMBSTONE_MS: NowMs = 60_000;
+
+struct Granted {
+    bytes: u64,
+    expires_at: NowMs,
+    /// Released by the sweep after its TTL passed.
+    expired_at: Option<NowMs>,
+}
+
+pub(crate) struct Source {
+    local: Arc<dyn LocalPool>,
+    rails: Vec<RailInfo>,
+    classes: Vec<PeerClass>,
+    slot_bytes: HashMap<ClassId, u64>,
+    max_ttl_ms: u32,
+    leases: Mutex<HashMap<(SessionId, LeaseId), Granted>>,
+    counters: Arc<NetCounters>,
+}
+
+impl Source {
+    pub fn new(local: Arc<dyn LocalPool>, rails: Vec<RailInfo>, counters: Arc<NetCounters>, max_ttl_ms: u32) -> Source {
+        let mut by_class: HashMap<ClassId, Vec<RemoteSegment>> = HashMap::new();
+        for s in local.host_segments() {
+            by_class.entry(s.class).or_default().push(RemoteSegment { numa: s.numa, first_slot: s.first_slot, nslots: s.nslots, addr: s.base as u64, len: s.len as u64 });
+        }
+        let mut classes: Vec<PeerClass> = by_class
+            .into_iter()
+            .filter_map(|(class, mut segments)| {
+                let (slot_bytes, data_bytes) = local.class_geometry(class)?;
+                segments.sort_by_key(|s| s.first_slot);
+                let nslots = segments.iter().map(|s| s.first_slot + s.nslots).max().unwrap_or(0);
+                Some(PeerClass { class, slot_bytes, data_bytes, nslots, segments })
+            })
+            .collect();
+        classes.sort_by_key(|c| c.class);
+        let slot_bytes = classes.iter().map(|c| (c.class, c.slot_bytes)).collect();
+        Source { local, rails, classes, slot_bytes, max_ttl_ms: max_ttl_ms.max(1), leases: Mutex::new(HashMap::new()), counters }
+    }
+
+    pub fn handle(&self, session: SessionId, req: DaemonRequest) -> DaemonResponse {
+        let r = match req {
+            DaemonRequest::NetHello(h) => Ok(self.net_hello(h)),
+            DaemonRequest::PeerAcquire(a) => self.acquire(session, a),
+            DaemonRequest::PeerRelease(r) => self.release(session, r),
+            _ => Err(WireError::bad_request("not a peer request")),
+        };
+        r.unwrap_or_else(DaemonResponse::Error)
+    }
+
+    fn net_hello(&self, h: NetHello) -> DaemonResponse {
+        let n = (h.rails as usize).min(self.rails.len());
+        DaemonResponse::NetHello(NetHelloReply { node: self.local.node_name().to_string(), epoch: self.local.epoch(), rails: self.rails[..n].to_vec(), classes: self.classes.clone() })
+    }
+
+    fn acquire(&self, session: SessionId, a: PeerAcquire) -> Result<DaemonResponse, WireError> {
+        if self.rails.is_empty() {
+            return Err(WireError::Unsupported { what: "RDMA rails".into() });
+        }
+        if a.ttl_ms == 0 {
+            return Err(WireError::bad_request("ttl_ms must be positive"));
+        }
+        let ttl_ms = a.ttl_ms.min(self.max_ttl_ms);
+        let index = self.local.index();
+        let now = self.local.now_ms();
+        let grant = index.acquire(session, a.lease, a.keys.as_slice(), ttl_ms, now)?;
+        let ready = grant.ready.len();
+        if grant.pinned() as usize > ready {
+            // Only host-ready blocks can be read; unpin the filling tail.
+            index.release(session, a.lease, ready as u32, now)?;
+        }
+        let mut bytes = 0;
+        let slots: Vec<PeerSlot> = grant
+            .ready
+            .iter()
+            .map(|s| {
+                bytes += self.slot_bytes.get(&s.class).copied().unwrap_or(0);
+                PeerSlot { class: s.class, slot: s.slot, generation: s.generation }
+            })
+            .collect();
+        if !slots.is_empty() {
+            self.counters.granted_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.leases.lock().insert((session, a.lease), Granted { bytes, expires_at: grant.expires_at, expired_at: None });
+        }
+        Ok(DaemonResponse::PeerGrant(PeerGrant { lease: a.lease, epoch: self.local.epoch(), slots, ttl_ms }))
+    }
+
+    fn release(&self, session: SessionId, r: PeerRelease) -> Result<DaemonResponse, WireError> {
+        let record = self.leases.lock().remove(&(session, r.lease));
+        let now = self.local.now_ms();
+        // A puller cannot have read more than it was granted.
+        let read = r.read_bytes.min(record.as_ref().map_or(0, |g| g.bytes));
+        let intact = match (record, self.local.index().release(session, r.lease, 0, now)) {
+            (_, Ok(())) => true,
+            (_, Err(IndexError::Expired)) => false,
+            (Some(_), Err(IndexError::Gone)) => false,
+            (None, Err(IndexError::Gone)) => return Err(WireError::Gone),
+            (_, Err(e)) => return Err(e.into()),
+        };
+        self.counters.read_bytes.fetch_add(read, Ordering::Relaxed);
+        Ok(DaemonResponse::PeerReleased(PeerReleased { intact }))
+    }
+
+    /// Releases leases whose TTL passed and forgets old tombstones.
+    pub fn sweep(&self) {
+        let now = self.local.now_ms();
+        let expired: Vec<(SessionId, LeaseId)> = {
+            let mut leases = self.leases.lock();
+            leases.retain(|_, g| g.expired_at.is_none_or(|t| now < t + TOMBSTONE_MS));
+            leases
+                .iter_mut()
+                .filter(|(_, g)| g.expired_at.is_none() && g.expires_at <= now)
+                .map(|(id, g)| {
+                    g.expired_at = Some(now);
+                    *id
+                })
+                .collect()
+        };
+        let index = self.local.index();
+        for (session, lease) in expired {
+            let _ = index.release(session, lease, 0, now);
+        }
+    }
+
+    pub fn close_session(&self, session: SessionId) {
+        self.leases.lock().retain(|(s, _), _| *s != session);
+    }
+
+    /// Leases currently granted (not expired).
+    pub fn live_leases(&self) -> usize {
+        self.leases.lock().values().filter(|g| g.expired_at.is_none()).count()
+    }
+
+    #[cfg(test)]
+    pub fn granted(&self, session: SessionId, lease: LeaseId) -> Option<u64> {
+        self.leases.lock().get(&(session, lease)).map(|g| g.bytes)
+    }
+}
