@@ -101,6 +101,20 @@ fn duration_ms(ms: f64, what: &str) -> PyResult<Duration> {
     Ok(Duration::from_secs_f64(ms / 1000.0))
 }
 
+/// Token ids given as a sequence of ints or as bytes of little-endian
+/// 32-bit ids (an `array("i")` buffer): a long prompt converts in one copy
+/// instead of one Python int per token.
+fn tokens_of(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u32>> {
+    if let Ok(b) = obj.cast::<PyBytes>() {
+        let raw = b.as_bytes();
+        if raw.len() % 4 != 0 {
+            return Err(PyValueError::new_err(format!("token bytes must hold 4 bytes per token, got {}", raw.len())));
+        }
+        return Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+    }
+    obj.extract()
+}
+
 fn opt_duration_ms(ms: Option<f64>, what: &str) -> PyResult<Option<Duration>> {
     ms.map(|m| duration_ms(m, what)).transpose()
 }
@@ -160,12 +174,13 @@ fn namespace(fingerprint: u64, group_id: u32, tenant: Vec<u8>, adapter: Option<V
 fn chain_keys<'py>(
     py: Python<'py>,
     ns: u64,
-    tokens: Vec<u32>,
+    tokens: &Bound<'py, PyAny>,
     block_tokens: u32,
     extras: Vec<(u32, Vec<u8>)>,
     parent: Vec<u8>,
     first_block: u32,
 ) -> PyResult<Bound<'py, PyBytes>> {
+    let tokens = tokens_of(tokens)?;
     let parent = parse_parent(&parent)?;
     let extras = parse_extras(extras)?;
     let keys = py.detach(|| key::extend_keys(Namespace(ns), parent, first_block, &tokens, block_tokens, &extras)).map_err(key_err)?;
@@ -222,7 +237,8 @@ impl KeyChain {
     }
 
     #[pyo3(signature = (tokens, extras = Vec::new()))]
-    fn extend<'py>(&mut self, py: Python<'py>, tokens: Vec<u32>, extras: Vec<(u32, Vec<u8>)>) -> PyResult<Bound<'py, PyBytes>> {
+    fn extend<'py>(&mut self, py: Python<'py>, tokens: &Bound<'py, PyAny>, extras: Vec<(u32, Vec<u8>)>) -> PyResult<Bound<'py, PyBytes>> {
+        let tokens = tokens_of(tokens)?;
         let extras = parse_extras(extras)?;
         let keys = self.inner.extend(&tokens, &extras).map_err(key_err)?;
         Ok(key_bytes(py, &keys))
@@ -427,11 +443,12 @@ impl Schema {
         &self,
         py: Python<'py>,
         group: u32,
-        tokens: Vec<u32>,
+        tokens: &Bound<'py, PyAny>,
         tenant: Vec<u8>,
         adapter: Option<Vec<u8>>,
         extras: Vec<(u32, Vec<u8>)>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let tokens = tokens_of(tokens)?;
         let extras = parse_extras(extras)?;
         let schema = &self.inner;
         let keys = py.detach(|| kvpool_sdk::keys::request_keys(schema, group, &tenant, adapter.as_deref(), &tokens, &extras)).map_err(schema_err)?;

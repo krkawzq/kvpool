@@ -35,6 +35,9 @@ Status = Literal[
 ]
 Extras = Sequence[tuple[int, bytes]]
 """Per-block extra hashes: ``(absolute block index, 16-byte hash)``, sorted by block."""
+Tokens = Sequence[int] | bytes
+"""Token ids: ints, or bytes of little-endian 32-bit ids (e.g. ``array("i").tobytes()``),
+which convert in one copy."""
 
 class KvpoolError(Exception):
     code: int
@@ -109,7 +112,7 @@ class Schema:
     def keys(
         self,
         group: int,
-        tokens: Sequence[int],
+        tokens: Tokens,
         tenant: bytes = b"",
         adapter: bytes | None = None,
         extras: Extras = (),
@@ -122,7 +125,7 @@ class Schema:
 def namespace(fingerprint: int, group_id: int, tenant: bytes = b"", adapter: bytes | None = None) -> int: ...
 def chain_keys(
     ns: int,
-    tokens: Sequence[int],
+    tokens: Tokens,
     block_tokens: int,
     extras: Extras = (),
     parent: bytes = b"",
@@ -157,7 +160,7 @@ class KeyChain:
     def parent(self) -> bytes: ...
     @property
     def blocks(self) -> int: ...
-    def extend(self, tokens: Sequence[int], extras: Extras = ()) -> bytes: ...
+    def extend(self, tokens: Tokens, extras: Extras = ()) -> bytes: ...
 
 # ---- records ----------------------------------------------------------------
 

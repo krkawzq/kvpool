@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import select
 import time
+from array import array
 from itertools import groupby
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -238,7 +239,10 @@ class KvPoolManager(OffloadingManager):
     def _ensure_keys(self, r: _Req, g: int, blocks: int) -> int:
         assert r.keys is not None
         request = r.request
-        tokens = getattr(request, "all_token_ids", None) if request is not None else None
+        # vLLM's int32 token buffer when it exposes one, else the id list.
+        tokens = getattr(request, "prefill_token_ids", None) if request is not None else None
+        if not isinstance(tokens, array):
+            tokens = getattr(request, "all_token_ids", None) if request is not None else None
         if tokens is None:
             return r.keys.count(g)
         return r.keys.extend(g, tokens, blocks)
@@ -578,8 +582,12 @@ class KvPoolManager(OffloadingManager):
             items = [(k, i) for k, i in items if i < n]
             if not items:
                 continue
-            blob = b"".join(r.keys.key(g, i) for _, i in items)
-            parents = b"".join(r.keys.parent(g, i) for _, i in items)
+            a, b = items[0][1], items[-1][1] + 1
+            if b - a == len(items) and all(i == a + k for k, (_, i) in enumerate(items)):
+                blob, parents = r.keys.keys(g, a, b), r.keys.parents(g, a, b)
+            else:
+                blob = b"".join(r.keys.key(g, i) for _, i in items)
+                parents = b"".join(r.keys.parent(g, i) for _, i in items)
             self._counters["reserves"] += 1
             res = self._session.reserve(g, blob, parents, self._settings.reservation_ttl_ms, deadline_ms=self._settings.deadline_ms)
             self._dirty = False

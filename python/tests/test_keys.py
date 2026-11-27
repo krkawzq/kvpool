@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from array import array
+
 import pytest
 
 import kvpool
@@ -49,6 +51,12 @@ def test_schema_keys_follow_the_chain_rule(schema: kvpool.Schema) -> None:
     chain = kvpool.KeyChain(ns, 64)
     assert chain.extend(tokens[:128]) + chain.extend(tokens[128:192]) == keys
     assert chain.blocks == 3 and chain.parent == keys[-16:]
+    # The same ids as little-endian 32-bit bytes.
+    packed = array("i", tokens).tobytes()
+    assert schema.keys(8, packed, b"t") == keys == kvpool.chain_keys(ns, packed, 64)
+    assert kvpool.KeyChain(ns, 64).extend(packed[: 192 * 4]) == keys
+    with pytest.raises(ValueError):
+        kvpool.chain_keys(ns, packed[:7], 64)
     extra = kvpool.combine_extra([b"image-1"])
     assert schema.keys(8, tokens, b"t", extras=[(1, extra)])[:16] == keys[:16]
     assert schema.keys(8, tokens, b"t", extras=[(1, extra)])[16:32] != keys[16:32]

@@ -20,6 +20,7 @@ hash, are not pooled: their token ids do not determine their KV.
 
 from __future__ import annotations
 
+from array import array
 from collections.abc import Sequence
 from typing import Any
 
@@ -117,9 +118,15 @@ class RequestKeys:
         if chain is None:
             chain = self._chains[group] = kvpool.KeyChain(self._namespaces[group], bt)
             self._keys[group] = bytearray()
-        new = tokens[have * bt : end * bt]
+        new: bytes | list[int]
+        if isinstance(tokens, array) and tokens.itemsize == 4:
+            # vLLM keeps token ids in an int32 array: hand over its bytes.
+            new = memoryview(tokens)[have * bt : end * bt].tobytes()
+        else:
+            got = tokens[have * bt : end * bt]
+            new = got if isinstance(got, list) else list(got)
         extras = [(b, h) for b, h in self._extras.get(group, ()) if have <= b < end]
-        self._keys[group] += chain.extend(new if isinstance(new, list) else list(new), extras)
+        self._keys[group] += chain.extend(new, extras)
         return self.count(group)
 
     def keys(self, group: int, start: int, end: int) -> bytes:
@@ -130,3 +137,9 @@ class RequestKeys:
 
     def parent(self, group: int, index: int) -> bytes:
         return NO_PARENT if index == 0 else self.key(group, index - 1)
+
+    def parents(self, group: int, start: int, end: int) -> bytes:
+        """Parents of keys ``[start, end)``."""
+        if start == 0:
+            return NO_PARENT + self.keys(group, 0, end - 1) if end > 0 else b""
+        return self.keys(group, start - 1, end - 1)

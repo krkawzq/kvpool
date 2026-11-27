@@ -14,6 +14,7 @@ whose schema is the DeepSeek-V4.1 one of the tests (group 8, 64 tokens).
 from __future__ import annotations
 
 import argparse
+from array import array
 import json
 import os
 import subprocess
@@ -109,7 +110,9 @@ def main() -> None:
         keys = sch.keys(GROUP, toks)
         if proc is not None:
             fake_cmd(proc, "put " + keys.hex())
-        ctx = Ctx(f"r{rnd}", Request(all_token_ids=toks, cache_salt=None, lora_request=None, mm_features=None, prompt_embeds=None))
+        # vLLM keeps a request's token ids in an int32 array.
+        req = Request(all_token_ids=toks, prefill_token_ids=array("i", toks), cache_salt=None, lora_request=None, mm_features=None, prompt_embeds=None)
+        ctx = Ctx(f"r{rnd}", req)
         okeys: list[OffloadKey] = []
         for i in range(blocks):
             k = make_offload_key(f"r{rnd}:{i}".encode(), GROUP)

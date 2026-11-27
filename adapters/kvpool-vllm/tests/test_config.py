@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -127,6 +128,12 @@ def test_request_keys_follow_the_schema_rule() -> None:
     assert keys.extend(GROUP, toks, 5) == 5
     assert keys.keys(GROUP, 0, 5) == schema.keys(GROUP, toks, tenant)
     assert keys.parent(GROUP, 0) == bytes(16) and keys.parent(GROUP, 3) == keys.key(GROUP, 2)
+    assert keys.parents(GROUP, 0, 3) == b"".join(keys.parent(GROUP, i) for i in range(3))
+    assert keys.parents(GROUP, 2, 5) == keys.keys(GROUP, 1, 4)
+    # vLLM's int32 token buffer gives the same keys.
+    packed = RequestKeys(schema, {GROUP: BLOCK_TOKENS}, tenant, adapter)
+    assert packed.extend(GROUP, array("i", toks[: 3 * BLOCK_TOKENS]), 2) == 2
+    assert packed.extend(GROUP, array("i", toks), 5) == 5 and packed.keys(GROUP, 0, 5) == keys.keys(GROUP, 0, 5)
     lora = SimpleNamespace(lora_name="ad", lora_path="/p")
     assert request_identity(SimpleNamespace(cache_salt=None, lora_request=lora)) == (b"", b"ad\0/p")
     no_hash = SimpleNamespace(mm_position=SimpleNamespace(offset=0, length=4), mm_hash=None)
