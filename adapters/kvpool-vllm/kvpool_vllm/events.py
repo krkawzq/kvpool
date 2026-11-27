@@ -7,9 +7,11 @@ derived from its parent's pool key and its tokens. A bounded map from (group,
 vLLM block hash) to pool key holds what is resident; it answers removals and
 is the snapshot sent after registration and on ``gpu_resync_requested``.
 
-Blocks whose KV depends on more than token ids and the cache salt (LoRA,
-multimodal items, prompt embeddings), partial blocks and blocks of unpooled
-groups are not reported, nor are their descendants.
+Multimodal blocks carry their items as ``(mm hash, offset in block)`` in the
+event's extra keys; they become the block's extra by the rule the frontend
+uses (``keys.block_extras``), so the reported keys match routed keys. Blocks
+whose KV depends on more (LoRA, prompt embeddings), partial blocks and blocks
+of unpooled groups are not reported, nor are their descendants.
 """
 
 from __future__ import annotations
@@ -69,10 +71,7 @@ class GpuEventTranslator:
 
     def snapshot(self) -> list[kvpool.GpuEvent]:
         """Replaces every queued event with one snapshot per pooled group."""
-        snapshot = getattr(kvpool.GpuEvent, "snapshot", None)
-        if snapshot is None:
-            raise RuntimeError("this kvpool build has no GpuEvent.snapshot")
-        self._pending = [snapshot(g, self.resident(g)) for g in self._block_tokens]
+        self._pending = [kvpool.GpuEvent.snapshot(g, self.resident(g)) for g in self._block_tokens]
         return list(self._pending)
 
     def resident(self, group: int) -> bytes:
@@ -80,23 +79,31 @@ class GpuEventTranslator:
         keys = dict.fromkeys(e.key for (g, _), e in self._map.items() if g == group)
         return b"".join(keys)
 
-    def _namespace(self, group: int, extra: Sequence[Any] | None, lora: Any) -> int | None:
-        """Namespace of a chain from its first block's event extra keys, or
-        None when the chain is not pooled. The untagged extra keys are, in
-        order: LoRA name, ``(mm id, offset)`` pairs, cache salt, prompt
-        embedding digests."""
-        if lora is not None:
-            return None
-        salt = b""
-        for item in extra or ():
-            if isinstance(item, str) and not salt:
-                salt = item.encode()
-            else:
-                return None
+    def _salt(self, group: int, salt: bytes) -> int:
         cached = self._ns_cache.get((group, salt))
         if cached is None:
             cached = self._ns_cache[(group, salt)] = self._schema.namespace(group, salt)
         return cached
+
+    @staticmethod
+    def _split(extra: Sequence[Any] | None, first: bool) -> tuple[bytes | None, bytes] | None:
+        """(block extra, cache salt) of one block's untagged event extra keys,
+        or None when the block is not pooled. The keys are, in order: LoRA
+        name, ``(mm id, offset)`` pairs, cache salt (a chain's first block
+        only), prompt embedding digests. Without LoRA the mm id is the item's
+        ``mm_hash``."""
+        parts: list[bytes] = []
+        others = []
+        for item in extra or ():
+            if isinstance(item, tuple) and len(item) == 2 and not others:
+                ident, offset = item
+                parts += [str(ident).encode(), int(offset).to_bytes(8, "little", signed=True)]
+            else:
+                others.append(item)
+        if others and not (first and len(others) == 1 and isinstance(others[0], str)):
+            return None
+        salt = others[0].encode() if others else b""
+        return (kvpool.combine_extra(parts) if parts else None), salt
 
     def _stored(self, ev: Any) -> None:
         g = ev.group_idx
@@ -107,31 +114,37 @@ class GpuEventTranslator:
             return
         if getattr(ev, "medium", None) not in (None, "GPU"):
             return
+        if ev.lora_name is not None:
+            self.skipped += len(hashes)
+            return
+        root = ev.parent_block_hash is None
         extras = ev.extra_keys or [None] * len(hashes)
-        if ev.parent_block_hash is None:
-            ns = self._namespace(g, extras[0], ev.lora_name)
+        if root:
             parent = NO_PARENT
-            if ns is None:
-                self.skipped += len(hashes)
-                return
+            ns = None
         else:
             pe = self._map.get((g, _hash_id(ev.parent_block_hash)))
             if pe is None:
                 self.skipped += len(hashes)
                 return
             ns, parent = pe.ns, pe.key
-            if ev.lora_name is not None:
-                self.skipped += len(hashes)
-                return
-        # Blocks after the chain's first carry extra keys only for inputs
-        # beyond token ids; the run stops at the first such block.
+        # The run stops at the first block that cannot be keyed.
+        block_extras: list[tuple[int, bytes]] = []
         n = len(hashes)
-        for i in range(0 if ev.parent_block_hash is not None else 1, len(hashes)):
-            if extras[i]:
+        for i in range(len(hashes)):
+            split = self._split(extras[i], root and i == 0)
+            if split is None or (split[1] and not (root and i == 0)):
                 n = i
                 break
-        if n:
-            keys = kvpool.chain_keys(ns, list(ev.token_ids[: n * bt]), bt, parent=b"" if parent == NO_PARENT else parent)
+            extra, salt = split
+            if root and i == 0:
+                ns = self._salt(g, salt)
+            if extra is not None:
+                block_extras.append((i, extra))
+        if n and ns is not None:
+            keys = kvpool.chain_keys(
+                ns, list(ev.token_ids[: n * bt]), bt, extras=block_extras, parent=b"" if parent == NO_PARENT else parent
+            )
             evicted: dict[int, bytearray] = {}
             for i in range(n):
                 self._put((g, _hash_id(hashes[i])), _Entry(keys[i * KEY_BYTES : (i + 1) * KEY_BYTES], ns), evicted)
@@ -139,6 +152,8 @@ class GpuEventTranslator:
             # Keep the router's view a subset of the resident set.
             for eg, ek in evicted.items():
                 self._pending.append(kvpool.GpuEvent.removed(eg, bytes(ek)))
+        else:
+            n = 0
         self.skipped += len(hashes) - n
 
     def _put(self, ident: tuple[int, Any], entry: _Entry, evicted: dict[int, bytearray]) -> None:

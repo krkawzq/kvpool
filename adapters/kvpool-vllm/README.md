@@ -23,10 +23,11 @@
 |---|---|
 | `KvPoolSpec` | 校验/推导 `Schema`；worker 侧由 `CanonicalKVCaches` 生成 `KvLayout`（每组张量 base/num_blocks/block_stride/page_bytes，`blocks_per_slot = blocks_per_chunk`）；`shards_replicated_stores` 让每个 TP rank 都提交 store |
 | `lookup` | 每个请求、每组首次 lookup 发一次 batch：`query(prefetch)` + `acquire(notify)`；lease 跨步保留（TTL，过 1/3 TTL 时 `extend`），pending 从本地 lease 状态回答 `HIT_PENDING`，不再往返（B20/B22）；miss 在 `kvpool_miss_recheck_ms` 内不重问；不足 `min_useful_hit_tokens` 由 SDK 跳过（B21） |
-| `prepare_load` / `complete_load` | 交出 lease 的槽位（附 epoch），释放尾部；完成后 `release`；lease 已丢失时返回 `valid=False`，worker 让该 job 失败 → vLLM 重算 |
+| `prepare_load` / `complete_load` | 交出 lease 的槽位（附 epoch），释放尾部；完成后 `release`；准备时 lease 已丢失则 `valid=False`，worker 让该 job 失败；完成时若 lease 在读取期间丢失（会话断开/Gone、TTL 过期、epoch 变化、截断到该块之前），`complete_load` 返回这些 key，vLLM 把加载判为失败并重算整个请求 |
 | `prepare_store` / `complete_store` | 每组一次 `reserve`；一个 reservation 的全部 key 完成后 `commit(ok, failed)` |
 | `on_gpu_prefix_hit`（vllm-wzq 新 hook） | 延迟批量 `touch`（B8） |
-| `on_gpu_kv_events`（vllm-wzq 新 hook） | BlockPool 事件按 kvpool 链规则转成 `GpuEvent.stored/removed/cleared`；有界映射（vLLM 块哈希 → pool key）；注册后与 `gpu_resync_requested` 时发每组 `snapshot` |
+| `on_gpu_kv_events`（vllm-wzq 新 hook） | BlockPool 事件按 kvpool 链规则（含与 frontend 一致的多模态 extras）转成 `GpuEvent.stored/removed/cleared`；有界映射（vLLM 块哈希 → pool key）；注册后与 `gpu_resync_requested` 时发每组 `snapshot` |
+| `get_backend_stats` / `on_worker_stats`（vllm-wzq 新 hook） | 各 rank `TransferEngine.stats()` 的累计 h2d/d2h 字节、busy、job、失败数经 worker 元数据带回 scheduler；LoadReport 填字节之和与最忙 rank 的 busy |
 | `on_schedule_end` | 释放已调度请求未用的 lease；`LoadReport` + GPU 事件 `report`；`flush()` 一次 |
 | `has_pending_work` | 仅当有待 flush 的延迟操作、待发事件或 `wakeup_fd` 可读 |
 | `OffloadingWorker` | `TransferEngine.load/store/stage/scatter/poll/wait`，`after_stream` = vLLM 计算流；从 `DevicePointers` 反推 GPU 块号 |

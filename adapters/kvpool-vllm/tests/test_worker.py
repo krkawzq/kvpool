@@ -84,13 +84,15 @@ class FakeEngine:
         self.calls.append(("store", (list(blocks), list(slots), after_stream)))
         return self._job()
 
-    def stage(self, group: int, epoch: int, slots: list[int], total: int, *, after_stream: int = 0) -> Staged:
+    def stage(self, group: int, epoch: int, slots: list[int], total: int, *, after_stream: int = 0, expedited: bool = False) -> Staged:
         self._check(epoch)
         self.calls.append(("stage", (list(slots), total)))
         jid = self._job(ok=not self.stage_fails)
         return Staged(id=jid + 1000, job=jid)
 
-    def scatter(self, group: int, ptr: int, nbytes: int, total: int, blocks: list[int], *, after_stream: int = 0, release: int | None = None) -> int:
+    def scatter(
+        self, group: int, ptr: int, nbytes: int, total: int, blocks: list[int], *, after_stream: int = 0, release: int | None = None, expedited: bool = False
+    ) -> int:
         self.calls.append(("scatter", (total, list(blocks), after_stream, release)))
         return self._job()
 
@@ -105,6 +107,14 @@ class FakeEngine:
         out = [r for r in self.done if r.job in jobs]
         self.done = [r for r in self.done if r.job not in jobs]
         return out
+
+    def stats(self) -> dict[str, float]:
+        return {
+            'kvpool_transfer_bytes_total{dir="h2d"}': 1000.0,
+            'kvpool_transfer_busy_seconds_total{dir="h2d"}': 0.5,
+            'kvpool_transfer_jobs_total{dir="d2h"}': 3.0,
+            'kvpool_transfer_jobs_failed_total{kind="load",reason="epoch"}': 2.0,
+        }
 
     def poll(self) -> list[Result]:
         out, self.done = self.done, []
@@ -278,3 +288,11 @@ def test_a_job_the_engine_reports_failed_fails() -> None:
     eng.done[0].ok = False  # e.g. EpochChanged for a job in flight at a remap
     (r,) = w.get_finished()
     assert (r.job_id, r.success) == (4, False)
+
+
+def test_backend_stats_are_the_engine_transfer_counters() -> None:
+    w, _ = make_worker(rank=0, world=1)
+    stats = w.get_backend_stats()
+    assert stats is not None
+    assert (stats["h2d_bytes"], stats["h2d_busy_us"], stats["d2h_jobs"], stats["failed_jobs"]) == (1000.0, 5e5, 3.0, 2.0)
+    assert stats["d2h_bytes"] == 0.0

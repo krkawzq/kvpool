@@ -78,7 +78,7 @@ def test_lookup_load_release(daemon: FakeDaemon, schema: kvpool.Schema, settings
     spec = m.prepare_load(ctx.chunk_keys(1, 4), ctx)
     assert isinstance(spec, KvPoolSlots) and spec.valid and spec.epoch == 1
     assert len(spec.slots[GROUP]) == 3
-    m.complete_load(ctx.chunk_keys(1, 4), ctx)
+    assert m.complete_load(ctx.chunk_keys(1, 4), ctx) == set()
     m.on_request_finished(ctx)
     assert m.has_pending_work()
     end_step(m)
@@ -245,3 +245,34 @@ def test_daemon_restart_drops_old_pins_and_serves_the_new_epoch(daemon: FakeDaem
     spec = m.prepare_load(ctx.chunk_keys(0, 3), ctx)
     assert isinstance(spec, KvPoolSlots) and spec.valid and spec.epoch == 2
     assert daemon.stats()["blocks"] == 5
+
+
+@pytest.mark.parametrize("loss", ["disconnect", "ttl", "epoch"])
+def test_blocks_whose_lease_ended_during_the_load_are_void(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings, loss: str) -> None:
+    toks = tokens(6, 13)
+    put(daemon, schema, toks, 6)
+    clock = Clock()
+    m = make_manager(daemon, schema, settings, clock=clock)
+    ctx = new_request(m, "v", toks)
+    assert m.lookup(ctx.chunk_key(0), ctx) == LookupResult.HIT
+    keys = ctx.chunk_keys(0, 4)
+    spec = m.prepare_load(keys, ctx)
+    assert isinstance(spec, KvPoolSlots) and spec.valid
+    # The workers are copying the slots when the pin goes away.
+    if loss == "disconnect":
+        daemon.cmd("kill")
+        assert wait_for(lambda: daemon.stats()["leases"] == 0)
+    elif loss == "ttl":
+        clock.t += settings.lease_ttl_ms / 1e3 + 1
+    else:
+        daemon.cmd("restart")
+        assert wait_for(lambda: m._session.epoch == 2)
+    assert m.complete_load(keys, ctx) == set(keys)
+    assert m.counters["lost_loads"] == 1
+
+
+def test_transfer_counters_sum_bytes_and_take_the_busiest_rank(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    m = make_manager(daemon, schema, settings, replica="n0/r0")
+    m.on_worker_stats({0: {"h2d_bytes": 100.0, "h2d_busy_us": 10.0, "d2h_bytes": 4.0, "d2h_busy_us": 1.0}})
+    m.on_worker_stats({1: {"h2d_bytes": 300.0, "h2d_busy_us": 30.0}, 0: {"h2d_bytes": 200.0, "h2d_busy_us": 20.0}})
+    assert m._transfer_totals() == {"h2d_bytes": 500, "h2d_busy_us": 30, "d2h_bytes": 0, "d2h_busy_us": 0}

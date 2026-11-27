@@ -56,15 +56,15 @@ def test_stored_chains_map_to_pool_keys() -> None:
 def test_unpooled_blocks_and_their_descendants_are_skipped() -> None:
     t = translator()
     toks = tokens(3)
-    # Multimodal first block, LoRA, partial block, other group, unknown parent.
-    t.observe([stored([b"a"], None, toks[:BLOCK_TOKENS], [(("img", 0),)])])
+    # Prompt embeddings, LoRA, partial block, other group, unknown parent.
+    t.observe([stored([b"a"], None, toks[:BLOCK_TOKENS], [("salt", "embeds-digest")])])
     t.observe([stored([b"b"], b"a", toks[BLOCK_TOKENS : 2 * BLOCK_TOKENS])])
     t.observe([stored([b"c"], None, toks[:BLOCK_TOKENS], lora="ad")])
     t.observe([stored([b"d"], None, toks[:BLOCK_TOKENS], group=3)])
     t.observe([stored([b"e"], b"missing", toks[:BLOCK_TOKENS])])
     assert t.take() == [] and len(t) == 0
-    # A chain stops at its first block with extra keys.
-    t.observe([stored([b"f", b"g", b"h"], None, toks, [None, None, (("img", 0),)])])
+    # A chain stops at its first block that cannot be keyed.
+    t.observe([stored([b"f", b"g", b"h"], None, toks, [None, None, ("embeds-digest",)])])
     assert len(t) == 2 and t.resident(GROUP) == SCHEMA.keys(GROUP, toks)[:32]
 
 
@@ -79,3 +79,21 @@ def test_snapshot_replaces_queued_events_and_overflow_removes() -> None:
     t.observe([BlockRemoved(block_hashes=[b"z"], medium="GPU", group_idx=GROUP)])
     snap = t.snapshot()
     assert kinds(snap) == ["Snapshot"] and kinds(t.take()) == ["Snapshot"]
+
+
+def test_multimodal_blocks_use_the_frontend_extras() -> None:
+    from kvpool_vllm.keys import block_extras
+
+    t = translator()
+    toks = tokens(4, 21)
+    # img-a covers blocks 0-1 (offset 10, 100 tokens), img-b block 2.
+    spans = [(10, 100, "img-a"), (140, 20, "img-b")]
+    expected = SCHEMA.keys(GROUP, toks, extras=block_extras(BLOCK_TOKENS, spans, len(toks)))
+    first = [(("img-a", 10), "salt-x"), (("img-a", 10 - 64),)]
+    t.observe([stored([b"m0", b"m1"], None, toks[: 2 * BLOCK_TOKENS], first)])
+    t.observe([stored([b"m2", b"m3"], b"m1", toks[2 * BLOCK_TOKENS :], [(("img-b", 140 - 128),), None])])
+    salted = SCHEMA.keys(GROUP, toks, b"salt-x", extras=block_extras(BLOCK_TOKENS, spans, len(toks)))
+    assert t.resident(GROUP) == salted and salted != expected
+    # Prompt embeddings (a second untagged string) are not keyed.
+    t.observe([stored([b"e0"], None, toks[:BLOCK_TOKENS], [("salt", "digest")])])
+    assert len(t) == 4

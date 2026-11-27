@@ -99,6 +99,17 @@ def group_blocks(ptrs: DevicePointers, bases: Sequence[tuple[int, int]]) -> Iter
         off += count * nrefs
 
 
+def transfer_counters(stats: dict[str, float]) -> dict[str, float]:
+    """The engine's per-direction bytes, busy time and jobs, plus failures."""
+    out: dict[str, float] = {}
+    for d in ("h2d", "d2h"):
+        out[f"{d}_bytes"] = stats.get(f'kvpool_transfer_bytes_total{{dir="{d}"}}', 0.0)
+        out[f"{d}_busy_us"] = stats.get(f'kvpool_transfer_busy_seconds_total{{dir="{d}"}}', 0.0) * 1e6
+        out[f"{d}_jobs"] = stats.get(f'kvpool_transfer_jobs_total{{dir="{d}"}}', 0.0)
+    out["failed_jobs"] = sum(v for k, v in stats.items() if k.startswith("kvpool_transfer_jobs_failed_total"))
+    return out
+
+
 @dataclass(eq=False)
 class _Job:
     job_id: int
@@ -158,7 +169,6 @@ class KvPoolWorker(OffloadingWorker):
         self._retry: list[tuple[_Job, Callable[[], int]]] = []
         self._finished: list[TransferResult] = []
         self._side: Any = None
-        self._prio_kw: bool | None = None
         self._segment_slots = {
             g.group_id: gather_segment_slots(settings, g.section_bytes, g.ranks) for g in groups if g.replicated
         }
@@ -215,22 +225,6 @@ class KvPoolWorker(OffloadingWorker):
 
     def _stream(self) -> int:
         return int(self._compute_stream().cuda_stream)
-
-    def _prio(self, expedited: bool) -> dict[str, Any]:
-        # stage/scatter take a priority once the engine supports it.
-        return {"expedited": True} if expedited and self._prio_kw is not False else {}
-
-    def _call_prio(self, fn: Callable[..., Any], *args: Any, expedited: bool, **kw: Any) -> Any:
-        extra = self._prio(expedited)
-        if not extra:
-            return fn(*args, **kw)
-        try:
-            out = fn(*args, **kw, **extra)
-            self._prio_kw = True
-            return out
-        except TypeError:
-            self._prio_kw = False
-            return fn(*args, **kw)
 
     # ---- jobs --------------------------------------------------------------
 
@@ -380,6 +374,13 @@ class KvPoolWorker(OffloadingWorker):
             for r in self._engine.wait(parts):
                 self._on_result(r)
 
+    def get_backend_stats(self) -> dict[str, float] | None:
+        """Cumulative transfer counters of this rank's engine, for the
+        scheduler's load reports (the router calibrates on them)."""
+        if self._engine is None:
+            return None
+        return transfer_counters(self._engine.stats())
+
     def shutdown(self) -> None:
         if self._engine is not None:
             self._engine.shutdown()
@@ -414,7 +415,7 @@ class KvPoolWorker(OffloadingWorker):
             if self._ready(s.epoch) and self._engine is not None:
                 a, b = kvpool.shard_range(len(s.slots), g.ranks, self._rank)
                 try:
-                    s.staged = self._call_prio(self._engine.stage, s.group, s.epoch, s.slots[a:b], len(s.slots), expedited=s.expedited)
+                    s.staged = self._engine.stage(s.group, s.epoch, s.slots[a:b], len(s.slots), expedited=s.expedited)
                     self._stage_jobs[s.staged.job] = s
                 except kvpool.KvpoolError as e:
                     if getattr(e, "code", None) != _STAGING_EXHAUSTED:
@@ -465,8 +466,7 @@ class KvPoolWorker(OffloadingWorker):
                 st = s.staged
                 self._submit(
                     s.job,
-                    lambda s=s, st=st: self._call_prio(
-                        eng.scatter,
+                    lambda s=s, st=st: eng.scatter(
                         s.group,
                         st.gather_ptr,
                         st.gather_bytes,

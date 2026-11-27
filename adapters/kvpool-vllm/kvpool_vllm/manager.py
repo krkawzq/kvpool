@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import select
 import time
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -123,6 +123,8 @@ class KvPoolManager(OffloadingManager):
         self._events = GpuEventTranslator(self._schema, self._block_tokens, gpu_event_blocks) if replica else None
         self._resync = False
         self._load_seq = 0
+        # Worker rank -> latest cumulative transfer counters.
+        self._worker_stats: dict[int, dict[str, float]] = {}
         # Deferred ops queued outside a step wait for the next flush.
         self._dirty = False
         self._drained_step = -1
@@ -317,18 +319,41 @@ class KvPoolManager(OffloadingManager):
             logger.warning("kvpool: blocks to load for request %s are no longer leased; the load fails", req_context.req_id)
         return KvPoolSlots(epoch or 0, slots, valid)
 
-    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
+    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext) -> set[OffloadKey]:
+        """Releases the loaded blocks' lease and returns the keys whose data
+        must not be used: the lease stopped pinning them at some point while
+        the workers read them (session lost, TTL expired, new pool epoch,
+        lease truncated before the block), so their slots may have been
+        reused. A lease lost only after the read finished is reported too;
+        that costs one recomputation."""
         r = self._state(req_context)
+        invalid: set[OffloadKey] = set()
         if r is None:
-            return
+            return invalid
         for key in keys:
             lr = r.loads.pop(key, None)
             if lr is None:
                 continue
+            loc = self._locate(key, req_context)
+            if loc is None or not self._still_pinned(lr, loc[2] - lr.start):
+                invalid.add(key)
             lr.loading.discard(key)
             if not lr.loading and r.leases.get(lr.group) is not lr:
                 self._release(lr)
+        if invalid:
+            self.counters["lost_loads"] += 1
+            logger.warning("kvpool: %d loaded blocks of request %s lost their pin while read", len(invalid), req_context.req_id)
         self._maybe_forget(r)
+        return invalid
+
+    def _still_pinned(self, lr: _LeaseRef, j: int) -> bool:
+        st = lr.lease.state
+        if st is None or st.lost is not None or j >= st.ready or st.expires_in_ms <= 0:
+            return False
+        # The daemon expires an unextended lease on its own clock.
+        if (self._clock() - lr.extended_at) * 1e3 >= self._settings.lease_ttl_ms:
+            return False
+        return lr.lease.epoch == self._session.epoch and self._session.state == "connected"
 
     def on_gpu_prefix_hit(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         per_group: dict[int, list[int]] = {}
@@ -492,9 +517,24 @@ class KvPoolManager(OffloadingManager):
                 kv_usage=float(sched.kv_cache_usage),
                 step_tokens=int(sched.prev_step_tokens),
                 step_ms=float(sched.prev_step_s) * 1e3,
+                **self._transfer_totals(),
             )
         if load is not None or gpu_events:
             self._session.report(load, gpu_events)
+
+    def on_worker_stats(self, stats: Mapping[int, Mapping[str, float]]) -> None:
+        for rank, counters in stats.items():
+            self._worker_stats[rank] = dict(counters)
+
+    def _transfer_totals(self) -> dict[str, int]:
+        """The replica's cumulative transfer counters: bytes summed over the
+        ranks, busy time of the busiest rank (ranks transfer concurrently)."""
+        out = {}
+        for d in ("h2d", "d2h"):
+            ranks = self._worker_stats.values()
+            out[f"{d}_bytes"] = int(sum(s.get(f"{d}_bytes", 0.0) for s in ranks))
+            out[f"{d}_busy_us"] = int(max((s.get(f"{d}_busy_us", 0.0) for s in ranks), default=0.0))
+        return out
 
     def has_pending_work(self) -> bool:
         if self._dirty or self._resync:
