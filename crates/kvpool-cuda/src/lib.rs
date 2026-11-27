@@ -1,4 +1,4 @@
-//! GPU <-> host-pool transfer engine (package B implements the bodies).
+//! GPU <-> host-pool transfer engine.
 //!
 //! One `TransferEngine` per GPU process replaces the engine's own offload
 //! copy path. It never registers the host pool with CUDA; it owns a fixed
@@ -48,6 +48,19 @@ use std::ops::Range;
 
 use kvpool_core::{HostPoolView, PoolEpoch, Replication};
 
+mod arena;
+mod copy;
+mod engine;
+mod gpu;
+mod memcpy;
+mod numa;
+mod plan;
+mod sys;
+#[cfg(test)]
+mod tests_engine;
+#[cfg(test)]
+mod tests_gpu;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TensorLayout {
     /// Device address of GPU block 0 of this tensor.
@@ -93,8 +106,7 @@ impl KvLayout {
     /// sections fit the class's data bytes, tensors are non-empty and
     /// `rank < ranks` of every group's replication.
     pub fn validate(&self, pool: &HostPoolView, tp: TpRank) -> Result<(), CudaError> {
-        let _ = (pool, tp);
-        todo!("package B")
+        engine::validate(self, pool, tp)
     }
 }
 
@@ -294,7 +306,7 @@ pub fn padded_shard_slots(total: u32, ranks: u32) -> u32 {
 /// Completions are collected by `poll` (non-blocking) or `wait`; each job
 /// is reported exactly once, by whichever call sees it first.
 pub struct TransferEngine {
-    _private: (),
+    inner: engine::Engine,
 }
 
 impl TransferEngine {
@@ -302,67 +314,60 @@ impl TransferEngine {
     /// staging and starts the copy threads. `pool` stays mapped while the
     /// engine holds the view.
     pub fn new(pool: HostPoolView, layout: KvLayout, cfg: EngineConfig) -> Result<Self, CudaError> {
-        let _ = (pool, layout, cfg);
-        todo!("package B")
+        let gpu = gpu::CudaGpu::new(cfg.device)?;
+        Ok(TransferEngine { inner: engine::Engine::new(std::sync::Arc::new(gpu), pool, layout, cfg, memcpy::CopyKind::Nt)? })
     }
 
     pub fn epoch(&self) -> PoolEpoch {
-        todo!("package B")
+        self.inner.epoch()
     }
 
     /// Switches to a new pool view (daemon restart). Jobs of the old epoch
     /// finish with `EpochChanged`; the old view is dropped once they have.
     pub fn remap(&self, pool: HostPoolView) -> Result<(), CudaError> {
-        let _ = pool;
-        todo!("package B")
+        self.inner.remap(pool)
     }
 
     pub fn load(&self, req: &LoadRequest<'_>) -> Result<JobId, CudaError> {
-        let _ = req;
-        todo!("package B")
+        self.inner.load(req)
     }
 
     pub fn store(&self, req: &StoreRequest<'_>) -> Result<JobId, CudaError> {
-        let _ = req;
-        todo!("package B")
+        self.inner.store(req)
     }
 
     pub fn stage(&self, req: &StageRequest<'_>) -> Result<Staged, CudaError> {
-        let _ = req;
-        todo!("package B")
+        self.inner.stage(req)
     }
 
     pub fn scatter(&self, req: &ScatterRequest<'_>) -> Result<JobId, CudaError> {
-        let _ = req;
-        todo!("package B")
+        self.inner.scatter(req)
     }
 
     /// Releases a staging area not passed to a scatter's `release`.
     pub fn release_staging(&self, id: StagingId) {
-        let _ = id;
-        todo!("package B")
+        self.inner.release_staging(id)
     }
 
     /// Finished jobs since the last call.
     pub fn poll(&self) -> Vec<JobResult> {
-        todo!("package B")
+        self.inner.poll()
     }
 
     /// Blocks until every job in `jobs` finished (or `timeout` passed) and
     /// returns their results; results of other jobs stay for `poll`.
     pub fn wait(&self, jobs: &[JobId], timeout: Option<std::time::Duration>) -> Vec<JobResult> {
-        let _ = (jobs, timeout);
-        todo!("package B")
+        self.inner.wait(jobs, timeout)
     }
 
     pub fn stats(&self) -> EngineStats {
-        todo!("package B")
+        self.inner.stats()
     }
 
     /// Drains in-flight jobs and stops the threads; later calls fail with
     /// `ShutDown`.
     pub fn shutdown(&self) {
-        todo!("package B")
+        self.inner.shutdown()
     }
 }
 
