@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{EngineStats, FailReason, Histogram, JobKind, BANDWIDTH_BUCKETS, D2H, H2D, JOB_SECONDS_BUCKETS};
+use crate::{EngineStats, FailReason, Histogram, JobKind, PrefaultMethod, BANDWIDTH_BUCKETS, D2H, H2D, JOB_SECONDS_BUCKETS};
 
 const DIRS: [(usize, &str); 2] = [(H2D, "h2d"), (D2H, "d2h")];
 
@@ -50,6 +50,14 @@ impl EngineStats {
         m.insert("kvpool_transfer_staging_exhausted_total".into(), self.staging_exhausted as f64);
         m.insert("kvpool_transfer_inflight_jobs".into(), self.inflight_jobs as f64);
         m.insert("kvpool_transfer_zero_copy".into(), if self.zero_copy { 1.0 } else { 0.0 });
+        let pf = &self.prefault;
+        m.insert("kvpool_transfer_prefault_bytes_total".into(), pf.bytes_total as f64);
+        m.insert("kvpool_transfer_prefault_view_bytes".into(), pf.view_bytes as f64);
+        m.insert("kvpool_transfer_prefault_pending_bytes".into(), pf.pending_bytes() as f64);
+        m.insert("kvpool_transfer_prefault_complete".into(), if pf.complete { 1.0 } else { 0.0 });
+        for method in PrefaultMethod::ALL {
+            m.insert(format!("kvpool_transfer_prefault_method{{method=\"{}\"}}", method.label()), if pf.method == method { 1.0 } else { 0.0 });
+        }
         m
     }
 }
@@ -82,5 +90,16 @@ mod tests {
         assert_eq!(m["kvpool_transfer_bandwidth_bytes_per_second_count{dir=\"d2h\"}"], 0.0);
         assert_eq!(m["kvpool_transfer_staging_exhausted_total"], 3.0);
         assert_eq!(m["kvpool_transfer_zero_copy"], 0.0);
+        assert_eq!(m["kvpool_transfer_prefault_method{method=\"off\"}"], 1.0);
+        assert_eq!(m["kvpool_transfer_prefault_pending_bytes"], 0.0);
+        let s = EngineStats { prefault: crate::PrefaultStats { method: PrefaultMethod::Touch, bytes_total: 12 << 20, view_bytes: 8 << 20, done_bytes: 3 << 20, complete: false }, ..EngineStats::default() };
+        let m = s.metrics();
+        assert_eq!(m["kvpool_transfer_prefault_bytes_total"], (12 << 20) as f64);
+        assert_eq!(m["kvpool_transfer_prefault_view_bytes"], (8 << 20) as f64);
+        assert_eq!(m["kvpool_transfer_prefault_pending_bytes"], (5 << 20) as f64);
+        assert_eq!(m["kvpool_transfer_prefault_complete"], 0.0);
+        assert_eq!(m.keys().filter(|k| k.starts_with("kvpool_transfer_prefault_method{")).count(), 5);
+        assert_eq!(m["kvpool_transfer_prefault_method{method=\"touch\"}"], 1.0);
+        assert_eq!(m["kvpool_transfer_prefault_method{method=\"off\"}"], 0.0);
     }
 }

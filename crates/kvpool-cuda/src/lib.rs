@@ -57,6 +57,7 @@ mod gpu;
 mod memcpy;
 mod numa;
 mod plan;
+mod prefault;
 mod stats;
 mod sys;
 #[cfg(test)]
@@ -145,7 +146,21 @@ pub struct EngineConfig {
     /// Device staging for chunks and for `stage` gather areas.
     pub gpu_staging_bytes: u64,
     pub zero_copy: ZeroCopy,
+    /// Make the page-table entries of the mapped pool writable in a
+    /// background thread, without changing the pool's contents, so first
+    /// stores into a freshly mapped pool do not take a write fault per page
+    /// (shared `MAP_POPULATE` mappings start read-only). Restarted for the
+    /// new view on `remap`.
+    pub prefault_write: bool,
+    /// Pace of that prefault while no job is in flight, in bytes per second
+    /// (0: unlimited); while jobs are in flight it drops to a sixteenth.
+    pub prefault_bytes_per_sec: u64,
 }
+
+/// Default `EngineConfig::prefault_bytes_per_sec`: about a million page-table
+/// upgrades per second, at most one low-priority core of kernel time, which
+/// covers a 640 GiB pool in under three minutes.
+pub const DEFAULT_PREFAULT_BYTES_PER_SEC: u64 = 4 << 30;
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -159,6 +174,8 @@ impl Default for EngineConfig {
             cpus: Vec::new(),
             gpu_staging_bytes: 256 << 20,
             zero_copy: ZeroCopy::Auto,
+            prefault_write: true,
+            prefault_bytes_per_sec: DEFAULT_PREFAULT_BYTES_PER_SEC,
         }
     }
 }
@@ -385,6 +402,64 @@ pub struct EngineStats {
     pub gpu_staging_in_use: u64,
     pub inflight_jobs: u64,
     pub zero_copy: bool,
+    pub prefault: PrefaultStats,
+}
+
+/// How the pool's page-table entries are made writable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrefaultMethod {
+    /// Disabled (`EngineConfig::prefault_write` false).
+    #[default]
+    Off,
+    /// Started; the first chunk is not done yet.
+    Pending,
+    /// `madvise(MADV_POPULATE_WRITE)` (Linux 5.14+).
+    Madvise,
+    /// One value-preserving atomic read-modify-write per page.
+    Touch,
+    /// Gave up (an unexpected `madvise` error, or no touch on this
+    /// architecture); first stores fault as without the prefault.
+    Failed,
+}
+
+impl PrefaultMethod {
+    pub const ALL: [PrefaultMethod; 5] = [PrefaultMethod::Off, PrefaultMethod::Pending, PrefaultMethod::Madvise, PrefaultMethod::Touch, PrefaultMethod::Failed];
+
+    /// The `method` label of the metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            PrefaultMethod::Off => "off",
+            PrefaultMethod::Pending => "pending",
+            PrefaultMethod::Madvise => "madvise",
+            PrefaultMethod::Touch => "touch",
+            PrefaultMethod::Failed => "failed",
+        }
+    }
+}
+
+/// Progress of the background write prefault.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefaultStats {
+    pub method: PrefaultMethod,
+    /// Bytes prefaulted over every view the engine has had.
+    pub bytes_total: u64,
+    /// Mapped bytes of the current view.
+    pub view_bytes: u64,
+    /// Bytes of the current view prefaulted so far.
+    pub done_bytes: u64,
+    /// The current view is fully prefaulted.
+    pub complete: bool,
+}
+
+impl PrefaultStats {
+    /// Bytes of the current view still to prefault; 0 when disabled or
+    /// given up.
+    pub fn pending_bytes(&self) -> u64 {
+        match self.method {
+            PrefaultMethod::Off | PrefaultMethod::Failed => 0,
+            _ => self.view_bytes.saturating_sub(self.done_bytes),
+        }
+    }
 }
 
 impl EngineStats {
@@ -436,8 +511,9 @@ pub struct TransferEngine {
 
 impl TransferEngine {
     /// Creates the CUDA stream, registers pinned staging, allocates device
-    /// staging and starts the copy threads. `pool` stays mapped while the
-    /// engine holds the view.
+    /// staging and starts the copy threads (and, with
+    /// `EngineConfig::prefault_write`, the pool's write prefault). `pool`
+    /// stays mapped while the engine holds the view.
     pub fn new(pool: HostPoolView, layout: KvLayout, cfg: EngineConfig) -> Result<Self, CudaError> {
         let gpu = gpu::CudaGpu::new(cfg.device)?;
         Ok(TransferEngine { inner: engine::Engine::new(std::sync::Arc::new(gpu), pool, layout, cfg, memcpy::CopyKind::Nt)? })
@@ -449,6 +525,8 @@ impl TransferEngine {
 
     /// Switches to a new pool view (daemon restart). Jobs of the old epoch
     /// finish with `EpochChanged`; the old view is dropped once they have.
+    /// The write prefault of the old view stops before this returns and
+    /// starts over on the new one.
     pub fn remap(&self, pool: HostPoolView) -> Result<(), CudaError> {
         self.inner.remap(pool)
     }

@@ -7,8 +7,11 @@
 //! and paged KV tensors, reported as effective bandwidth; `--tp 2` runs a
 //! sharded load over two GPUs (stage, peer all-gather, scatter);
 //! `--mode v1` instead issues one pageable `cuMemcpyAsync` per block and
-//! tensor, as the vLLM offloading worker does, for the baseline. Every
-//! result is one JSON line.
+//! tensor, as the vLLM offloading worker does, for the baseline.
+//! `cold-store`: the first stores into a pool mapped as a worker maps it
+//! (`MAP_SHARED | MAP_POPULATE`), at attach and after a remap, to compare
+//! the engine's write prefault on (default) and off (`--no-prefault`).
+//! Every result is one JSON line.
 
 #[allow(dead_code, clippy::all)]
 #[path = "../memcpy.rs"]
@@ -42,6 +45,23 @@ enum Cmd {
     D2h(XferArgs),
     Interfere(InterfereArgs),
     Priority(PriorityArgs),
+    ColdStore(ColdStoreArgs),
+}
+
+/// First stores into a freshly mapped pool: a memfd written through a
+/// "daemon" mapping, mapped again `MAP_SHARED | MAP_POPULATE` as the SDK
+/// maps it for a worker; then the same after `remap` onto another such
+/// mapping. Each phase waits up to `settle_s` for the write prefault (when
+/// on), then stores `stores` batches of `blocks` distinct cold slots and
+/// one warm batch (the first batch's slots again).
+#[derive(Args)]
+struct ColdStoreArgs {
+    #[command(flatten)]
+    x: XferArgs,
+    #[arg(long, default_value_t = 120.0)]
+    settle_s: f64,
+    #[arg(long, default_value_t = 3)]
+    stores: usize,
 }
 
 /// Latency of small loads, normal and expedited, while large normal loads
@@ -166,6 +186,12 @@ struct XferArgs {
     /// Also print every iteration's latency.
     #[arg(long)]
     dump: bool,
+    /// Turn off the engine's background write prefault of the pool.
+    #[arg(long)]
+    no_prefault: bool,
+    /// Idle pace of the write prefault, MiB/s (0: unlimited).
+    #[arg(long, default_value_t = 4096)]
+    prefault_mib_s: u64,
 }
 
 fn list<T: std::str::FromStr>(s: &str) -> Result<Vec<T>> {
@@ -174,11 +200,27 @@ fn list<T: std::str::FromStr>(s: &str) -> Result<Vec<T>> {
 
 /// A memfd pool mapped shared, as the daemon's pool is: 4 KiB pages.
 struct MemfdPool {
+    fd: i32,
     ptr: *mut u8,
     len: usize,
     slot_bytes: u64,
     data_bytes: u64,
     nslots: u32,
+}
+
+/// Another mapping of a `MemfdPool`'s memfd, unmapped on drop.
+struct WorkerMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for WorkerMap {}
+unsafe impl Sync for WorkerMap {}
+
+impl Drop for WorkerMap {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut _, self.len) };
+    }
 }
 
 unsafe impl Send for MemfdPool {}
@@ -193,8 +235,11 @@ impl MemfdPool {
             ensure!(fd >= 0, "memfd_create: {}", std::io::Error::last_os_error());
             ensure!(libc::ftruncate(fd, len as i64) == 0, "ftruncate: {}", std::io::Error::last_os_error());
             let p = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
-            libc::close(fd);
-            ensure!(p != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+            if p == libc::MAP_FAILED {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                bail!("mmap: {err}");
+            }
             let ptr = p as *mut u8;
             if let Some(n) = numa {
                 numa::bind_memory(ptr, len, n, true).context("mbind pool")?;
@@ -204,8 +249,23 @@ impl MemfdPool {
             for (i, w) in words.iter_mut().enumerate() {
                 *w = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             }
-            Ok(MemfdPool { ptr, len, slot_bytes, data_bytes, nslots })
+            Ok(MemfdPool { fd, ptr, len, slot_bytes, data_bytes, nslots })
         }
+    }
+
+    /// The pool mapped as the SDK maps it for a worker.
+    fn map_worker(&self) -> Result<Arc<WorkerMap>> {
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), self.len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_POPULATE, self.fd, 0) };
+        ensure!(p != libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        Ok(Arc::new(WorkerMap { ptr: p as *mut u8, len: self.len }))
+    }
+
+    /// A view over a worker mapping, which the view keeps alive.
+    fn worker_view(&self, m: &Arc<WorkerMap>, epoch: u64, group: u32) -> HostPoolView {
+        let mut v = self.view(epoch, group);
+        v.classes[0].segments[0].base_ptr = m.ptr as u64;
+        v.owner = Some(m.clone());
+        v
     }
 
     fn view(&self, epoch: u64, group: u32) -> HostPoolView {
@@ -230,7 +290,10 @@ impl MemfdPool {
 
 impl Drop for MemfdPool {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.ptr as *mut _, self.len) };
+        unsafe {
+            libc::munmap(self.ptr as *mut _, self.len);
+            libc::close(self.fd);
+        }
     }
 }
 
@@ -369,7 +432,9 @@ fn make_kv(dev: &Dev, a: &XferArgs, num_blocks: u32, ranks: u32) -> Result<Kv> {
     Ok(Kv { layout: GroupLayout { group_id: 8, blocks_per_slot: 1, replication: Replication::Replicated { ranks }, tensors } })
 }
 
-fn engine_for(pool: &MemfdPool, kv: &Kv, a: &XferArgs, device: i32, threads: u32, rank: u32, ranks: u32) -> Result<TransferEngine> {
+/// An engine over `view`, or over the pool's own mapping.
+#[allow(clippy::too_many_arguments)]
+fn engine_for(pool: &MemfdPool, view: Option<HostPoolView>, kv: &Kv, a: &XferArgs, device: i32, threads: u32, rank: u32, ranks: u32) -> Result<TransferEngine> {
     let cfg = EngineConfig {
         device,
         tp: TpRank { rank, ranks },
@@ -380,8 +445,10 @@ fn engine_for(pool: &MemfdPool, kv: &Kv, a: &XferArgs, device: i32, threads: u32
         cpus: Vec::new(),
         gpu_staging_bytes: a.gpu_staging_mib << 20,
         zero_copy: ZeroCopy::Off,
+        prefault_write: !a.no_prefault,
+        prefault_bytes_per_sec: a.prefault_mib_s << 20,
     };
-    TransferEngine::new(pool.view(1, 8), KvLayout { device, groups: vec![kv.layout.clone()] }, cfg).map_err(|e| anyhow::anyhow!("engine: {e}"))
+    TransferEngine::new(view.unwrap_or_else(|| pool.view(1, 8)), KvLayout { device, groups: vec![kv.layout.clone()] }, cfg).map_err(|e| anyhow::anyhow!("engine: {e}"))
 }
 
 fn wait_ok(e: &TransferEngine, jobs: &[JobId]) -> Result<()> {
@@ -433,7 +500,7 @@ fn xfer_bench(a: &XferArgs, load: bool) -> Result<()> {
             }
             continue;
         }
-        let engines: Vec<TransferEngine> = (0..a.tp).map(|r| engine_for(&pool, &kvs[r as usize], a, a.device + r as i32, threads, r, ranks)).collect::<Result<_>>()?;
+        let engines: Vec<TransferEngine> = (0..a.tp).map(|r| engine_for(&pool, None, &kvs[r as usize], a, a.device + r as i32, threads, r, ranks)).collect::<Result<_>>()?;
         for &n in &sizes {
             let mut samples = Vec::new();
             let mut lat = Vec::new();
@@ -663,7 +730,7 @@ fn interfere(a: &InterfereArgs) -> Result<()> {
     let pool = MemfdPool::new(data_bytes, x.pool_slots, x.pool_numa)?;
     let dev = Dev::new(x.device)?;
     let kv = make_kv(&dev, x, 2 * n as u32, 1)?;
-    let engine = engine_for(&pool, &kv, x, x.device, threads, 0, 1)?;
+    let engine = engine_for(&pool, None, &kv, x, x.device, threads, 0, 1)?;
     ensure!(!FATBIN.is_empty(), "built without kernels");
     dev.cur()?;
     let api = dev.api;
@@ -773,7 +840,7 @@ fn priority(a: &PriorityArgs) -> Result<()> {
     let pool = MemfdPool::new(data_bytes, x.pool_slots, x.pool_numa)?;
     let dev = Dev::new(x.device)?;
     let kv = make_kv(&dev, x, (2 * n + a.probe) as u32, 1)?;
-    let engine = engine_for(&pool, &kv, x, x.device, threads, 0, 1)?;
+    let engine = engine_for(&pool, None, &kv, x, x.device, threads, 0, 1)?;
     std::thread::sleep(Duration::from_secs_f64(x.warmup_s));
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| -> Result<()> {
@@ -820,6 +887,73 @@ fn priority(a: &PriorityArgs) -> Result<()> {
     Ok(())
 }
 
+fn minor_faults() -> i64 {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    u.ru_minflt
+}
+
+fn cold_store(a: &ColdStoreArgs) -> Result<()> {
+    let x = &a.x;
+    let n = *list::<usize>(&x.blocks)?.first().context("no block count")?;
+    let threads = *list::<u32>(&x.threads)?.first().context("no thread count")?;
+    let data_bytes = x.tensors as u64 * x.page_bytes;
+    let pool = MemfdPool::new(data_bytes, x.pool_slots, x.pool_numa)?;
+    ensure!(n * a.stores <= pool.nslots as usize, "pool too small for {} stores of {n} slots", a.stores);
+    // A permutation of the slots (7919 is prime), so batches are disjoint and scattered.
+    let nslots = pool.nslots as u64;
+    ensure!(nslots % 7919 != 0, "pool_slots must not be a multiple of 7919");
+    let batch = |k: usize| -> Vec<u32> { (k * n..(k + 1) * n).map(|i| (i as u64 * 7919 % nslots) as u32).collect() };
+    let dev = Dev::new(x.device)?;
+    let kv = make_kv(&dev, x, n as u32, 1)?;
+    let blocks: Vec<u32> = (0..n as u32).collect();
+    let first = pool.map_worker()?;
+    let mut t_view = Instant::now();
+    let engine = engine_for(&pool, Some(pool.worker_view(&first, 1, 8)), &kv, x, x.device, threads, 0, 1)?;
+    drop(first);
+    std::thread::sleep(Duration::from_secs_f64(x.warmup_s));
+    for (phase, epoch) in [("attach", 1u64), ("remap", 2)] {
+        if epoch == 2 {
+            let m = pool.map_worker()?;
+            t_view = Instant::now();
+            engine.remap(pool.worker_view(&m, epoch, 8)).map_err(|e| anyhow::anyhow!("remap: {e}"))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(a.settle_s);
+        let mut settled = None;
+        while !x.no_prefault && Instant::now() < deadline {
+            let p = engine.stats().prefault;
+            if p.complete {
+                settled = Some(t_view.elapsed().as_secs_f64());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let p = engine.stats().prefault;
+        let runs: Vec<(String, Vec<u32>)> = (0..a.stores).map(|k| (k.to_string(), batch(k))).chain([("warm".to_string(), batch(0))]).collect();
+        for (name, slots) in runs {
+            let f0 = minor_faults();
+            let t0 = Instant::now();
+            let j = engine.store(&StoreRequest { group: 8, epoch: PoolEpoch(epoch), gpu_blocks: &blocks, slots: &slots, after_stream: 0 }).map_err(|e| anyhow::anyhow!("{e}"))?;
+            wait_ok(&engine, &[j])?;
+            let el = t0.elapsed();
+            let bytes = n as u64 * data_bytes;
+            println!(
+                "{{\"bench\":\"cold-store\",\"prefault\":{},\"method\":\"{}\",\"prefault_s\":{},\"pool_gib\":{:.2},\"phase\":\"{phase}\",\"store\":\"{name}\",\"blocks\":{n},\"mb\":{:.1},\"gb_s\":{:.2},\"ms\":{:.2},\"minflt\":{}}}",
+                !x.no_prefault,
+                p.method.label(),
+                settled.map_or("null".into(), |s| format!("{s:.2}")),
+                pool.len as f64 / (1u64 << 30) as f64,
+                bytes as f64 / 1e6,
+                gbps(bytes, el),
+                el.as_secs_f64() * 1e3,
+                minor_faults() - f0,
+            );
+        }
+    }
+    engine.shutdown();
+    Ok(())
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Memcpy(a) => memcpy_bench(&a),
@@ -827,5 +961,6 @@ fn main() -> Result<()> {
         Cmd::D2h(a) => xfer_bench(&a, false),
         Cmd::Interfere(a) => interfere(&a),
         Cmd::Priority(a) => priority(&a),
+        Cmd::ColdStore(a) => cold_store(&a),
     }
 }

@@ -35,6 +35,7 @@ use crate::gpu::{Event, Gpu, Stream};
 use crate::memcpy::CopyKind;
 use crate::numa::HostBuffer;
 use crate::plan::{split_pieces, ChunkPlan, Desc, GatherGeom, PlanKind, Planner, DESC_BYTES};
+use crate::prefault::{self, Prefault};
 use crate::{
     shard_range, CudaError, EngineConfig, EngineStats, FailReason, GroupLayout, Histogram, JobId, JobKind, JobResult, KvLayout, LoadRequest, Priority, ScatterRequest, StageRequest, Staged,
     StagingId, StoreRequest, ZeroCopy, BANDWIDTH_BUCKETS, D2H, H2D, JOB_SECONDS_BUCKETS,
@@ -283,7 +284,8 @@ struct Shared {
     broken: Mutex<Option<CudaError>>,
     next_job: AtomicU64,
     next_staging: AtomicU64,
-    inflight: AtomicU64,
+    /// Shared with the prefault thread, which backs off while it is non-zero.
+    inflight: Arc<AtomicU64>,
     results: Mutex<Results>,
     cv: Condvar,
     arena: Mutex<(Arena, HashMap<StagingId, Area>)>,
@@ -452,6 +454,7 @@ impl Shared {
 pub struct Engine {
     shared: Arc<Shared>,
     driver: Mutex<Option<JoinHandle<()>>>,
+    prefault: Prefault,
 }
 
 impl Engine {
@@ -506,7 +509,7 @@ impl Engine {
             broken: Mutex::new(None),
             next_job: AtomicU64::new(1),
             next_staging: AtomicU64::new(1),
-            inflight: AtomicU64::new(0),
+            inflight: Arc::new(AtomicU64::new(0)),
             results: Mutex::default(),
             cv: Condvar::new(),
             arena: Mutex::new((Arena::new(geo.arena_bytes), HashMap::new())),
@@ -554,7 +557,13 @@ impl Engine {
             shutting_down: false,
         };
         let handle = std::thread::Builder::new().name("kvpool-transfer".into()).spawn(move || driver.run()).map_err(|e| CudaError::InvalidArgument(format!("driver thread: {e}")))?;
-        Ok(Engine { shared, driver: Mutex::new(Some(handle)) })
+        let pacing = cfg.prefault_write.then(|| {
+            let inflight = shared.inflight.clone();
+            prefault::Pacing { bytes_per_sec: cfg.prefault_bytes_per_sec, mode: prefault::Mode::Auto, busy: Arc::new(move || inflight.load(Ordering::Relaxed) > 0) }
+        });
+        let prefault = Prefault::new(pacing);
+        prefault.restart(|| shared.view.lock().unwrap().clone());
+        Ok(Engine { shared, driver: Mutex::new(Some(handle)), prefault })
     }
 
     pub fn epoch(&self) -> PoolEpoch {
@@ -567,6 +576,10 @@ impl Engine {
         let epoch = pool.epoch;
         *self.shared.view.lock().unwrap() = Arc::new(pool);
         let _ = self.shared.tx.send(Msg::Remap(epoch));
+        let closed = self.shared.closed.read().unwrap();
+        if !*closed {
+            self.prefault.restart(|| self.shared.view.lock().unwrap().clone());
+        }
         Ok(())
     }
 
@@ -790,6 +803,7 @@ impl Engine {
             gpu_staging_in_use: c.dev_in_use as u64 * sh.geo.chunk_bytes + gather_used,
             inflight_jobs: sh.inflight.load(Ordering::Acquire),
             zero_copy: false,
+            prefault: self.prefault.stats(),
         }
     }
 
@@ -797,6 +811,9 @@ impl Engine {
         let handle = self.driver.lock().unwrap().take();
         if let Some(h) = handle {
             *self.shared.closed.write().unwrap() = true;
+            // After `closed`: a concurrent remap restarts the prefault only
+            // under the read lock, before this point.
+            self.prefault.stop();
             let _ = self.shared.tx.send(Msg::Shutdown);
             let _ = h.join();
             let mut ev = self.shared.events.lock().unwrap();

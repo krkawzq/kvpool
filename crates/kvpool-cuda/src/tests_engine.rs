@@ -197,6 +197,8 @@ pub fn small_cfg(device: i32, rank: u32, ranks: u32) -> EngineConfig {
         cpus: Vec::new(),
         gpu_staging_bytes: 4 << 20,
         zero_copy: ZeroCopy::Auto,
+        prefault_write: true,
+        prefault_bytes_per_sec: DEFAULT_PREFAULT_BYTES_PER_SEC,
     }
 }
 
@@ -742,4 +744,146 @@ fn geometry_follows_the_config() {
     assert!(matches!(engine::Geometry::new(&small), Err(CudaError::InvalidArgument(_))));
     let tiny_dev = EngineConfig { gpu_staging_bytes: 8 << 20, ..EngineConfig::default() };
     assert!(matches!(engine::Geometry::new(&tiny_dev), Err(CudaError::InvalidArgument(_))));
+}
+
+fn prefault_settled(e: &Engine, limit: Duration) -> PrefaultStats {
+    let t0 = Instant::now();
+    loop {
+        let p = e.stats().prefault;
+        if p.complete || t0.elapsed() > limit {
+            return p;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The engine prefaults its whole view by default, counts it, restarts on
+/// `remap` (releasing the old view at once) and exports the progress.
+#[test]
+fn engine_prefaults_each_view() {
+    let dm = fake(0);
+    let page = 64u64 << 10;
+    let base = dm.gpu().alloc(page * 16).unwrap();
+    let tensor = TensorLayout { base_ptr: base, num_blocks: 16, block_stride_bytes: page, page_bytes: page, page_offset: 0 };
+    let group = GroupLayout { group_id: GROUP, blocks_per_slot: 1, replication: Replication::Replicated { ranks: 1 }, tensors: vec![tensor] };
+    let layout = KvLayout { device: 0, groups: vec![group.clone()] };
+    let (pool, pool2) = (Pool::new(page, 64), Pool::new(page, 512));
+    let owned = |pool: &Pool, epoch| {
+        let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        (HostPoolView { owner: Some(owner), ..pool.view(epoch) }, weak)
+    };
+    let (v1, w1) = owned(&pool, 1);
+    let e = Engine::new(dm.gpu(), v1, layout.clone(), small_cfg(0, 0, 1), CopyKind::Nt).unwrap();
+    let p = prefault_settled(&e, Duration::from_secs(30));
+    let size1 = pool.slot_bytes * pool.nslots as u64;
+    assert!(p.complete && matches!(p.method, PrefaultMethod::Madvise | PrefaultMethod::Touch), "{p:?}");
+    assert_eq!((p.view_bytes, p.done_bytes, p.bytes_total, p.pending_bytes()), (size1, size1, size1, 0));
+    let m = e.stats().metrics();
+    assert_eq!(m["kvpool_transfer_prefault_complete"], 1.0);
+    assert_eq!(m["kvpool_transfer_prefault_bytes_total"], size1 as f64);
+    // Stores still land while the prefault of the new view runs.
+    let (v2, _w2) = owned(&pool2, 2);
+    e.remap(v2).unwrap();
+    assert!(w1.upgrade().is_none(), "the old view is released once remap returns");
+    let snap = Kv { group: group.clone(), bytes: vec![page * 16] }.snapshot(&dm);
+    let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &[5], slots: &[300], after_stream: 0 }).unwrap();
+    ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
+    assert_eq!(&pool2.slot(300)[..page as usize], &snap[0][5 * page as usize..6 * page as usize]);
+    let p = prefault_settled(&e, Duration::from_secs(30));
+    let size2 = pool2.slot_bytes * pool2.nslots as u64;
+    assert!(p.complete, "{p:?}");
+    assert_eq!((p.view_bytes, p.done_bytes, p.bytes_total), (size2, size2, size1 + size2));
+    e.shutdown();
+    dm.gpu().free(base);
+}
+
+/// A slow prefault in progress stops on `remap`, so the old mapping is not
+/// held until it would have finished; `shutdown` stops it too.
+#[test]
+fn remap_stops_a_running_prefault() {
+    let dm = fake(0);
+    let page = 64u64 << 10;
+    let base = dm.gpu().alloc(page * 16).unwrap();
+    let tensor = TensorLayout { base_ptr: base, num_blocks: 16, block_stride_bytes: page, page_bytes: page, page_offset: 0 };
+    let group = GroupLayout { group_id: GROUP, blocks_per_slot: 1, replication: Replication::Replicated { ranks: 1 }, tensors: vec![tensor] };
+    let layout = KvLayout { device: 0, groups: vec![group] };
+    let pool = Pool::new(page, 512);
+    let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+    let weak = Arc::downgrade(&owner);
+    let cfg = EngineConfig { prefault_bytes_per_sec: 1 << 20, ..small_cfg(0, 0, 1) };
+    let e = Engine::new(dm.gpu(), HostPoolView { owner: Some(owner), ..pool.view(1) }, layout, cfg, CopyKind::Nt).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let p = e.stats().prefault;
+    assert!(!p.complete && p.done_bytes > 0 && p.pending_bytes() > 0, "{p:?}");
+    let t0 = Instant::now();
+    e.remap(pool.view(2)).unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(1), "remap took {:?}", t0.elapsed());
+    assert!(weak.upgrade().is_none());
+    let p = e.stats().prefault;
+    assert!(!p.complete && p.done_bytes <= 2 * crate::prefault::CHUNK, "{p:?}");
+    let t0 = Instant::now();
+    e.shutdown();
+    assert!(t0.elapsed() < Duration::from_secs(1), "shutdown took {:?}", t0.elapsed());
+    dm.gpu().free(base);
+}
+
+/// With `prefault_write` off nothing is prefaulted and the method reads off.
+#[test]
+fn prefault_can_be_disabled() {
+    let dm = fake(0);
+    let mut rng = Rng::new(43);
+    let kv = Kv::random(&dm, &mut rng, Replication::Replicated { ranks: 1 }, 16);
+    let pool = Pool::new(kv.group.section_bytes(), 64);
+    let cfg = EngineConfig { prefault_write: false, ..small_cfg(0, 0, 1) };
+    let e = engine(&dm, &pool, 1, &kv.group, cfg);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(e.stats().prefault, PrefaultStats::default());
+    e.remap(pool.view(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let st = e.stats();
+    assert_eq!(st.prefault.method, PrefaultMethod::Off);
+    assert_eq!(st.prefault.bytes_total, 0);
+    assert_eq!(st.metrics()["kvpool_transfer_prefault_method{method=\"off\"}"], 1.0);
+    e.shutdown();
+    kv.free(&dm);
+}
+
+/// The exported `kvpool_transfer_*` names (labels and histogram suffixes
+/// stripped) are exactly those of the transfer-engine table of the metrics
+/// registry.
+#[test]
+fn metrics_match_the_registry() {
+    let doc = include_str!("../../../docs/v2/metrics.md");
+    let section = doc.split("\n## ").find(|s| s.starts_with("传输引擎")).expect("transfer engine section");
+    let documented: std::collections::BTreeSet<String> = section
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `"))
+        .filter_map(|l| l.split_once('`'))
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let dm = fake(0);
+    let mut rng = Rng::new(47);
+    let kv = Kv::random(&dm, &mut rng, Replication::Replicated { ranks: 1 }, 16);
+    let g = &kv.group;
+    let pool = Pool::new(g.section_bytes(), 16);
+    let e = engine(&dm, &pool, 1, g, small_cfg(0, 0, 1));
+    let blocks: Vec<u32> = (0..g.blocks_per_slot).collect();
+    let s = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[2], after_stream: 0 }).unwrap();
+    ok(e.wait(&[s], Some(Duration::from_secs(30))), &[s]);
+    let l = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[2], gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal }).unwrap();
+    ok(e.wait(&[l], Some(Duration::from_secs(30))), &[l]);
+    let exported: std::collections::BTreeSet<String> = e
+        .stats()
+        .metrics()
+        .keys()
+        .map(|k| {
+            let base = k.split('{').next().unwrap();
+            let histogram = ["_bucket", "_sum", "_count"].iter().find_map(|suf| base.strip_suffix(suf)).filter(|b| documented.contains(*b));
+            histogram.unwrap_or(base).to_string()
+        })
+        .collect();
+    assert_eq!(exported, documented, "exported only: {:?}; documented only: {:?}", exported.difference(&documented).collect::<Vec<_>>(), documented.difference(&exported).collect::<Vec<_>>());
+    e.shutdown();
+    kv.free(&dm);
 }
