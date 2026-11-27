@@ -477,3 +477,4 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` →（每轮）`peer_acqu
 43. **重连不 populate、旧映射后台解除**（§5.1 池映射）。
 44. **worker 等待新 epoch**：scheduler 可能先于 worker 重连到重启后的 daemon 并在新 epoch 上预留。worker 收到自己尚未映射的 epoch 的 store（或非分片 load）时，若 worker 会话正处于断开/重连中，则挂起至多 `kvpool_epoch_wait_ms`（默认 5000），映射到该 epoch 后提交，否则失败；分片 load 需各 rank 一致，不等待，照旧失败并重算。
 45. **传输耗时**：`TransferResult.transfer_time` 为 job 提交到最后一个 part 结束（分片 load：stage + all-gather + scatter），不再只取最后一个 part。vLLM 的 `vllm:kv_offload_{load,store}_{bytes,time,size}` 即此口径；带 `transfer_type` 标签的旧名 `vllm:kv_offload_total_bytes/total_time/size` 只对 `CPUOffloadingSpec` 更新，KvPoolSpec 下恒为 0（vllm-wzq `docs/wzq/kvpool-v2.md`）。
+46. **token 字节输入**：`Schema.keys`、`chain_keys`、`KeyChain.extend` 的 token 参数也接受 little-endian 32 位 id 的 `bytes`（`.pyi` 类型 `Tokens = Sequence[int] | bytes`），vLLM 适配层把请求的 int32 token 缓冲（`Request.prefill_token_ids`）按字节交给 SDK：262,144 token 的 key 计算约 0.3 ms（list 路径约 4 ms）。GPU 事件中属于已算过 key 的请求的块直接取该请求的 key，不再哈希。
