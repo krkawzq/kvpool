@@ -355,7 +355,7 @@ fn stats_use_the_registry_names() {
         "kvpool_router_replica_state{replica=\"n0/r0\",state=\"attached\"}",
         "kvpool_router_replica_generation{replica=\"n0/r0\"}",
         "kvpool_router_replica_reregistrations_total",
-        "kvpool_router_gpu_view_mode{replica=\"n0/r0\",mode=\"speculative\"}",
+        "kvpool_router_gpu_view_mode{mode=\"speculative\",replica=\"n0/r0\"}",
         "kvpool_router_gpu_event_gaps_total{replica=\"n0/r0\"}",
         "kvpool_router_gpu_view_error_tokens_count",
         "kvpool_router_directory_entries{node=\"n0\"}",
