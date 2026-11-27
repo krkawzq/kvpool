@@ -284,7 +284,9 @@ dependencies = [
  "kvpool-proto",
  "parking_lot",
  "serde",
+ "serde_bytes",
  "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
