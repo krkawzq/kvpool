@@ -315,7 +315,7 @@ impl NetPlane {
     }
 
     /// Every network-plane metric under its registry name
-    /// (`docs/v2/metrics.md`); labels besides `node` are in the name.
+    /// (`docs/metrics.md`); labels besides `node` are in the name.
     pub fn metrics(&self) -> Vec<(String, f64)> {
         let mut out = Vec::new();
         self.counters.export(&mut out);

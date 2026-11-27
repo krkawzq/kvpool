@@ -1,58 +1,193 @@
-# kvpool-vllm（vLLM 适配层）
+# kvpool-vllm (vLLM adapter)
 
-只做映射，不含池逻辑。依赖 `kvpool==2.0.0` 与 vLLM（vllm-wzq `wzq`，扩展点见其 `docs/wzq/kvpool-v2.md`）。核心包 `kvpool` 不得反向 import 本包。
+This adapter maps vLLM's offloading interfaces onto the kvpool SDK and contains
+no pool logic of its own. It depends on `kvpool` at the same version and on a
+vLLM build that provides the extension points listed in
+[docs/integrations/vllm.md](../../docs/integrations/vllm.md#engine-requirements).
+The core package `kvpool` never imports this package.
 
-## 配置（`kv_connector_extra_config`）
+## Configuration (`kv_connector_extra_config`)
 
 ```json
 {"spec_name": "KvPoolSpec", "spec_module_path": "kvpool_vllm.spec",
- "kvpool_socket": "/run/.../node.sock",
- "kvpool_schema_file": "runs/<run>/kvpool/schema.json",
+ "kvpool_socket": "/run/kvpool/node.sock",
+ "kvpool_schema_file": "/etc/kvpool/schema.json",
  "kvpool_replica_name": "n0/r1", "kvpool_node_name": "n0",
  "kvpool_replica_attrs": {"dynamo.instance_id": "..."},
  "blocks_per_chunk": 1, "canonical_layout": false}
 ```
 
-- `kvpool_schema_file` 是唯一权威 schema（daemon、router、frontend 共用）。启动时用 vLLM 的实际 KV 配置校验：每个被 offload 的组必须是 schema 中可缓存的 full 组，block_tokens、bytes_per_block、replication/ranks 一致；schema 中其余组只能是不可缓存；`min_useful_hit_tokens` 必须大于 vLLM 回退重算的尾部（滑窗）。任何不符都在启动时以 `SchemaMismatch` 报错并列出全部差异。没有 schema 文件时（测试）由配置推导，需 `kvpool_fingerprint`。
-- `kvpool_replica_attrs` 原样透传到 `register_replica`（另加 `vllm.engine_id`）；DP>1 时副本名追加 `/dp{index}`，attrs 里没有 `dynamo.dp_rank` 时补上 `dynamo.dp_rank = data_parallel_index` 与 `dynamo.dp_size = data_parallel_size`（与 `kvpool_dynamo.directory` 同名，一个 instance 服务本引擎的全部 DP rank；部署或 Dynamo 已给出 rank 时保留其值），否则多个 DP 副本会映射到 frontend 的同一 Target。
-- 其余可调项见 `kvpool_vllm/config.py::Settings`（`kvpool_deadline_ms`（默认 5）与 `kvpool_deadline_per_key_us`（5）/`kvpool_max_deadline_ms`（50）：同步调用等待 5 ms + 每 key 5 µs，延长部分封顶 50 ms；`kvpool_lookup_retries`（3）；`kvpool_epoch_wait_ms`（5000）；`kvpool_lease_ttl_ms`、`kvpool_gpu_staging_mib`（默认 512）、`kvpool_sharded_loads/stores`、`kvpool_populate`（默认关，建议 daemon `--prefault-host`）、`kvpool_log_level`（SDK 原生日志级别）……）。
-- 日志：适配层的 logger 名为 `vllm.kvpool_vllm.*`；`KvPoolSpec` 以 `kvpool.init_logging(logger="vllm.kvpool", level=kvpool_log_level)` 把 SDK 与传输引擎的 Rust 日志接到 `vllm.kvpool.sdk.*` 等 logger。都随 vLLM 的日志配置（`VLLM_LOGGING_LEVEL` 等）输出；`kvpool_log_level` 未设置时取 `KVPOOL_LOG`，否则 info。
+### Schema validation
 
-## 部署约束
+`kvpool_schema_file` is the single authoritative schema, shared with the
+daemon, the router and the frontend. At startup, the adapter checks it against
+vLLM's actual KV configuration:
 
-启动时（`KvPoolSpec.__init__` → `config.check_engine`）拒绝以下配置并报错，不做静默降级：
+- every offloaded group must be a cacheable full-attention group of the
+  schema, with the same `block_tokens`, `bytes_per_block` and
+  replication / ranks;
+- every other group of the schema must be uncacheable;
+- `min_useful_hit_tokens` must exceed the tail vLLM recomputes (the sliding
+  window).
 
-- `kv_connector_extra_config.sync_load_budget_bytes > 0`：同步 load 在发起的那一步就被使用，读取期间 lease 丢失（会话断开、TTL、epoch 变化）无法撤销，vLLM 只能抛 `RuntimeError`，整个引擎停止。kvpool 只走异步 load，必须为 0（默认）。
-- HiSparse host offload（`hisparse_host_num_blocks` 非空，vLLM 侧 `OffloadingCacheConfig.hisparse`）：connector 此时 offload 的是 HiSparse indexer 组而非 schema 描述的 full-attention KV，且 scheduler 会把异步 load 推迟一步。
+Any mismatch raises `SchemaMismatch` at startup, listing every difference.
+Without a schema file (in tests), the schema is derived from the
+configuration and needs `kvpool_fingerprint`.
 
-另外建议 `kv_load_failure_policy="recompute"`（见 vllm-wzq `docs/wzq/kvpool-v2.md`）。
+### Replica attributes
 
-## 映射
+`kvpool_replica_attrs` is passed unchanged to `register_replica`, with
+`vllm.engine_id` added. With DP > 1:
+
+- `/dp{index}` is appended to the replica name;
+- unless the attrs already contain `dynamo.dp_rank`, the adapter adds
+  `dynamo.dp_rank = data_parallel_index` and
+  `dynamo.dp_size = data_parallel_size`.
+
+These are the names `kvpool_dynamo.directory` uses, for an instance that
+serves all of the engine's DP ranks; a rank set by the deployment or the
+serving framework is kept. Without these attributes, several DP replicas would
+map to the same frontend target.
+
+### Other settings
+
+See `kvpool_vllm/config.py::Settings`. Among them:
+
+- `kvpool_deadline_ms` (default 5), with `kvpool_deadline_per_key_us` (5) and
+  `kvpool_max_deadline_ms` (50): a synchronous call waits 5 ms plus 5 µs per
+  key, with the extension capped at 50 ms;
+- `kvpool_lookup_retries` (3);
+- `kvpool_epoch_wait_ms` (5000);
+- `kvpool_lease_ttl_ms`;
+- `kvpool_gpu_staging_mib` (default 512);
+- `kvpool_sharded_loads` / `kvpool_sharded_stores`;
+- `kvpool_populate` (off by default; prefer the daemon's `--prefault-host`);
+- `kvpool_log_level`, the native SDK log level.
+
+### Logging
+
+- The adapter's loggers are named `vllm.kvpool_vllm.*`.
+- `KvPoolSpec` calls `kvpool.init_logging(logger="vllm.kvpool",
+  level=kvpool_log_level)`, which routes the Rust logs of the SDK and the
+  transfer engine to loggers such as `vllm.kvpool.sdk.*`.
+- All of them follow vLLM's logging configuration (`VLLM_LOGGING_LEVEL` and so
+  on). When `kvpool_log_level` is unset, `KVPOOL_LOG` applies, then `info`.
+
+## Rejected configurations
+
+At startup (`KvPoolSpec.__init__` → `config.check_engine`), the adapter
+rejects the following with an error instead of silently degrading:
+
+- **`kv_connector_extra_config.sync_load_budget_bytes > 0`.** A synchronous
+  load is used in the same step that starts it. If the lease is lost during
+  the read (session disconnect, TTL, epoch change), that cannot be undone;
+  vLLM could only raise `RuntimeError`, which stops the whole engine. kvpool
+  supports only asynchronous loads, so this must be 0 (the default).
+- **HiSparse host offload** (`hisparse_host_num_blocks` set; on the vLLM side,
+  `OffloadingCacheConfig.hisparse`). The connector would then offload the
+  HiSparse indexer group rather than the full-attention KV described by the
+  schema, and the scheduler would defer asynchronous loads by one step.
+
+`kv_load_failure_policy="recompute"` is also recommended.
+
+## Mapping
 
 | vLLM | kvpool |
 |---|---|
-| `KvPoolSpec` | 校验/推导 `Schema`；worker 侧由 `CanonicalKVCaches` 生成 `KvLayout`（每组张量 base/num_blocks/block_stride/page_bytes，`blocks_per_slot = blocks_per_chunk`）；`shards_replicated_stores` 让每个 TP rank 都提交 store |
-| `lookup` | 每个请求、每组首次 lookup 发一次 batch：`query(prefetch)` + `acquire(notify)`；lease 跨步保留（TTL），pending 从本地 lease 状态回答 `HIT_PENDING`，不再往返（B20/B22）；lease 状态每步只读一次，key 的块位置按请求缓存；vLLM 扫前缀时调用 `lookup_prefix`：第一个 key 走 `lookup`，其后由 vLLM 的 key 位置确认是同组连续块的整段，按 lease 的 ready/pending 一次回答并记录块位置（`get_load_sources` 同理整段回答）；batch 超时回 `RETRY`（vLLM 推迟到下一步），连续 `kvpool_lookup_retries` 次超时才判未命中；miss 在 `kvpool_miss_recheck_ms` 内不重问；不足 `min_useful_hit_tokens` 由 SDK 跳过（B21） |
-| lease 续期 | 持有的 lease（ready 或 pending、排队中或正在 load）自上次发出 acquire/extend 起超过 1/3 TTL 即 `extend`：lookup 时检查，`on_schedule_end` 再扫一遍（队列被队头阻塞时后面的请求不会被 lookup）。本地截止时间从**发送**时刻算，早于 daemon 收到的时刻，因而更保守 |
-| `prepare_load` / `complete_load` | 每个 lease 读一次当前状态，只取用到的槽位段（`LeaseState.slots_range`），交出槽位（附 epoch），释放尾部；完成后 `release`；准备时 lease 已丢失则 `valid=False`，worker 让该 job 失败；完成时若 lease 在读取期间丢失（会话断开/Gone、TTL 过期、epoch 变化、截断到该块之前），`complete_load` 返回这些 key，vLLM 把加载判为失败并重算整个请求 |
-| `prepare_store` / `complete_store` | 每组一次 `reserve`；一个 reservation 的全部 key 完成后 `commit(ok, failed)`；一次 store 只带一个 epoch，多组 schema 下后续组的 reservation 落在另一 epoch（期间 daemon 重启）时立即 `commit(ok=False)` 交还 |
-| `on_gpu_prefix_hit`（vllm-wzq 新 hook） | 延迟批量 `touch`（B8）；每个请求每组只 touch 尚未 touch 过的块（排队中的请求每步都会报告同一 GPU 命中） |
-| `on_gpu_kv_events`（vllm-wzq 新 hook） | BlockPool 事件按 kvpool 链规则（含与 frontend 一致的多模态 extras）转成 `GpuEvent.stored/removed/cleared`；有界映射（vLLM 块哈希 → pool key）；注册后与 `gpu_resync_requested` 时发每组 `snapshot` |
-| `get_backend_stats` / `on_worker_stats`（vllm-wzq 新 hook） | 各 rank `TransferEngine.stats()` 的累计 h2d/d2h 字节、busy、job、失败数经 worker 元数据带回 scheduler；LoadReport 填字节之和与最忙 rank 的 busy |
-| `on_schedule_end` | 释放已调度请求未用的 lease；`LoadReport` + GPU 事件 `report`；`flush()` 一次 |
-| `has_pending_work` | 仅当有待 flush 的延迟操作、待发事件或 `wakeup_fd` 可读 |
-| `OffloadingWorker` | `TransferEngine.load/store/stage/scatter/poll/wait`，`after_stream` = vLLM 计算流的实际句柄（legacy 默认流为 0，也是一个依赖）；无依赖的调用（stage 只读主机内存）不传该参数（`None`）；从 `DevicePointers` 反推 GPU 块号 |
-| TP Replicated 组 | store：rank r 只写 `shard_range`；load：submit 时 stage 本 rank 分片，下一次 `get_finished`/`wait`/expedited `submit_load`（各 rank 以相同顺序到达）经 gloo 一致确认后，在 **vLLM 计算流**上原地 all-gather（优先用 TP group 的 PyNccl，即模型自身 all-gather 所用通信器；否则 torch `device_group`），再 `scatter`；与模型 TP 集合通信串行在同一流上，各 rank 顺序一致，不会因两个通信器在并发流上交错而死锁；任一 rank stage 失败则全体回退整段 load；超过 gather 区一半容量按段切分 |
-| epoch | 每个 spec 带 epoch；worker 发现 session 的新池即 `remap`；旧 epoch 的 job 失败；worker 会话尚在重连时，新 epoch 的 store（与非分片 load）等待至多 `kvpool_epoch_wait_ms` 再提交（daemon 重启后 scheduler 可能先连上） |
+| `KvPoolSpec` | Validates or derives the `Schema`. On the worker side, `CanonicalKVCaches` produces the `KvLayout`: base, `num_blocks`, `block_stride` and `page_bytes` of each group's tensors, with `blocks_per_slot = blocks_per_chunk`. `shards_replicated_stores` makes every TP rank submit stores |
+| `lookup` | See [Lookups](#lookups) below |
+| Lease renewal | A held lease (ready or pending, queued or loading) is `extend`ed once more than 1/3 of its TTL has passed since the last acquire or extend. This is checked in `lookup`, and `on_schedule_end` scans again, because requests behind a blocked queue head are not looked up. The local deadline counts from the time of **sending**, which is earlier than when the daemon receives it, so it is conservative |
+| `prepare_load` / `complete_load` | Reads each lease's current state once, takes only the slot range it uses (`LeaseState.slots_range`), hands over the slots (with their epoch) and releases the tail. After completion it calls `release`. If the lease is already lost at preparation, `valid=False` makes the worker fail the job. If the lease is lost while the data is read (session disconnect / `Gone`, TTL expiry, epoch change, truncation before the block), `complete_load` returns those keys, and vLLM treats the load as failed and recomputes the whole request |
+| `prepare_store` / `complete_store` | One `reserve` per group, and `commit(ok, failed)` once every key of a reservation is done. A store carries a single epoch: with a multi-group schema, a later group's reservation that lands in another epoch (the daemon restarted meanwhile) is returned at once with `commit(ok=False)` |
+| `on_gpu_prefix_hit` | A deferred, batched `touch`. Each request touches each block of a group only once, because queued requests report the same GPU hit every step |
+| `on_gpu_kv_events` | BlockPool events become `GpuEvent.stored / removed / cleared`, following kvpool's chain rule (including the same multimodal extras as the frontend), through a bounded map from vLLM block hash to pool key. A per-group `snapshot` is sent after registering and on `gpu_resync_requested` |
+| `get_backend_stats` / `on_worker_stats` | Each rank's cumulative `TransferEngine.stats()` (h2d / d2h bytes, busy time, jobs, failures) travels back to the scheduler in the worker metadata. The `LoadReport` carries the byte totals and the busy time of the busiest rank |
+| `on_schedule_end` | Releases leases that scheduled requests did not use, sends the `LoadReport` and GPU events with `report`, and calls `flush()` once |
+| `has_pending_work` | True only while deferred ops wait for a flush, events wait to be sent, or `wakeup_fd` is readable |
+| `OffloadingWorker` | See [Transfers](#transfers) below |
+| TP-replicated groups | See [TP-replicated groups](#tp-replicated-groups) below |
+| Epochs | Every spec carries an epoch. A worker remaps as soon as its session reports a new pool, and jobs of the old epoch fail. While the worker session is still reconnecting, stores (and unsharded loads) for the new epoch wait up to `kvpool_epoch_wait_ms` before submitting, since after a daemon restart the scheduler may reconnect first |
 
-key 规则（与 frontend `kvpool_dynamo.identity` 逐位一致）：tenant = `cache_salt`，adapter = `lora_name\0lora_path`，多模态满块 extra = `combine_extra([mm_hash, i64le(偏移), ...])`，由核心 `kvpool.multimodal_block_extras`（请求侧）与 `kvpool.multimodal_extra`（GPU 事件侧，逐块的 `(mm_hash, 偏移)`）计算。
+### Lookups
 
-## 不做
+- **First lookup.** A request's first lookup in each group sends one batch,
+  `query(prefetch)` plus `acquire(notify)`.
+- **Later lookups.** The lease is kept across steps (with a TTL), and pending
+  blocks are answered `HIT_PENDING` from the local lease state, with no round
+  trip. Each lease's state is read once per step, and the block positions of
+  keys are cached per request.
+- **Prefix scans.** vLLM calls `lookup_prefix`. The first key goes through
+  `lookup`. If vLLM's key positions confirm that the following keys are
+  contiguous blocks of the same group, the adapter answers the whole run at
+  once from the lease's ready / pending counts and records the block
+  positions; `get_load_sources` works the same way.
+- **Timeouts.** A batch that times out answers `RETRY`, so vLLM defers the
+  request to the next step. It counts as a miss only after
+  `kvpool_lookup_retries` consecutive timeouts.
+- **Misses** are not asked again within `kvpool_miss_recheck_ms`.
+- **Short hits.** The SDK skips hits shorter than `min_useful_hit_tokens`.
 
-不计算 key 规则（调用 `Schema.keys`/`KeyChain`）、不管理槽位、不做退避与重连、不实现传输；只池化 full-attention 组（滑窗/递归组的 offload 会在启动时报错）。
+### Transfers
 
-## 测试
+`OffloadingWorker` maps onto `TransferEngine.load / store / stage / scatter /
+poll / wait`.
 
-- `tests/`：CPU（fake daemon：`KVPOOL_FAKE_SERVER=.../examples/fake_server`；vLLM 用 vllm-wzq 源码）。
-- `bench/sched_overhead.py`：按 vLLM 的调用顺序（`lookup_prefix`、prepare_load、`get_load_sources`、complete_load、GPU 事件；`--per-key` 为逐块的 lookup/get_load_source）重放一个长前缀请求，打印各 hook 的 scheduler 侧耗时（fake daemon 或 `--socket` 真实 daemon）。
-- `bench/tp_shard_check.py`：真实 daemon + N 卡（`--ranks`），校验 TP 分片 store/load 字节正确、计时（all-gather 与计算流上的模拟 TP 集合通信交替），并重启 daemon 验证重连与 remap。
+- `after_stream` is the actual handle of vLLM's compute stream. The legacy
+  default stream is 0, which is also a dependency.
+- Calls with no dependency (stage only reads host memory) pass `None`.
+- GPU block numbers are derived from `DevicePointers`.
+
+### TP-replicated groups
+
+- **Store.** Rank r writes only its `shard_range`.
+- **Load.**
+  1. At submit, each rank stages its own shard.
+  2. At the next `get_finished` / `wait` / expedited `submit_load`, which all
+     ranks reach in the same order, the ranks confirm agreement over gloo.
+  3. They then all-gather in place on **vLLM's compute stream**, preferring
+     the TP group's PyNccl communicator (the one the model's own all-gathers
+     use) and otherwise torch's `device_group`.
+  4. Each rank calls `scatter`.
+
+  Running on the same stream as the model's TP collectives keeps the order
+  identical on every rank, so two communicators can never interleave on
+  concurrent streams and deadlock.
+- **Fallbacks.** If any rank fails to stage, all ranks fall back to a full
+  load. Loads larger than half the gather area are split into segments.
+
+### Key rule
+
+The key rule matches the frontend's `kvpool_dynamo.identity` bit for bit:
+
+- the tenant is `cache_salt`;
+- the adapter id is `lora_name\0lora_path`;
+- the extra of a full multimodal block is `combine_extra([mm_hash,
+  i64le(offset), ...])`.
+
+The core computes the extras: `kvpool.multimodal_block_extras` on the request
+side, and `kvpool.multimodal_extra` on the GPU event side (per block, from
+`(mm_hash, offset)`).
+
+## Out of scope
+
+This adapter does not compute the key rule (it calls `Schema.keys` /
+`KeyChain`), manage slots, back off, reconnect or implement transfers. It
+pools only full-attention groups; offloading a sliding-window or recurrent
+group is an error at startup.
+
+## Tests
+
+- `tests/` run on CPU, against the SDK's fake daemon
+  (`KVPOOL_FAKE_SERVER=.../examples/fake_server`) and vLLM imported from
+  source.
+- `bench/sched_overhead.py` replays one long-prefix request in vLLM's call
+  order and prints the scheduler-side time of each hook:
+  - the order is `lookup_prefix`, `prepare_load`, `get_load_sources`,
+    `complete_load`, then GPU events;
+  - `--per-key` uses the per-block `lookup` / `get_load_source` instead;
+  - it runs against the fake daemon, or a real daemon with `--socket`.
+- `bench/tp_shard_check.py` uses a real daemon and N GPUs (`--ranks`). It:
+  - checks that the bytes of TP-sharded stores and loads are correct;
+  - times them, interleaving the all-gathers with simulated TP collectives on
+    the compute stream;
+  - restarts the daemon to verify reconnection and remapping.

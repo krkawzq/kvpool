@@ -1,66 +1,251 @@
-# kvpool-node：节点 KV 池守护进程
+# kvpool-node: the node KV pool daemon
 
-每个节点一个进程，节点上所有副本共享它管理的 host 池与磁盘层。源码：`crates/kvpool-core`（索引、key、槽位头）与 `crates/kvpool-node`（本地面 C1：`node`、`server`、`session`、`hostpool`、`disk`、`writeback`、`promote`、`telemetry`、`metrics`；网络面 C2：`net/`、`dir`、`publish`）。语义的权威定义见 [v2/contract.md](v2/contract.md) §3、§4、§7，指标见 [v2/metrics.md](v2/metrics.md)。
+Run one `kvpool-node` per node. Every replica on the node shares the host pool
+and disk tier it manages. The index, keys and slot header live in
+`crates/kvpool-core`. `crates/kvpool-node` holds the daemon in two parts:
 
-## Schema 与 slot class
+- the **local plane**: `node`, `server`, `session`, `hostpool`, `disk`,
+  `writeback`, `promote`, `telemetry`, `metrics`;
+- the **network plane**: `net/`, `dir`, `publish`.
 
-- daemon 只认 `--schema` 给出的 Schema JSON（`kvpool_core::Schema`：`name`、`fingerprint`、`block_tokens`、`min_useful_hit_tokens`、`groups`）。每个 `cacheable` 组的 `bytes_per_block` 决定一个 slot class：槽位 = 数据 + 512 B 槽位头（在槽位末尾），按 4 KiB 对齐；同样大小的组共用一个 class。每个 class 有独立的预算与 LRU。
-- 会话 hello 时用 `check_compatible` 比对 schema：fingerprint、block_tokens、min_useful_hit_tokens 与全部组必须完全相同（名字可不同），否则 `SchemaMismatch`。
-- 本部署：组 8（`full`，116,928 B/块，`replicated` 4 rank），槽位 118,784 B。
-- key 规则（`kvpool_core::key`，唯一实现）：`ns = xxh3_64(fp ‖ tenant_salt [‖ "\0lora:" ‖ adapter_id] ‖ "\0kvgroup:" ‖ group)`，`key_i = max(1, xxh3_128(ns ‖ key_{i-1} ‖ tokens_i [‖ extra_i]))`，0 表示无父块。`extra_i` 是可选的每块内容哈希（多模态）。目录与 router 只用低 64 位做定价相关的结构，数据都按槽位头的完整 key 校验。
+The authoritative semantics are in [contract.md](contract.md) §3, §4 and §7.
+The metrics are in [metrics.md](metrics.md).
 
-## host 池
+## Schema and slot classes
 
-- 每个 class 按 NUMA 分区（`--numa auto` 为全部有内存的节点、权重 1；或 `NODE[:WEIGHT],...`），每个分区若干 memfd 段，映射前 `mbind` 到该节点（`--no-mbind` 关闭），段尺寸封印（seal）。拆成多段是为了并行分配：内核对单个 shmem 文件的缺页插入是串行的。
-- 会话 hello 时声明 NUMA；`reserve` 与填充优先分配在请求方的 NUMA，读取允许跨 NUMA。
-- `--hugetlb off|auto|2m|1g`（默认 `auto`：有足够空闲大页时用 `MFD_HUGETLB`，否则 4 KiB 页）。传输引擎在 4 KiB 页下也能达到目标带宽，部署使用 `off`。
-- 预触：`--prefault-host` 启动即逐页预触整个池；否则在第一个带 `populate` 的 worker hello 时预触。预触对每页做一次字节与自身的原子 compare-exchange，服务期间 worker 并发写入不丢失。
-- worker 会话（`want_pool_fds`）在 hello 回复里经 SCM_RIGHTS 收到全部段的 memfd，按 `PoolInfo.classes[].segments[]` 映射。daemon 是唯一的分配者。
+- The daemon accepts only the Schema JSON given by `--schema`
+  (`kvpool_core::Schema`), with the fields `name`, `fingerprint`,
+  `block_tokens`, `min_useful_hit_tokens` and `groups`.
+- Each `cacheable` group's `bytes_per_block` defines a slot class. A slot is
+  the block data followed by a 512 B slot header at the end, rounded up to a
+  multiple of 4 KiB. Groups with the same block size share a class. Each class
+  has its own budget and LRU.
+- At session `hello`, `check_compatible` compares the client's schema with the
+  daemon's. The fingerprint, `block_tokens`, `min_useful_hit_tokens` and every
+  group must match exactly; only the names may differ. Otherwise the session
+  is rejected with `SchemaMismatch`.
+- Example: a full-attention group of 116,928 B per block, replicated across 4
+  TP ranks, uses a 118,784 B slot.
 
-## 索引、分配与驱逐
+### Key rule
 
-- 64 分片（`BlockKey::shard() = (key >> 122) % 64`），每片一把锁；多 key 操作按分片升序逐片加锁，不跨调用持锁，没有节点级全局锁。分片锁等待计入 `kvpool_daemon_shard_lock_wait_seconds_total`。
-- 每个条目：parent、class、host/disk 副本（各自 `Filling|Ready`，带槽位与代次）、pin、soft pin、命中数、子树关系。**持有** = 至少一个 `Ready` 副本；目录事件只在持有状态翻转时产生。
-- 驱逐：分配时按需驱逐，`tick` 在超过 `--high-watermark`（0.90）时驱逐到 `--low-watermark`（0.85）。非最后副本可随时丢弃；最后副本只从叶子（没有被持有的子块）按 SLRU 驱逐（probation 先于 protected，第二次命中晋升，protected 上限 `--protected-fraction` 0.8）。损坏或被回收的块连同持有子树一起回收，链中不留空洞。
-- 写入方拥有的槽位只由写入方结束：reservation、远端填充、提升、写回在写入方报告之前不回到分配器。未 commit 就被放弃的 reservation（TTL 到期、会话关闭）进入隔离区 `--quarantine-ms`（默认 30 s，须大于引擎 store 的最长时延）后才回收；RDMA release 失败或磁盘 ring 卡死时可能仍被写的槽位**退役**，永不再分配（`kvpool_daemon_retired_slots`）。
-- soft pin：`pin_prefix(keys, ttl)` 只延长不缩短，到期解除，没有永久 pin。
+`kvpool_core::key` is the only implementation of the key rule:
 
-## 磁盘层
+```text
+ns    = xxh3_64(fp ‖ tenant_salt [‖ "\0lora:" ‖ adapter_id] ‖ "\0kvgroup:" ‖ group)
+key_i = max(1, xxh3_128(ns ‖ key_{i-1} ‖ tokens_i [‖ extra_i]))
+```
 
-- `--disk DIR:GIB[:WEIGHT]`（每设备一个，可重复）：目录下每个 class 一个预分配文件 `slots-c<k>.bin` 与描述文件 `slots-c<k>.meta`（格式、schema 指纹、几何）。启动时描述一致的文件扫描槽位头恢复索引（热启动），指纹或几何不符、缺少描述的文件整体重建。恢复块的数据 CRC 在首次提升时校验（`--no-verify-crc` 只校验头）。
-- 选择性写回：host-ready 且无磁盘副本的块，满足任一条件才写盘：命中至少 `--writeback-min-hits`（1）次、链深度至少 `--writeback-min-chain-blocks`（8）、class 的 host 占用超过 `--writeback-pressure-watermark`（0.75）后全量写回。批大小 `--writeback-batch`、在途批数 `--writeback-inflight`。
-- 提升（磁盘→host）带准入：host 占用低于 `--promote-free-watermark`（0.80）时全部接纳，否则块须近期被请求至少 `--promote-min-frequency`（2）次（衰减的 count-min sketch）；第一个被拒的块截断这一段；在途上限 `--promote-inflight` 块。
-- I/O：O_DIRECT + io_uring，每设备 `--io-rings` 个 ring、每 ring `--io-queue-depth` 在途；读优先，连续 `--io-read-burst` 个读后让一次写。host 池不超过 `--fixed-buffer-max-gib`（64）时注册为 fixed buffer（`--no-fixed-buffers` 关闭）。
-- 设备第一次 I/O 出错（或启动扫描失败、ring 本身出错）即下线该设备：其上副本按丢失处理，写回改落其他设备，进程不终止。
+- A parent key of 0 means "no parent block".
+- `extra_i` is an optional per-block content hash, used for multimodal input.
+- The directory and the router use only the low 64 bits, and only in
+  structures where a collision can affect nothing but pricing. All data is
+  validated against the full key stored in the slot header.
 
-## 会话（Unix socket `--socket`）
+## Host pool
 
-帧 `[u32 len][u32 flags][u64 req_id][msgpack body]`，可多路复用、回复乱序；第一帧必须是 `hello`（主版本不等回 `version_mismatch` 后关闭）。scheduler/worker 角色的会话操作都在 `batch` 里（每个 op 独立，带 epoch 时不符的 op 回 `epoch_changed`）：
+- **NUMA partitions.** Each class is partitioned by NUMA node. `--numa auto`
+  uses every node that has memory, with weight 1; `NODE[:WEIGHT],...` sets the
+  nodes and weights explicitly.
+- **Segments.** Each partition consists of several memfd segments. Each
+  segment is `mbind`-ed to its NUMA node before it is mapped (`--no-mbind`
+  disables this), and its size is sealed. The pool is split into many segments
+  so that allocation can run in parallel: the kernel serializes page-fault
+  insertion within a single shmem file.
+- **NUMA-aware allocation.** A session declares its NUMA node at `hello`.
+  `reserve` and fills prefer the requester's node; reads may cross nodes.
+- **Huge pages.** `--hugetlb off|auto|2m|1g` (default `auto`). With `auto`,
+  the daemon uses `MFD_HUGETLB` when enough free huge pages exist and 4 KiB
+  pages otherwise. The transfer engine reaches its target bandwidth with
+  4 KiB pages too, so huge pages are optional.
+- **Prefaulting.** With `--prefault-host`, the daemon touches the whole pool at
+  startup; otherwise it does so at the first worker `hello` that asks for
+  `populate`. Each page gets one atomic compare-exchange of a byte with itself,
+  so concurrent worker writes are never lost.
+- **Mapping.** A worker session (`want_pool_fds`) receives the memfd of every
+  segment over `SCM_RIGHTS` in the `hello` reply and maps them as described by
+  `PoolInfo.classes[].segments[]`. The daemon is the only allocator.
 
-| op | 语义 |
+## Index, allocation and eviction
+
+- **Shards.** The index has 64 shards (`BlockKey::shard() = (key >> 122) %
+  64`), each with its own lock. A multi-key operation locks shards one at a
+  time in ascending order and never holds a lock across calls; there is no
+  node-wide lock. Time spent waiting for shard locks is counted in
+  `kvpool_daemon_shard_lock_wait_seconds_total`.
+- **Entries.** Each entry records its parent, class, host and disk copies
+  (each `Filling` or `Ready`, with a slot and a generation), pins, soft pin,
+  hit count and subtree links. A block is **held** when at least one copy is
+  `Ready`. Directory events are emitted only when the held state flips.
+- **Eviction.** The allocator evicts on demand. `tick` also evicts down to
+  `--low-watermark` (0.85) once usage passes `--high-watermark` (0.90). A copy
+  that is not the block's last copy can be dropped at any time. A last copy is
+  evicted only from a leaf (a block with no held children), in SLRU order:
+  probation before protected, promotion to protected on the second hit, and
+  protected capped at `--protected-fraction` (0.8). A damaged or reclaimed block
+  is reclaimed together with its held subtree, so no chain is left with a hole.
+- **Writer-owned slots.** A slot handed to a writer is ended only by that
+  writer. Reservations, remote fills, promotions and write-backs do not return
+  their slots to the allocator before the writer reports.
+  - **Quarantine.** A reservation abandoned without a commit (its TTL expired
+    or its session closed) is quarantined for `--quarantine-ms` (default 30 s)
+    before reuse. This value must exceed the engine's longest store latency.
+  - **Retirement.** A slot that may still be written, after a failed RDMA
+    release or a stuck disk ring, is *retired* and never allocated again
+    (`kvpool_daemon_retired_slots`).
+- **Soft pins.** `pin_prefix(keys, ttl)` only ever extends a pin and expires
+  on its own. There are no permanent pins.
+
+## Disk tier
+
+- **Slot files.** `--disk DIR:GIB[:WEIGHT]` can be repeated, one per device.
+  Each directory holds, per class, a preallocated slot file `slots-c<k>.bin`
+  and a descriptor `slots-c<k>.meta` (format, schema fingerprint, geometry).
+- **Warm restart.** At startup, the daemon recovers the index by scanning the
+  slot headers of every file whose descriptor matches. A file whose
+  fingerprint or geometry differs, or that has no descriptor, is rebuilt. The
+  data CRC of a recovered block is checked on its first promotion
+  (`--no-verify-crc` checks only the header).
+- **Selective write-back.** A host-ready block without a disk copy is written
+  to disk only if one of these holds:
+  - it has been hit at least `--writeback-min-hits` (1) times;
+  - its chain is at least `--writeback-min-chain-blocks` (8) blocks deep;
+  - the class's host usage is above `--writeback-pressure-watermark` (0.75),
+    in which case everything is written back.
+
+  The batch size is `--writeback-batch` and the number of batches in flight is
+  `--writeback-inflight`.
+- **Promotion (disk → host) with admission.** While host usage is below
+  `--promote-free-watermark` (0.80), every promotion is admitted. Above it, a
+  block must have been requested at least `--promote-min-frequency` (2) times
+  recently, as counted by a decaying count-min sketch. The first rejected
+  block cuts the run there. At most `--promote-inflight` blocks are promoted
+  at a time.
+- **I/O.** O_DIRECT with io_uring: `--io-rings` rings per device and
+  `--io-queue-depth` requests in flight per ring. Reads have priority; after
+  `--io-read-burst` consecutive reads, one write goes through. When the host
+  pool is at most `--fixed-buffer-max-gib` (64), it is registered as an
+  io_uring fixed buffer (`--no-fixed-buffers` disables this).
+- **Device failure.** On a device's first I/O error (or a failed startup scan,
+  or an error of the ring itself), the device is taken offline. Its copies are
+  treated as lost, write-back goes to the remaining devices, and the process
+  keeps running.
+
+## Sessions (Unix socket `--socket`)
+
+Frames are `[u32 len][u32 flags][u64 req_id][msgpack body]`. Requests can be
+multiplexed and replies may arrive out of order. The first frame must be a
+`hello`; on a major version mismatch the daemon replies `version_mismatch` and
+closes the connection. Scheduler and worker sessions send their cache
+operations inside a `batch`. Each op is independent; when the batch carries an
+epoch that does not match, every op fails with `epoch_changed`.
+
+| Op | Semantics |
 | --- | --- |
-| `query` | `prefix{ready, pending, eta_ms, tiers, busy_retry_ms}`：前导 host-ready 数；`prefetch` 时之后依次发起磁盘提升与远端拉取，**只有被接纳的填充才计入 pending**；填充预算满时报告 `busy_retry_ms`。不 pin |
-| `acquire` | pin 前导 host-ready 或填充中的块，返回 `lease{ready, pending, slots, expires_in_ms}`；不发起填充；lease 跨步保留，带 TTL |
-| `lease_state` / `extend` / `release` | 查询、续期、从某位置释放（`release(0)` 幂等） |
-| `reserve` / `commit` | 为新块预留槽位（`None` = 已存在或无空间），写入方写完数据区后 commit，daemon 写槽位头（crc32c）并发布 |
-| `touch` / `pin_prefix` | GPU 命中后刷新热度；soft pin |
-| `register_replica` / `report_load` / `gpu_events` | 稳定副本名注册（同名就地替换，generation+1）、每步负载、GPU 前缀缓存事件（含 `snapshot`） |
+| `query` | Returns `prefix{ready, pending, eta_ms, tiers, busy_retry_ms}`, where `ready` is the number of leading host-ready blocks. With `prefetch`, the daemon then starts disk promotions and remote pulls for the following blocks; only fills that were admitted count as `pending`. When the fill budget is exhausted the reply carries `busy_retry_ms`. Pins nothing |
+| `acquire` | Pins the leading host-ready or filling blocks and returns `lease{ready, pending, slots, expires_in_ms}`. Starts no fills. A lease persists across steps and has a TTL |
+| `lease_state` / `extend` / `release` | Read a lease's state, extend its TTL, or release it from a position (`release(0)` is idempotent) |
+| `reserve` / `commit` | Reserve slots for new blocks (`None` means the block exists already or there is no space). After writing the data area, the writer commits; the daemon writes the slot header (crc32c) and publishes the block |
+| `touch` / `pin_prefix` | Refresh recency after a GPU hit; set a soft pin |
+| `register_replica` / `report_load` / `gpu_events` | Register a replica under a stable name (re-registering the same name replaces it in place with generation + 1), report per-step load, report GPU prefix cache events (including `snapshot`) |
 
-会话事件（`EVENT` 帧）：`lease_update`、`lease_lost`、`query_ready`、`reservation_lost`、`gpu_resync_requested`。连接关闭即释放该会话全部 pin 与 reservation（reservation 槽位进入隔离区）。
+Session events (`EVENT` frames): `lease_update`, `lease_lost`, `query_ready`,
+`reservation_lost`, `gpu_resync_requested`. When a connection closes, every
+pin and reservation of its session is released, and the reservation slots go
+into quarantine.
 
-## 跨节点（TCP `--peer-listen`）
+## Cross-node transfer (TCP `--peer-listen`)
 
-- 只接受 loopback、`--peers` 与 `--trusted-hosts` 中的地址（`--allow-any-host` 取消限制）。角色权限：`net_hello`/`peer_*` 仅 peer，`subscribe`/`resync` 为 router/peer/tool，`gather` 仅 router。
-- RDMA：`--rails` 每个 UCX 设备一条 rail（`mlx5_N` 固定到一块网卡，`ucx` 由 UCX 自选，`loopback*` 仅测试），需 `nixl` feature。每条 rail 启动时注册整个池；打不开或注册失败的 rail 记为 down，以其余 rail 启动，全部失败才退出。
-- 拉取：`peer_acquire`（源端以 TTL `--read-lease-ttl-ms` pin，紧随授予前缀的仅磁盘块由源端先提升，报告 `promoting` 与 `retry_after_ms`）→ 按 rail 均分为连续区间 RDMA READ → 各 rail 完成即在工作线程并行校验槽位头与数据 crc32c → `peer_release{read_bytes}`（`intact = false` 表示 lease 已过期，丢弃读到的一切）。源端报告 promoting 时在 `--fill-deadline-ms`（2000）内分轮继续。远端填充预算 `--fill-inflight-blocks` 按块部分接纳。
-- 失败粒度：块级（gone、代次变化、CRC 不符）只影响该 key/run；rail 错误或超时只对该 peer 停用该 rail（退避），其块由其余 rail 重读；release 失败的 rail 永久停用、目的槽位退役；只有 peer 不可达才对整个 peer 指数退避（`--peer-backoff-min-ms`/`--peer-backoff-max-ms`）。rail 请求的截止时间按排队字节与实测带宽计算（×4 + 10 ms，下限 50 ms，上限 lease 的 1/2）。
-- 目录同步：daemon 订阅全部 peer；按分片流式快照，再收带 `(shard, seq)` 的增量；某分片出现缺口只 `resync` 该分片；订阅方积压超过 `--subscriber-backlog` 时停发增量、回落后对受影响分片 `dir_reset` 并重发快照，不断开连接；心跳每秒一次带各分片 seq。
-- 遥测（`subscribe{telemetry:true}`，router 用）：`replicas`（含 attached 状态）、`replica_load`、`gpu_events`（每 generation 序号从 1 开始，首帧含 snapshot）、`node_stats`（每秒；promote/writeback/rdma_pull 的 bytes/ops/busy_us/failures，`rdma_granted_bytes` 与 `rdma_read_bytes` 分开，rail/设备健康）。
-- `gather{group, keys, parents, sources, promote}`：router 选定副本后让该节点立即提升与拉取，不为任何人 pin，与副本随后的 query 幂等。
+### Access control
 
-## 观测与运行
+- The peer port accepts connections only from loopback and from addresses in
+  `--peers` and `--trusted-hosts`; `--allow-any-host` lifts the restriction.
+- Roles limit what a connection may send: `net_hello` and `peer_*` are for
+  peers only; `subscribe` and `resync` for routers, peers and tools; `gather`
+  for routers only.
 
-- Prometheus：`--metrics-listen`（如 `0.0.0.0:9701`）的 `/metrics`；`stats` RPC 返回同名计数（标签按字母序，不含 `node`）。名字见 [v2/metrics.md](v2/metrics.md)。
-- 日志：`KVPOOL_LOG`（tracing EnvFilter，默认 `info`）。采样 trace 以 target `kvpool::trace` 输出 JSON 记录（pull 与 promote），采样率 `--trace-sample`（默认 0.01，0 关闭），不受 `KVPOOL_LOG` 级别影响。
-- 退出：SIGTERM/SIGINT → 停止 accept 并关闭全部连接 → 等待在途写回、提升与拉取（至多 `--shutdown-timeout-ms`）→ 关闭 rail；第二个信号立即退出。host 池内容随进程消失，磁盘层保留。
-- daemon 不建立 CUDA 上下文；RDMA 注册由 daemon 负责，与 worker 的 CUDA 注册无关。
+### Rails
+
+- `--rails` sets up one rail per UCX device. An `mlx5_N` name pins the rail
+  to one NIC; `ucx` lets UCX pick the transport; `loopback*` is for tests
+  only. Rails need the `nixl` feature.
+- At startup every rail registers the whole pool. A rail that cannot be opened
+  or registered is marked down and the daemon starts with the rest; it exits
+  only if every rail fails.
+
+### Pulls
+
+1. `peer_acquire`: the source pins the granted blocks with a TTL of
+   `--read-lease-ttl-ms`. If the blocks right after the granted prefix exist
+   only on the source's disk, the source promotes them first and reports
+   `promoting` and `retry_after_ms`.
+2. RDMA READ: the blocks are split into contiguous ranges, one per rail.
+3. Validation: as each rail completes, worker threads check the slot header
+   and data crc32c of its blocks in parallel.
+4. `peer_release{read_bytes}`: a reply of `intact = false` means the lease
+   expired, and everything read under it is discarded.
+
+While the source reports `promoting`, the puller keeps going in rounds for up
+to `--fill-deadline-ms` (2000). The remote fill budget
+(`--fill-inflight-blocks`) admits runs partially, block by block.
+
+### Failure granularity
+
+- **Block errors** (gone, generation changed, CRC mismatch) affect only that
+  key or run.
+- **Rail errors** or timeouts disable that rail for that peer, with back-off;
+  the other rails re-read its blocks. A rail whose release fails is disabled
+  permanently, and its destination slots are retired.
+- **Peer errors**: only an unreachable peer is backed off as a whole,
+  exponentially (`--peer-backoff-min-ms` / `--peer-backoff-max-ms`).
+
+A rail request's deadline is the rail's queued bytes divided by its measured
+bandwidth, times 4, plus 10 ms. It is at least 50 ms and at most half the
+lease.
+
+### Directory sync
+
+- Each daemon subscribes to every peer. It first receives a snapshot streamed
+  shard by shard, then deltas tagged with `(shard, seq)`.
+- A gap in one shard triggers a `resync` of that shard only.
+- When a subscriber's backlog exceeds `--subscriber-backlog`, the publisher
+  stops sending deltas. Once the backlog drains, it sends `dir_reset` for the
+  affected shards and resends their snapshots; the connection stays open.
+- A heartbeat carrying each shard's seq goes out every second.
+
+### Telemetry and gathers
+
+- **Telemetry** (`subscribe{telemetry: true}`, used by the router):
+  - `replicas`, including whether each replica is attached;
+  - `replica_load`;
+  - `gpu_events`, numbered from 1 within each generation, with a snapshot in
+    the first frame;
+  - `node_stats` every second: bytes, ops, busy time and failures of promote,
+    write-back and RDMA pull; `rdma_granted_bytes` and `rdma_read_bytes`
+    separately; rail and device health.
+- **Gathers** (`gather{group, keys, parents, sources, promote}`): once the
+  router has chosen a replica, it asks that node to promote and pull the
+  request's blocks right away. A gather pins nothing for anyone, and the
+  replica's later `query` is idempotent with it.
+
+## Observability and operation
+
+- **Metrics.** Prometheus `/metrics` on `--metrics-listen` (for example
+  `0.0.0.0:9701`). The `stats` RPC returns the same counters, with labels in
+  alphabetical order and without `node`. The names are listed in
+  [metrics.md](metrics.md).
+- **Logs.** `KVPOOL_LOG` is a tracing EnvFilter (default `info`).
+- **Traces.** Sampled JSON records of pulls and promotions go to target
+  `kvpool::trace`, at the rate set by `--trace-sample` (default 0.01; 0
+  disables them). They are emitted regardless of the `KVPOOL_LOG` level.
+- **Shutdown.**
+  1. On SIGTERM or SIGINT, the daemon stops accepting and closes every
+     connection.
+  2. It waits for in-flight write-backs, promotions and pulls, for at most
+     `--shutdown-timeout-ms`.
+  3. It closes the rails.
+
+  A second signal exits immediately. The host pool's contents are lost when
+  the process exits; the disk tier is kept.
+- **No CUDA.** The daemon never creates a CUDA context. It does its own RDMA
+  registration, independent of the workers' CUDA registration.

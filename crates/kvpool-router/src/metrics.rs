@@ -1,6 +1,6 @@
 //! Metric building blocks: histograms, one exposition writer that produces
 //! both the Prometheus text format and the `stats` RPC map (same names, see
-//! `docs/v2/metrics.md`), and a minimal HTTP endpoint for `/metrics`.
+//! `docs/metrics.md`), and a minimal HTTP endpoint for `/metrics`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

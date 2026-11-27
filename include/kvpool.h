@@ -19,7 +19,7 @@
  *    yields KVPOOL_BUFFER_TOO_SMALL with the required length in *out_len.
  *  - Complex records (load reports, replica specs, GPU events) are passed as
  *    MessagePack bodies with the field names of the wire protocol
- *    (crates/kvpool-proto, docs/v2/contract.md).
+ *    (crates/kvpool-proto, docs/contract.md).
  */
 #ifndef KVPOOL_H
 #define KVPOOL_H

@@ -1,6 +1,6 @@
 //! Counters of the network plane, kept as atomics so the hot paths never
 //! take a lock to count, and exported under the names of the metrics
-//! registry (`docs/v2/metrics.md`).
+//! registry (`docs/metrics.md`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};

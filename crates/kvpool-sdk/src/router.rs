@@ -967,7 +967,7 @@ impl RouterClient {
         self.inner.sel.lock().active
     }
 
-    /// SDK metrics of this client (`docs/v2/metrics.md`), keyed by series.
+    /// SDK metrics of this client (`docs/metrics.md`), keyed by series.
     pub fn metrics(&self) -> BTreeMap<String, f64> {
         self.inner.metrics.export()
     }

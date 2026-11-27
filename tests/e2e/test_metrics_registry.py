@@ -1,4 +1,4 @@
-"""The metrics registry (`docs/v2/metrics.md`) against what the running
+"""The metrics registry (`docs/metrics.md`) against what the running
 components export: every series a daemon's or router's `/metrics`, an SDK
 session's or a router client's `stats()` carries is a registered name of
 its section, and every registered daemon and router name is exported once
@@ -16,7 +16,7 @@ from conftest import BLOCK_TOKENS, GROUP, Cluster, wait_until
 from mock_engine import MockFrontend
 from workload import Conversation, Workload, start_engines, wait_directory
 
-REGISTRY = Path(__file__).resolve().parents[2] / "docs" / "v2" / "metrics.md"
+REGISTRY = Path(__file__).resolve().parents[2] / "docs" / "metrics.md"
 _ROW = re.compile(r"^\| `(kvpool_[a-z0-9_]+)` \|")
 _HIST = ("_bucket", "_sum", "_count")
 

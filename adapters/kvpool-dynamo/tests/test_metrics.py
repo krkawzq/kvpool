@@ -1,4 +1,4 @@
-"""The plugin's exported series match the registry in docs/v2/metrics.md."""
+"""The plugin's exported series match the registry in docs/metrics.md."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ import kvpool
 from kvpool_dynamo import LearnedDirectory, MediaSpan, Placer, replica_attrs
 from kvpool_dynamo.testing import FakeRouter, routed
 
-METRICS_MD = Path(__file__).resolve().parents[3] / "docs" / "v2" / "metrics.md"
-SECTION = "## Dynamo frontend 插件（G）"
+METRICS_MD = Path(__file__).resolve().parents[3] / "docs" / "metrics.md"
+SECTION = "## Dynamo frontend plugin"
 PREFIX = "kvpool_dynamo_"
 
 

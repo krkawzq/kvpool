@@ -126,7 +126,7 @@ pub enum FrontResponse {
 }
 
 /// Counters and labels for tools (`tmp/kvpool_probe.py` and the like). The
-/// names are those of the metrics registry (`docs/v2/metrics.md`).
+/// names are those of the metrics registry (`docs/metrics.md`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatsReply {

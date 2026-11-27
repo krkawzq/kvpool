@@ -1778,7 +1778,7 @@ impl TransferEngine {
         Ok(results.into_iter().map(|inner| JobResult { inner }).collect())
     }
 
-    /// Transfer metrics (`kvpool_transfer_*` of `docs/v2/metrics.md`).
+    /// Transfer metrics (`kvpool_transfer_*` of `docs/metrics.md`).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         metrics_dict(py, self.inner.stats().metrics())
     }

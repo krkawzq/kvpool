@@ -9,7 +9,7 @@ the Prometheus endpoints. Binaries come from `KVPOOL_NODE_BIN` /
 `KVPOOL_ROUTER_BIN` (see `env.sh`); missing ones are built with cargo.
 
 Slot files need O_DIRECT, so scratch directories live under
-`KVPOOL_E2E_SCRATCH` (on /nvme, not the pod's tmpfs).
+`KVPOOL_E2E_SCRATCH`, which must not be on tmpfs.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ BACKENDS = ("vllm", "dynamo", "sglang", "torch")
 
 class _BackendBlocker(importlib.abc.MetaPathFinder):
     """Fails any import of an inference backend: the core and the mock
-    engine must work without them (design §4.3)."""
+    engine must work without them (design §3.3)."""
 
     def find_spec(self, name: str, path: object = None, target: object = None) -> None:
         if name.split(".")[0] in BACKENDS:
@@ -49,7 +49,7 @@ sys.meta_path.insert(0, _BackendBlocker())
 import kvpool  # noqa: E402  (after the blocker: kvpool must import without a backend)
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRATCH = Path(os.environ.get("KVPOOL_E2E_SCRATCH", "/nvme/wangzhongqi/kvpool-v2-scratch/e2e"))
+SCRATCH = Path(os.environ.get("KVPOOL_E2E_SCRATCH", ROOT / "target" / "e2e-scratch"))
 
 # Schema shared by daemons, routers and engines: one full-attention group of
 # 8 KiB slots (7680 data bytes plus the 512-byte header).

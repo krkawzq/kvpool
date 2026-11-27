@@ -1,4 +1,4 @@
-"""Consistency of the SGLang HiCache L3 mapping (docs/v2/sglang-mapping.md):
+"""Consistency of the SGLang HiCache L3 mapping (docs/integrations/sglang.md):
 a `HiCacheStorage`-shaped backend over the public `kvpool` API, driven the
 way SGLang's cache controller drives it."""
 

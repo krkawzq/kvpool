@@ -1,6 +1,6 @@
 //! kvpool node daemon.
 //!
-//! Module ownership (see `docs/v2/contract.md`, kvpool-node):
+//! Module ownership (see `docs/contract.md`, kvpool-node):
 //!
 //! - B0 (frozen): [`iface`], the contract between the two planes;
 //! - C1 local plane: [`config`], [`node`], [`server`], [`session`],

@@ -1,4 +1,4 @@
-//! SDK metrics (`docs/v2/metrics.md`, prefix `kvpool_sdk_`).
+//! SDK metrics (`docs/metrics.md`, prefix `kvpool_sdk_`).
 //!
 //! Values are exported as a flat map from series name to value, the same
 //! shape as the daemon's `stats` reply: a labelled series is keyed

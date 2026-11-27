@@ -3,7 +3,7 @@
 //! protocol only, as engines, routers and peers drive it.
 //!
 //! Slot files need a filesystem with O_DIRECT, so scratch directories go to
-//! `KVPOOL_TEST_DIR` when set (a CPU pod's /tmp is tmpfs). Pulls between two
+//! `KVPOOL_TEST_DIR` when set (/tmp is often tmpfs). Pulls between two
 //! daemon processes need a rail that crosses processes: that test runs with
 //! the `nixl` feature over the `ucx` rail (UCX picks TCP or shared memory on
 //! hosts without RDMA NICs).

@@ -1689,7 +1689,7 @@ impl CacheSession {
         }
     }
 
-    /// Every SDK metric of this session (`docs/v2/metrics.md`), keyed by
+    /// Every SDK metric of this session (`docs/metrics.md`), keyed by
     /// series name.
     pub fn metrics(&self) -> std::collections::BTreeMap<String, f64> {
         self.inner().metrics.export()

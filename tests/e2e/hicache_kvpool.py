@@ -1,5 +1,5 @@
 """A `HiCacheStorage`-shaped L3 backend over kvpool, for the SGLang mapping
-consistency test (docs/v2/sglang-mapping.md). It lives in the test tree
+consistency test (docs/integrations/sglang.md). It lives in the test tree
 only: it shows that the mapping needs nothing beyond the public `kvpool`
 API, and pins down the semantics the mapping document describes.
 

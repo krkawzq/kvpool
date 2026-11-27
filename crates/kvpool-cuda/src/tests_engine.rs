@@ -959,8 +959,8 @@ fn prefault_can_be_disabled() {
 /// registry.
 #[test]
 fn metrics_match_the_registry() {
-    let doc = include_str!("../../../docs/v2/metrics.md");
-    let section = doc.split("\n## ").find(|s| s.starts_with("传输引擎")).expect("transfer engine section");
+    let doc = include_str!("../../../docs/metrics.md");
+    let section = doc.split("\n## ").find(|s| s.starts_with("Transfer engine")).expect("transfer engine section");
     let documented: std::collections::BTreeSet<String> = section
         .lines()
         .filter_map(|l| l.strip_prefix("| `"))

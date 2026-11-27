@@ -1,6 +1,6 @@
 //! Metrics (package C1): the daemon's counters and histograms, rendered as
 //! Prometheus text on the metrics port and as the `stats` reply. Names are
-//! those of `docs/v2/metrics.md`; in the stats reply a sample without labels
+//! those of `docs/metrics.md`; in the stats reply a sample without labels
 //! is keyed by its name and a labelled one by `name{label="v",...}` with the
 //! labels in alphabetical order (the common `node` label is left out there).
 //! The network plane's samples arrive already named (`name{labels}`) and are

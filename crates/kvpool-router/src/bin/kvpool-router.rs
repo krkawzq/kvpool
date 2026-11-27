@@ -30,7 +30,7 @@ struct Args {
     metrics: Option<String>,
     /// Comma-separated daemon peer ports: ADDR, or ADDR=PEER_ADDR when the
     /// router reaches a daemon at another address than its peers do (e.g.
-    /// 127.0.0.1:7701=10.102.210.17:7701 for the local node).
+    /// 127.0.0.1:7701=192.0.2.10:7701 for the local node).
     #[arg(long, value_delimiter = ',', required = true)]
     daemons: Vec<String>,
     /// Schema served (JSON of `kvpool_core::Schema`), repeatable.

@@ -1,5 +1,5 @@
 //! Export of `EngineStats` under the `kvpool_transfer_*` names of
-//! `docs/v2/metrics.md`.
+//! `docs/metrics.md`.
 //!
 //! The shape is the SDK's flat series map: a labelled series is keyed
 //! `name{a="x",b="y"}` with labels in alphabetical order, and a histogram

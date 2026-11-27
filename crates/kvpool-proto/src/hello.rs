@@ -153,7 +153,7 @@ pub struct HelloReply {
     pub pool: Option<PoolInfo>,
     pub limits: Limits,
     /// Router only: whether this instance is active, i.e. issues gather
-    /// plans (see `docs/v2/contract.md`, router high availability).
+    /// plans (see `docs/contract.md`, router high availability).
     #[serde(default)]
     pub active: bool,
 }
