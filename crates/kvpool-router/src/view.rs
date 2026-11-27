@@ -100,6 +100,10 @@ pub struct Report {
     pub decoding: u32,
     pub decoding_kv: u64,
     pub kv_usage: f32,
+    /// `(booking slot, work, queued)` of the entries matched to bookings:
+    /// a booking that starts or finishes before the next report takes its
+    /// work out at once (the next report would not list it either).
+    pub matched: Vec<(u32, f64, bool)>,
 }
 
 /// Router bookings of a replica by phase: count, queued work (zero-context

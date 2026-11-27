@@ -490,3 +490,31 @@ fn sim_agentic_small() {
     let r = sim::agentic(&p, Policy::Ttft).unwrap();
     assert!(r.requests > 20 && r.hit_rate > 0.5, "{r:?}");
 }
+
+#[test]
+fn a_report_older_than_a_requests_start_or_end_does_not_queue_it_again() {
+    let mut h = Harness::new(Config::default(), 1, 1);
+    let idle = one_routed(&h.route("probe-0", chain(42, 4))).unwrap().est_ttft_ms;
+    h.finished("probe-0");
+    let d = one_routed(&h.route("x", chain(41, 40))).unwrap();
+    let r = d.replica.name.clone();
+    let queued = one_routed(&h.route("probe-q", chain(46, 4))).unwrap().est_ttft_ms;
+    h.finished("probe-q");
+    assert!(queued > idle + 1.0, "x is ahead while it is booked: {queued} vs {idle}");
+    // The replica reported the prompt prefilling just before its first token.
+    h.report(&r, vec![], vec![QueuedRequest("x-0".into(), 40 * 64, 0)], 0, 0, (0, 0.0), TransferCounters::default());
+    h.started("x");
+    h.finished("x");
+    let after_end = one_routed(&h.route("probe-1", chain(43, 4))).unwrap();
+    assert!(after_end.est_ttft_ms <= idle + 1.0, "a finished prompt is not ahead of new requests: {} vs {idle}", after_end.est_ttft_ms);
+    h.finished("probe-1");
+    // A report sent before the end but received after it lists it again.
+    h.report(&r, vec![], vec![QueuedRequest("x-0".into(), 40 * 64, 0)], 0, 0, (0, 0.0), TransferCounters::default());
+    let d = one_routed(&h.route("probe-2", chain(44, 4))).unwrap();
+    assert!(d.est_ttft_ms <= idle + 1.0, "a late report of a finished request: {} vs {idle}", d.est_ttft_ms);
+    // Work of requests the router does not know still counts.
+    busy(&mut h, &r, 40 * 64);
+    h.finished("probe-2");
+    let d = one_routed(&h.route("probe-3", chain(45, 4))).unwrap();
+    assert!(d.est_ttft_ms > idle + 1.0, "{d:?}");
+}

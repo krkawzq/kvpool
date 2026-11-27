@@ -33,7 +33,7 @@
 //! event touches (its keys, its replica's bookings); nothing scans all
 //! requests or holds.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use kvpool_core::{BlockKey, KeyList, LoadReport, ReplicaGeneration, ReplicaName, Schema};
 use kvpool_proto::front::{Held, Outcome, RouteInput, RouteRequest, Routed, RoutedReplica};
@@ -83,6 +83,11 @@ pub enum Phase {
     /// First token produced.
     Decoding = 3,
 }
+
+/// How long, and how many, finished request ids are remembered for load
+/// reports that still list them.
+const FINISHED_IDS_S: f64 = 30.0;
+const FINISHED_IDS_MAX: usize = 4096;
 
 struct Booking {
     id: String,
@@ -170,6 +175,10 @@ pub struct Router {
     bookings: Slab<Booking>,
     holds: Slab<HoldState>,
     by_id: HashMap<String, Entry>,
+    /// Ids of recently finished placed requests, oldest first: a load
+    /// report sent before a request finished but received after it still
+    /// lists it, and its work is not ahead of anything any more.
+    finished_ids: (VecDeque<(Time, String)>, HashSet<String>),
     computing: KeyMap<Vec<u32>>,
     timers: TimerHeap,
     waits: WaitTable,
@@ -265,6 +274,7 @@ impl Router {
             bookings: Slab::default(),
             holds: Slab::default(),
             by_id: HashMap::new(),
+            finished_ids: (VecDeque::new(), HashSet::new()),
             computing: key_map(),
             timers,
             waits: WaitTable::new(),
@@ -451,6 +461,8 @@ impl Router {
                     let added = self.speculate_prompt(now, slot, self.cfg.gpu_visibility_s);
                     self.counters.gpu_visibility_blocks += added as u64;
                 }
+                self.forget_reported(slot);
+                self.remember_finished(now, id);
                 self.release(slot);
             }
             _ => {}
@@ -778,8 +790,26 @@ impl Router {
         }
     }
 
+    /// Takes a booking's entry out of its replica's latest load report: its
+    /// prefill is no longer ahead of new requests.
+    fn forget_reported(&mut self, slot: u32) {
+        let Some(b) = self.bookings.at(slot) else { return };
+        let (r, inc) = (b.replica, b.inc);
+        let Some(p) = self.view.replica_mut(r).filter(|rep| rep.inc == inc).and_then(|rep| rep.report.as_mut()) else { return };
+        if let Some(i) = p.matched.iter().position(|m| m.0 == slot) {
+            let (_, w, queued) = p.matched.swap_remove(i);
+            p.work = (p.work - w).max(0.0);
+            if queued {
+                p.waiting = p.waiting.saturating_sub(1);
+            } else {
+                p.prefilling = p.prefilling.saturating_sub(1);
+            }
+        }
+    }
+
     fn mark_started(&mut self, now: Time, slot: u32, explicit: bool) {
         self.stop_computing(slot);
+        self.forget_reported(slot);
         let Some(b) = self.bookings.at(slot) else { return };
         let err = diff_s(now, b.placed_at) - b.est_ttft_s;
         if explicit {
@@ -879,6 +909,29 @@ impl Router {
 
     /// The booking on replica `r` whose id is `reported` or its longest
     /// prefix ending before an ASCII separator (engines append suffixes).
+    fn remember_finished(&mut self, now: Time, id: &str) {
+        let (order, set) = &mut self.finished_ids;
+        while order.front().is_some_and(|(t, _)| diff_s(now, *t) > FINISHED_IDS_S) || order.len() >= FINISHED_IDS_MAX {
+            if let Some((_, old)) = order.pop_front() {
+                set.remove(&old);
+            }
+        }
+        if set.insert(id.to_string()) {
+            order.push_back((now, id.to_string()));
+        }
+    }
+
+    /// Whether a reported entry is a request that finished (same id rule as
+    /// [`Self::match_reported`]).
+    fn reported_finished(&self, reported: &str) -> bool {
+        let set = &self.finished_ids.1;
+        if set.is_empty() {
+            return false;
+        }
+        let bytes = reported.as_bytes();
+        set.contains(reported) || (1..bytes.len()).rev().filter(|&p| bytes[p].is_ascii() && !bytes[p].is_ascii_alphanumeric()).any(|p| set.contains(&reported[..p]))
+    }
+
     fn match_reported(&self, reported: &str, r: ReplicaId) -> Option<u32> {
         let on_r = |id: &str| match self.by_id.get(id) {
             Some(&Entry::Placed(s, g)) => self.bookings.get(s, g).filter(|b| b.replica == r).map(|_| s),
@@ -1151,6 +1204,7 @@ impl Router {
             rep.calib.observe(&load, bpt, ctx_mean, cfg);
         }
         let mut matched: Vec<(u32, Phase, f64, f64, u32)> = Vec::new();
+        let mut reported: Vec<(u32, f64, bool)> = Vec::new();
         let mut work = 0.0;
         for (entries, phase) in [(&load.waiting, Phase::Queued), (&load.prefilling, Phase::Prefilling)] {
             for e in entries {
@@ -1158,6 +1212,11 @@ impl Router {
                 let mut ctx = e.2 as f64;
                 if let Some(slot) = self.match_reported(&e.0, r) {
                     let b = self.bookings.at(slot).expect("matched booking");
+                    if b.phase == Phase::Decoding {
+                        // Started already (the report is older than its
+                        // first token): no prefill of it is ahead.
+                        continue;
+                    }
                     if e.2 == 0 {
                         // Waiting requests report no cache hits yet; the
                         // booking knows how much of them is cached.
@@ -1165,6 +1224,9 @@ impl Router {
                         ctx = b.cached_tokens as f64;
                     }
                     matched.push((slot, phase, left, ctx, e.2));
+                    reported.push((slot, work_tokens(left, ctx, &self.cfg), phase == Phase::Queued));
+                } else if self.reported_finished(&e.0) {
+                    continue;
                 }
                 work += work_tokens(left, ctx, &self.cfg);
             }
@@ -1217,6 +1279,7 @@ impl Router {
             decoding: load.decoding,
             decoding_kv: load.decoding_kv_tokens,
             kv_usage: load.kv_usage,
+            matched: reported,
         });
         for slot in resumed {
             self.start_computing(slot);
