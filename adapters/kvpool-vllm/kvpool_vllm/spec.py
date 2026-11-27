@@ -21,15 +21,21 @@ import kvpool
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager, OffloadingSpec, OffloadingWorker
 from vllm.v1.kv_offload.config import OffloadingConfig
 
-from kvpool_vllm.config import Settings, build_schema, pool_groups
+from kvpool_vllm.config import Settings, build_schema, check_engine, pool_groups
 
 logger = logging.getLogger(__name__)
+
+# The frontend's names for a replica's data-parallel rank and the number of
+# replicas its Dynamo instance serves (``kvpool_dynamo.directory``).
+ATTR_DP_RANK = "dynamo.dp_rank"
+ATTR_DP_SIZE = "dynamo.dp_size"
 
 
 class KvPoolSpec(OffloadingSpec):
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.settings = Settings.from_extra(self.extra_config)
+        check_engine(config)
         self.groups = pool_groups(config, self.settings)
         self.schema = build_schema(config, self.settings)
         self.replicated_layout = bool(config.replicated_layout)
@@ -56,8 +62,12 @@ class KvPoolSpec(OffloadingSpec):
         g = self.groups[0]
         gpu_blocks = int(getattr(cache, "num_gpu_blocks", 0)) // max(1, g.blocks_per_slot)
         attrs = {"vllm.engine_id": str(self.config.engine_id), **self.settings.replica_attrs}
-        if self.config.parallel.data_parallel_size > 1:
-            attrs.setdefault("dp_rank", str(self.config.parallel.data_parallel_index))
+        parallel = self.config.parallel
+        if parallel.data_parallel_size > 1 and ATTR_DP_RANK not in attrs:
+            # Without a rank from the deployment, the instance serves every
+            # DP rank of this engine; each rank is its own replica and target.
+            attrs[ATTR_DP_RANK] = str(parallel.data_parallel_index)
+            attrs.setdefault(ATTR_DP_SIZE, str(parallel.data_parallel_size))
         return kvpool.ReplicaSpec(name, self.settings.node(), self.schema.fingerprint, gpu_blocks, attrs)
 
     def get_manager(self) -> OffloadingManager:

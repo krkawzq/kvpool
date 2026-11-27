@@ -278,3 +278,67 @@ def test_transfer_counters_sum_bytes_and_take_the_busiest_rank(daemon: FakeDaemo
     totals = m._transfer_totals()
     assert totals == {"h2d_bytes": 500, "h2d_busy_us": 30, "h2d_jobs": 7, "d2h_bytes": 0, "d2h_busy_us": 0, "d2h_jobs": 1, "h2d_failures": 2, "d2h_failures": 1}
     assert kvpool.LoadReport("n0/r0", 1, **totals).transfer == totals
+
+
+def test_held_leases_are_extended_whether_ready_or_pending(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    toks = tokens(6, 14)
+    put(daemon, schema, toks, 5)
+    clock = Clock()
+    m = make_manager(daemon, schema, settings, clock=clock)
+    looked = new_request(m, "looked", toks)
+    queued = new_request(m, "queued", toks)
+    assert m.lookup(looked.chunk_key(0), looked) == LookupResult.HIT
+    assert m.lookup(queued.chunk_key(0), queued) == LookupResult.HIT
+    end_step(m)
+    clock.t += settings.lease_ttl_ms / 3e3 + 0.1
+    # One request is looked up again, the other waits behind a blocked queue.
+    assert m.lookup(looked.chunk_key(0), looked) == LookupResult.HIT
+    end_step(m)
+    assert wait_for(lambda: daemon.stats()["ops"].get("extend", 0) == 2)
+    end_step(m)
+    assert daemon.stats()["ops"]["extend"] == 2
+    # Still pinned past the original TTL: the load stays valid.
+    clock.t += settings.lease_ttl_ms * 2 / 3e3
+    keys = queued.chunk_keys(0, 3)
+    assert m.prepare_load(keys, queued).valid  # type: ignore[attr-defined]
+    assert m.complete_load(keys, queued) == set()
+
+
+def test_a_queued_request_touches_its_gpu_hit_once(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    toks = tokens(6, 15)
+    m = make_manager(daemon, schema, settings)
+    ctx = new_request(m, "t", toks)
+    for _ in range(3):
+        m.on_gpu_prefix_hit(ctx.chunk_keys(0, 3), ctx)
+        end_step(m)
+    m.on_gpu_prefix_hit(ctx.chunk_keys(0, 5), ctx)
+    end_step(m)
+    assert wait_for(lambda: daemon.stats()["ops"].get("touch", 0) == 2)
+    assert m.counters["touched_blocks"] == 5
+
+
+class _EpochSession(SimpleNamespace):
+    """Reservations that come back from two pool epochs (the daemon restarted
+    between the groups' reserves)."""
+
+    def reserve(self, group: int, keys: bytes, parents: bytes, ttl_ms: int, *, deadline_ms: float | None = None) -> SimpleNamespace:
+        return SimpleNamespace(status="ok", epoch=self.epochs.pop(0), slots=list(range(len(keys) // 16)), group=group)
+
+    def commit(self, res: SimpleNamespace, ok: bool = True, failed: tuple[int, ...] = ()) -> None:
+        self.commits.append((res.group, ok))
+
+
+def test_a_reservation_of_another_epoch_is_given_back_at_once() -> None:
+    extra = {**EXTRA, "kvpool_group_bytes": {str(GROUP): 1000, "9": 2000}}
+    s = Settings.from_extra(extra)
+    full = offloading_config().groups[0]
+    two = SimpleNamespace(group_id=9, tokens_per_block=BLOCK_TOKENS, layer_names=("m",), sliding_window_size_in_chunks=None)
+    config = offloading_config(groups=[full, two])
+    schema = build_schema(config, s)
+    session = _EpochSession(schema=schema, epochs=[1, 2], commits=[])
+    m = KvPoolManager(session, pool_groups(config, s), s)  # type: ignore[arg-type]
+    ctx = new_request(m, "x", tokens(4, 16))
+    out = m.prepare_store([*ctx.chunk_keys(0, 4), *ctx.chunk_keys(0, 4, group=9)], ctx)
+    assert out is not None and out.keys_to_store == ctx.chunk_keys(0, 4)
+    assert out.store_spec.epoch == 1  # type: ignore[attr-defined]
+    assert session.commits == [(9, False)]

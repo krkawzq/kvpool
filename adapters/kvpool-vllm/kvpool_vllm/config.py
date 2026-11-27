@@ -172,6 +172,27 @@ class PoolGroup:
     section_bytes: int
 
 
+def check_engine(config: Any) -> None:
+    """Refuses engine features whose loads a lost lease turns into an engine
+    error rather than a recomputation.
+
+    - ``sync_load_budget_bytes > 0``: a sync load is used in the step that
+      issues it, so a load whose lease ended while it was read cannot be
+      undone and the scheduler raises.
+    - HiSparse: its indexer groups are what the connector offloads, not the
+      full-attention KV the pool schema describes, and the scheduler delays
+      its async loads by a step.
+    """
+    problems = []
+    budget = config.extra_config.get("sync_load_budget_bytes", 0) or 0
+    if int(budget) > 0:
+        problems.append(f"sync_load_budget_bytes is {budget}; KvPoolSpec loads asynchronously only, set it to 0")
+    if getattr(config.cache, "hisparse", False):
+        problems.append("HiSparse host offloading is enabled; KvPoolSpec does not pool HiSparse indexer groups")
+    if problems:
+        raise ValueError("KvPoolSpec cannot run on this engine: " + "; ".join(problems))
+
+
 def pool_groups(config: Any, settings: Settings) -> list[PoolGroup]:
     """The pooled groups of an ``OffloadingConfig``, in its group order.
 

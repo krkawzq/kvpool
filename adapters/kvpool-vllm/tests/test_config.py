@@ -7,8 +7,9 @@ import pytest
 
 import kvpool
 from conftest import BLOCK_TOKENS, GROUP, SLOT_BYTES, offloading_config, tokens
-from kvpool_vllm.config import Settings, build_schema, gather_segment_slots, pool_groups
+from kvpool_vllm.config import Settings, build_schema, check_engine, gather_segment_slots, pool_groups
 from kvpool_vllm.keys import RequestKeys, poolable, request_identity
+from kvpool_vllm.spec import KvPoolSpec
 
 
 def settings(**extra: object) -> Settings:
@@ -156,3 +157,32 @@ def test_multimodal_keys_match_the_frontend_identity() -> None:
     keys.extend(GROUP, toks, 6)
     assert keys.keys(GROUP, 0, 6) == schema.keys(GROUP, toks, extras=theirs)
     assert keys.keys(GROUP, 0, 6) != schema.keys(GROUP, toks)
+
+
+def test_engines_that_turn_a_lost_lease_into_an_error_are_refused() -> None:
+    check_engine(offloading_config(extra={"sync_load_budget_bytes": 0}))
+    with pytest.raises(ValueError, match="sync_load_budget_bytes"):
+        KvPoolSpec(offloading_config(extra={"sync_load_budget_bytes": 1 << 30}))  # type: ignore[arg-type]
+    config = offloading_config()
+    config.cache.hisparse = True
+    with pytest.raises(ValueError, match="HiSparse"):
+        check_engine(config)
+
+
+def _dp_config(index: int, attrs: dict[str, str]) -> SimpleNamespace:
+    config = offloading_config(extra={"kvpool_replica_name": "n0/r1", "kvpool_node_name": "n0", "kvpool_replica_attrs": attrs})
+    config.parallel.data_parallel_size = 2
+    config.parallel.data_parallel_index = index
+    return config
+
+
+def test_data_parallel_replicas_are_distinct_frontend_targets() -> None:
+    specs = [KvPoolSpec(_dp_config(i, {"dynamo.instance_id": "7"})).replica_spec() for i in (0, 1)]  # type: ignore[arg-type]
+    assert [s.name for s in specs if s] == ["n0/r1/dp0", "n0/r1/dp1"]
+    assert [(s.attrs["dynamo.instance_id"], s.attrs["dynamo.dp_rank"], s.attrs["dynamo.dp_size"]) for s in specs if s] == [
+        ("7", "0", "2"),
+        ("7", "1", "2"),
+    ]
+    # A worker pinned to one rank by the deployment keeps its own.
+    pinned = KvPoolSpec(_dp_config(1, {"dynamo.instance_id": "8", "dynamo.dp_rank": "5"})).replica_spec()  # type: ignore[arg-type]
+    assert pinned is not None and pinned.attrs["dynamo.dp_rank"] == "5" and "dynamo.dp_size" not in pinned.attrs

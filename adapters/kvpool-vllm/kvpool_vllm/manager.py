@@ -11,12 +11,16 @@ Hook mapping:
   over every remaining block. The lease is kept across steps (B22) and its
   state is read locally: pending blocks answer ``HIT_PENDING`` until a lease
   update arrives on the session, without another round trip (B20). A miss is
-  remembered for ``miss_recheck_ms``.
+  remembered for ``miss_recheck_ms``. Every held lease, ready or pending, is
+  extended once a third of its TTL has passed since it was last sent, so a
+  request queued for long keeps its pins.
 - ``prepare_load`` hands the leased slots to the workers and releases the
   lease's tail; ``complete_load`` releases the rest.
 - ``prepare_store`` reserves (one round trip per group), ``complete_store``
   commits once every key of the reservation is done.
-- ``on_gpu_prefix_hit`` becomes a deferred, batched ``touch`` (B8).
+- ``on_gpu_prefix_hit`` becomes a deferred, batched ``touch`` (B8) of the
+  blocks a request has not touched yet: a queued request reports the same
+  GPU hit every step.
 - ``on_schedule_end`` reports load and GPU events and flushes once, so the
   deferred ops of a step travel in one batch.
 - ``has_pending_work`` is true only while ops wait for a flush or the
@@ -71,6 +75,8 @@ class _LeaseRef:
         self.tiers = tiers
         # Offload keys a prepared load still reads.
         self.loading: set[OffloadKey] = set()
+        # When the last acquire or extend of the lease was sent; the daemon
+        # counts the TTL from its later arrival.
         self.extended_at = 0.0
 
 
@@ -93,6 +99,8 @@ class _Req:
     misses: dict[int, tuple[int, float]] = field(default_factory=dict)
     loads: dict[OffloadKey, _LeaseRef] = field(default_factory=dict)
     stores: dict[OffloadKey, tuple[_ResRef, int]] = field(default_factory=dict)
+    # Group -> blocks [0, n) already touched for GPU prefix hits.
+    touched: dict[int, int] = field(default_factory=dict)
     finished: bool = False
 
 
@@ -211,6 +219,7 @@ class KvPoolManager(OffloadingManager):
         batch.query(g, keys, prefetch=True)
         batch.acquire(g, keys, self._settings.lease_ttl_ms, notify=True)
         self.counters["acquires"] += 1
+        sent = self._clock()
         prefix, lease = batch.send(self._settings.deadline_ms)
         self._dirty = False
         if not isinstance(lease, kvpool.Lease) or lease.status != "ok" or lease.ready + lease.pending == 0:
@@ -218,7 +227,7 @@ class KvPoolManager(OffloadingManager):
             return None
         tiers = prefix.tiers if isinstance(prefix, kvpool.Prefix) else {}
         lr = _LeaseRef(lease, g, i, n - i, tiers)
-        lr.extended_at = self._clock()
+        lr.extended_at = sent
         r.leases[g] = lr
         return lr
 
@@ -243,6 +252,7 @@ class KvPoolManager(OffloadingManager):
             lr = self._acquire(r, g, i)
             if lr is None:
                 return LookupResult.MISS
+        self._maybe_extend(lr)
         ready, pending, _, _ = self._view(lr)
         j = i - lr.start
         if j < ready:
@@ -250,14 +260,17 @@ class KvPoolManager(OffloadingManager):
             return LookupResult.HIT
         if j < ready + pending:
             self.counters["pending_blocks"] += 1
-            self._maybe_extend(lr)
             return LookupResult.HIT_PENDING
         return LookupResult.MISS
 
     def _maybe_extend(self, lr: _LeaseRef) -> None:
+        st = lr.lease.state
+        if st is None or st.lost is not None:
+            return
         ttl = self._settings.lease_ttl_ms
         now = self._clock()
         if (now - lr.extended_at) * 1e3 > ttl / 3:
+            # Deferred: it goes out with the next flush, after now.
             self._session.extend(lr.lease, ttl)
             lr.extended_at = now
             self._dirty = True
@@ -367,8 +380,13 @@ class KvPoolManager(OffloadingManager):
         if r is None or r.keys is None:
             return
         for g, idxs in per_group.items():
+            done = r.touched.get(g, 0)
+            idxs = [i for i in idxs if i >= done]
+            if not idxs:
+                continue
             n = self._ensure_keys(r, g, max(idxs) + 1)
             blob = b"".join(r.keys.key(g, i) for i in idxs if i < n)
+            r.touched[g] = max(done, min(max(idxs) + 1, n))
             if blob:
                 self._session.touch(g, blob)
                 self.counters["touched_blocks"] += len(blob) // 16
@@ -399,7 +417,13 @@ class KvPoolManager(OffloadingManager):
             self.counters["reserves"] += 1
             res = self._session.reserve(g, blob, parents, self._settings.reservation_ttl_ms, deadline_ms=self._settings.deadline_ms)
             self._dirty = False
-            if res.status != "ok" or (epoch is not None and res.epoch != epoch):
+            if res.status != "ok":
+                continue
+            if epoch is not None and res.epoch != epoch:
+                # One store spec carries one epoch: give back a reservation
+                # of another pool at once instead of letting it time out.
+                self._session.commit(res, ok=False)
+                self._dirty = True
                 continue
             epoch = res.epoch
             ref = _ResRef(res)
@@ -486,12 +510,23 @@ class KvPoolManager(OffloadingManager):
                 for g in list(r.leases):
                     self._drop_lease(r, g)
                 r.misses.clear()
+        self._extend_held()
         if self._drained_step != self._step:
             self._drain()
         self._report(context)
         self._session.flush()
         self._dirty = False
         self._step += 1
+
+    def _extend_held(self) -> None:
+        """Extends the leases of requests the scheduler did not look up this
+        step (a blocked queue stops at its head) and of loads in flight."""
+        for r in self._requests.values():
+            for lr in r.leases.values():
+                self._maybe_extend(lr)
+            if r.loads:
+                for lr in {id(lr): lr for lr in r.loads.values()}.values():
+                    self._maybe_extend(lr)
 
     def _report(self, context: ScheduleEndContext) -> None:
         if self._replica is None:
