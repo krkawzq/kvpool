@@ -459,7 +459,7 @@ v2.0.0 作为一个版本交付，按 WP1 → (WP2, WP3, WP4) → WP5 → WP6 �
 |---|---|
 | 每副本有效 H2D | 单卡引擎首轮 h2d 31.2 GB/s（映射带 `MAP_POPULATE`）；真实 daemon 上 4096 槽 TP 分片加载每卡 35.1 GB/s。4 卡 TP4 真实模型：100k 前缀池命中的首 token 0.086–0.091 s（GPU 命中 0.078–0.091 s，重算 2.52 s） |
 | 写回对 decode 的影响 | 写回按 TP 分片在引擎线程与流上执行，不再只由 rank0 承担；未单独测 step 回退百分比。16 路 decode 下持续池注入（加载）时 decode 最大间隔 68–81 ms，无注入 54–60 ms |
-| scheduler 侧 kvpool 调用 | 每步至多一次往返已达成。**偏离**：256k 前缀池命中的 scheduler 开销 10.8–12.1 ms，目标 ≤ 10 ms；剩余开销主要来自 vLLM 对每块各调一次 hook（约 4 ms）与一次 daemon 往返，下一步需要 vllm-wzq 的批量 hook |
+| scheduler 侧 kvpool 调用 | 每步至多一次往返已达成。256k 前缀池命中一步的 scheduler 开销（connector 入口合计，4 卡 H200 实测）：逐块 hook 时 12.5–13.1 ms；vllm-wzq 加批量 hook（`lookup_prefix`、`get_load_sources`）后 8.6–10.1 ms，中位数 9.6 ms，基本达到 ≤ 10 ms（启动后第一个 256k 请求一次 12.6 ms）。剩余部分是一次 daemon 往返、256k token 的 key 计算和 vLLM 自身的逐块簿记 |
 | 跨节点 RDMA | **未在真实 RoCE 上测量**（测试 pod 无 host 网络，用户豁免）；CPU pod 上 UCX/TCP 与 loopback rail 覆盖功能与故障隔离，吞吐在上线时观测 |
 | 目录 | 分片快照，单分片持锁时间由 `kvpool_daemon_dir_snapshot_lock_seconds` 观测 |
 | router | `kvpool-router-sim` 的 `restarts`（1000 次）与 `scale`（256 副本、1000 inflight，route p99 预算 1 ms）场景通过 |
