@@ -112,7 +112,7 @@ const PRIOR_BYTES_PER_MS: u64 = 1_000_000;
 const TIMEOUT_FACTOR: u64 = 4;
 /// ...plus this much, and never less than the floor.
 const TIMEOUT_SLACK_MS: u64 = 10;
-const TIMEOUT_FLOOR_MS: u64 = 20;
+const TIMEOUT_FLOOR_MS: u64 = 50;
 
 /// A rail that failed to come up; every job on it fails at once.
 pub(crate) struct DeadRail {

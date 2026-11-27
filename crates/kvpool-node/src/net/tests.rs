@@ -662,16 +662,21 @@ fn a_timed_out_rail_does_not_fail_the_pull() {
     c.read_lease_ttl_ms = 3_000;
     drop(b);
     let b = Node::start(&unique("b"), listener(), c);
+    // A first pull sets up both rails to the peer.
+    let warm = chain(17, 4);
+    a.pool.store(&warm);
+    pull(&b, &a, &warm).unwrap();
+    wait_until("warm-up fills", Duration::from_secs(5), || b.pool.fills() == 4);
     let blocks = chain(7, 4);
     a.pool.store(&blocks);
     loopback::faults(&b.pool.name, 0).stall.store(true, Ordering::Relaxed);
     let t0 = Instant::now();
     pull(&b, &a, &blocks).unwrap();
-    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 4);
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 8);
     // The stalled rail times out after a few times its expected transfer
-    // time (milliseconds here), not after half the lease, and its blocks
-    // are re-read over the other rail before the release.
-    assert!(t0.elapsed() < Duration::from_millis(500), "{:?}", t0.elapsed());
+    // time (the 50 ms floor here), not after half the lease, and its
+    // blocks are re-read over the other rail before the release.
+    assert!(t0.elapsed() < Duration::from_millis(600), "{:?}", t0.elapsed());
     assert!(b.pool.done.lock().iter().all(|(_, o)| o.published));
     assert_eq!(b.plane.counters.failures(super::stats::Scope::Rail), 1);
     assert_eq!(b.plane.counters.failures(super::stats::Scope::Run), 0);

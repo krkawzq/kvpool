@@ -133,6 +133,11 @@ struct RailHealth {
     failures: u32,
     backoff_ms: u32,
     until: Option<Instant>,
+    /// A read to this peer succeeded on the rail: its connection is set
+    /// up, so its requests get deadlines from their expected time. Until
+    /// then (the transport may still be wiring up) only the lease bounds
+    /// them.
+    warm: bool,
 }
 
 struct Conns {
@@ -209,7 +214,18 @@ impl PeerLink {
 
     fn rail_ok(&self, r: usize) {
         if let Some(h) = self.rails.lock().get_mut(r) {
-            *h = RailHealth::default();
+            *h = RailHealth { warm: true, ..RailHealth::default() };
+        }
+    }
+
+    fn rail_warm(&self, r: usize) -> bool {
+        self.rails.lock().get(r).is_some_and(|h| h.warm)
+    }
+
+    /// A new `net_hello` (new remote agents): no rail is set up yet.
+    fn cool(&self) {
+        for h in self.rails.lock().iter_mut() {
+            h.warm = false;
         }
     }
 
@@ -504,8 +520,8 @@ impl Puller {
         match self.hello(&mut conn) {
             Ok(info) => {
                 let info = Arc::new(info);
-                let mut slot = link.info.lock();
-                let info = slot.get_or_insert(info).clone();
+                let info = link.info.lock().get_or_insert(info).clone();
+                link.cool();
                 Ok((conn, info))
             }
             Err(e) => {
@@ -736,7 +752,10 @@ impl Puller {
                 let remote = info.remote[r].clone().expect("usable rails are paired");
                 let job_ops: Vec<ReadOp> = ids.iter().map(|&i| ops[i]).collect();
                 let bytes = job_ops.iter().map(|o| o.len).sum();
-                let due = self.rails.get(r).map_or(deadline, |rail| rail.deadline(bytes, deadline));
+                let due = match self.rails.get(r) {
+                    Some(rail) if link.rail_warm(r) => rail.deadline(bytes, deadline),
+                    _ => deadline,
+                };
                 self.rails.submit(r, RailJob { remote, ops: job_ops, deadline: due, done: tx.clone(), tag: slot });
                 submitted += 1;
             }
