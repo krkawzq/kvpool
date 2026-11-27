@@ -194,6 +194,21 @@ class Proc:
         return code
 
 
+class _Started:
+    proc: Proc
+
+    def start(self) -> None:
+        raise NotImplementedError
+
+    def _start_or_kill(self) -> None:
+        """Starts the process; one that fails to come up is not left running."""
+        try:
+            self.start()
+        except BaseException:
+            self.proc.kill()
+            raise
+
+
 @dataclass
 class NodeSpec:
     name: str
@@ -220,7 +235,7 @@ class NodeSpec:
         return str(self.dir / "node.sock")
 
 
-class Daemon:
+class Daemon(_Started):
     def __init__(self, binary: str, spec: NodeSpec, schema: kvpool.Schema) -> None:
         self.spec = spec
         self.schema = schema
@@ -250,7 +265,7 @@ class Daemon:
             args += ["--peers", ",".join(spec.peers)]
         args += spec.extra
         self.proc = Proc(args, spec.dir / "node.log")
-        self.start()
+        self._start_or_kill()
 
     @property
     def name(self) -> str:
@@ -286,7 +301,7 @@ class Daemon:
         return self.spec.dir / self.spec.disks[disk][0] / f"slots-c{cls}.bin"
 
 
-class Router:
+class Router(_Started):
     def __init__(self, binary: str, root: Path, name: str, daemons: Sequence[Daemon], schema: kvpool.Schema, *, standby: bool, extra: Sequence[str] = ()) -> None:
         self.name = name
         self.addr = f"127.0.0.1:{free_port()}"
@@ -308,7 +323,7 @@ class Router:
             args.append("--standby")
         self.daemons = list(daemons)
         self.proc = Proc(args, root / f"{name}.log")
-        self.start()
+        self._start_or_kill()
 
     def start(self) -> None:
         self.proc.spawn()
