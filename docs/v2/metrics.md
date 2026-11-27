@@ -94,8 +94,9 @@
 | `kvpool_sdk_leases_lost_total` | counter | `reason` | 非释放结束的 lease |
 | `kvpool_sdk_reservations` | gauge | | 本地存活 reservation |
 | `kvpool_sdk_late_grants_total` | counter | `kind`(`lease`/`reservation`) | 超时后才到达的授予（lease 自动释放，reservation 丢弃） |
-| `kvpool_sdk_dropped_ops_total` | counter | | 连接断开时丢弃的排队延迟 op |
-| `kvpool_sdk_deferred_errors_total` | counter | `op` | 延迟 op 的错误回复 |
+| `kvpool_sdk_dropped_ops_total` | counter | | 连接断开时丢弃的排队延迟 op（含断开时已取出待发的） |
+| `kvpool_sdk_wakeups_dropped_total` | counter | | 超过 `SessionConfig.max_wakeups` 而被丢弃的 `LeaseUpdated`/`QueryReady` wakeup（以一个 `StateChanged` 代替） |
+| `kvpool_sdk_deferred_errors_total` | counter | `op` | 延迟 op 的错误回复，含单个 op 超过帧上限而无法发送 |
 | `kvpool_sdk_route_seconds` | histogram | | `route` 延迟（不含 hold） |
 | `kvpool_sdk_route_hold_seconds` | histogram | | 被 hold 的时长 |
 | `kvpool_sdk_route_fallback_total` | counter | `reason`(`timeout`/`unreachable`/`rejected`/`no_router`) | 回退放置 |

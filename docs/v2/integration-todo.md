@@ -98,3 +98,32 @@
 - [x] `rail_up` 加 `index` 标签（metrics.md 已更新）；`rails_with_the_same_device_have_distinct_series`（23091ed）
 - [x] SIGTERM 关闭顺序：已是先停 accept 并关闭全部连接（含 peer 会话与其读 lease）→ drain → 关 rail → 进程退出时才解除池映射，无需调整；SIGKILL 时内核先释放内存的行为不可由 daemon 改变——拉取方对“连接在但无响应”的 peer 仍靠控制连接 I/O 超时（5 s）判定，若需更快**归 B3** 评估
 - [ ] 真实 RoCE 复测（8 rail 吞吐、超时参数、单 rail 拔线）——**归 B3**
+
+## R4（审查员 K1 对 v2 2e831da 的正确性审查）
+严重（K1 复现 crate 的 5 个测试原先全部失败，已移植为 conformance，参考实现与分片实现都受约束）：
+1. [x] doom 子树时不再释放仍在写入的槽位：填充中的条目被回收后保留到填充方报告（reservation commit/放弃、`finish_fill`/`retire_fill`）；conformance `doomed_fills_keep_their_slots_until_the_filler_reports`（749a95b）
+2. [x] 每个 daemon 填充独立令牌，完成调用按交出的 `SlotRef` 识别：`finish_fill(key, slot, parent, ok, now)`、`retire_fill(key, slot, now)`；`late_fill_completions_never_settle_a_newer_fill`（749a95b；契约 §3.1、§11.36）
+3. [x] revive 时上一生命周期的在途填充/提升/写回成为陈旧操作，完成时只结束自己：`finish_promotion(&Promotion, ..)`、`finish_writeback(&WriteBack, ..)`，写回进行中不再提供候选；`write_backs_overtaken_by_a_new_life_settle_only_themselves`、`promotions_overtaken_by_a_new_life_settle_only_themselves`、`a_block_stays_while_an_earlier_filler_owns_a_slot`；proptest 增加跨操作在途的提升/写回（749a95b、8bb1d29）
+4. [x] `after_stream`：Rust `Option<u64>`、C `KVPOOL_NO_STREAM`、Python `None`，0 为 legacy 流；GPU 测试 `gpu_after_legacy_stream`（2 卡 pod 通过，恢复旧语义即失败）（baf1995；契约 §6、§11.39）
+5. [x] 隔离区：reservation TTL 到期与会话关闭的槽位隔离 `--quarantine-ms`（默认 30 s），`close_session(holder, now)`，`ClassStats.quarantined_slots`、`kvpool_daemon_quarantined_slots`；`abandoned_reservations_are_quarantined`（749a95b；契约 §2.6、§3.1、§4.4、§11.37）
+
+中：
+6. [x] CUDA 发射路径入队后的错误使引擎 broken，staging 不再交给新工作；`fake_queued_issue_error_breaks_the_engine`（baf1995）
+7. [x] host 池 populate 用字节自比较交换（不改值的原子写），服务期间并发写不丢；`hostpool::tests::populating_while_workers_store_keeps_their_bytes`（36def36）
+8. [x] SDK 重连时注册暂时失败按重连重试，只有 spec 被拒才放弃（f4a43c2；契约 §5.1）
+9. [x] router 同名副本跨节点按 (node, generation)、attached 优先、新注册取代旧节点 detached 注册（1380ec0；契约 §8）
+10. [x] RouterClient 锁外单飞建连，各调用按自身截止时间；PyO3 `started`/`finished` 释放 GIL（f4a43c2、baf1995；契约 §5.2）
+
+轻：
+11. [x] pull worker 不再在 `retry_after_ms` 期间 sleep：作业搁置，到期由空闲 worker 续做（36def36）
+12. [x] acquire 前缀之外的命中不再触发 protected 段降级（`enforce_protected` 只对计入前缀的命中执行）（749a95b）
+13. [x] `kvpool_engine_wait` 与 `poll` 并发时每个结果恰好报告一次；`wait_and_poll_report_each_result_once`（baf1995）
+14. [x] remap 在持 view 锁时排队 `Msg::Remap`，看到新视图的提交不会被拒；GPU 测试 `gpu_remap_race`（只验证新行为，旧代码上窗口太窄未复现）（baf1995）
+15. [x] 快照应用缓冲 delta 时出现缺口立即 resync（1380ec0；契约 §4.6）
+16. [x] 延迟 op 超帧上限时按序分帧（f4a43c2；契约 §5.1）
+17. [x] wakeup 合并同类、上限 `SessionConfig.max_wakeups`（4096），溢出以 `StateChanged` 兜底并计 `kvpool_sdk_wakeups_dropped_total`（f4a43c2）
+18. [x] io_uring `submit_and_wait` 出错不再 `abort`：`IoError::Stuck`、设备下线，该批提升的 host 槽位经 `retire_fill` 退役（`retire_fill` 扩展到提升），启动扫描泄漏其缓冲；`tests::promotions_a_broken_ring_lost_retire_their_slots`、conformance `stuck_promotions_retire_their_host_slots`（36def36；契约 §7、§11.38）
+
+适配层需要配合（R4 未改适配层）：
+- [ ] `adapters/kvpool-vllm/tests/test_worker.py` 的引擎替身 load/store/stage/scatter 的 `after_stream: int = 0` 改为 `int | None = None`（与 `_native.pyi` 一致）——**归 F/K2 结论处理**；`worker.py` 传 `current_stream().cuda_stream` 无需改，0 现在正确依赖 legacy 流
+- [ ] 可选：C ABI / PyO3 暴露 `SessionConfig.max_wakeups`（默认值已够用）
