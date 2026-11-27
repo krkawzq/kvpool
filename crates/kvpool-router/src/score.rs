@@ -12,10 +12,16 @@
 //!
 //! `fetch` is the cross-node part, priced with the same source stripes the
 //! gather plan uses: the transfer cannot finish before its slowest source or
-//! its destination's free receive bandwidth allow. A remote extension of the
-//! local prefix that saves less than `recompute_threshold` is recomputed
-//! instead. The pass is O(keys) set operations whatever the number of
-//! candidates; per-candidate work is O(log keys).
+//! its destination's free receive bandwidth allow. A source promotes the
+//! blocks it holds on disk only before they can be read (the puller
+//! acquires them again once promoted), so each source's share costs its
+//! expected disk-only part at its promotion bandwidth plus the read. The
+//! directory does not tell tiers apart: the disk-only share of a node's
+//! held blocks is estimated from its `node_stats` host usage, for remote
+//! sources as for the destination's own pool (`cached.disk`). A remote
+//! extension of the local prefix that saves less than `recompute_threshold`
+//! is recomputed instead. The pass is O(keys) set operations whatever the
+//! number of candidates; per-candidate work is O(log keys).
 
 use std::collections::HashMap;
 
@@ -307,7 +313,9 @@ fn fetch_s(view: &ClusterView, cfg: &Config, now: Time, scan: &Scan, dst: NodeId
     let rx = d.headroom(now, cfg).0.min(d.rdma_bw.get());
     let mut t = total / rx.max(1.0);
     for (s, b) in per_src {
-        t = t.max(b / view.nodes[s as usize].calib.headroom(now, cfg).1.max(1.0));
+        let src = &view.nodes[s as usize];
+        let promote = b * src.calib.disk_fraction(src.blocks) / src.calib.disk_bw.get().max(1.0);
+        t = t.max(promote + b / src.calib.headroom(now, cfg).1.max(1.0));
     }
     t
 }
@@ -402,7 +410,8 @@ impl PriceCtx<'_> {
             0.0
         };
         let ncal = &view.nodes[node as usize].calib;
-        let disk = local_tok * ncal.disk_fraction(view.nodes[node as usize].blocks) * self.info.bytes_per_token / ncal.disk_bw.get().max(1.0);
+        let disk_tok = local_tok * ncal.disk_fraction(view.nodes[node as usize].blocks);
+        let disk = disk_tok * self.info.bytes_per_token / ncal.disk_bw.get().max(1.0);
         let miss = 1.0 - cfg.speculative_trust;
         let load = gpu_tok * cfg.gpu_s_per_ktok / 1000.0 + pool_tok * h2d + disk + miss * ((spec_tok - spec_unheld_tok) * h2d + spec_unheld_tok * a);
         let prefill = a * work_tokens(uncached, usable_tok, cfg);
@@ -411,6 +420,7 @@ impl PriceCtx<'_> {
         let start = if self.gather { queue.max(wait + fetch) } else { queue.max(wait) + fetch };
         let ttft = start + load + prefill + cfg.request_overhead_s + decode;
         let remote = remote_tok.round() as u32;
+        let (local, on_disk) = (local_tok.round() as u32, disk_tok.round() as u32);
         Estimate {
             r: c.r,
             ttft,
@@ -422,7 +432,7 @@ impl PriceCtx<'_> {
             decode,
             gpu_blocks: g,
             usable,
-            cached: CachedTokens { gpu: gpu_tok.round() as u32, host: local_tok.round() as u32, disk: 0, remote },
+            cached: CachedTokens { gpu: gpu_tok.round() as u32, host: local.saturating_sub(on_disk), disk: on_disk.min(local), remote },
             publish,
             truncated: false,
         }

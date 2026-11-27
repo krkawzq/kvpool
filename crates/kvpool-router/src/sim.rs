@@ -31,12 +31,12 @@ use std::time::Instant;
 
 use anyhow::{ensure, Result};
 use kvpool_core::{
-    BlockExtra, BlockKey, GpuEvent, GroupKind, GroupSpec, KeyList, LoadReport, PoolEpoch, QueuedRequest, ReplicaGeneration, ReplicaName, ReplicaSpec, Replication, Schema,
+    BlockExtra, BlockKey, ClassId, GpuEvent, GroupKind, GroupSpec, KeyList, LoadReport, PoolEpoch, QueuedRequest, ReplicaGeneration, ReplicaName, ReplicaSpec, Replication, Schema,
     SessionId, TransferCounters, SHARDS,
 };
 use kvpool_proto::front::{Held, Outcome as Lifecycle, RouteInput, RouteRequest, Routed, TokenList};
 use kvpool_proto::hello::{HelloReply, Limits, ServerKind, PROTO_MAJOR, PROTO_MINOR};
-use kvpool_proto::stream::{DirDelta, DirSnapshot, Gather, GpuEvents, Heartbeat, NodeStats, ReplicaState, Replicas, XferStat};
+use kvpool_proto::stream::{ClassUsage, DirDelta, DirSnapshot, Gather, GpuEvents, Heartbeat, NodeStats, ReplicaState, Replicas, XferStat};
 use kvpool_proto::{DaemonRequest, DaemonResponse, FrontResponse, WireError};
 
 use crate::config::{Config, Policy};
@@ -376,6 +376,13 @@ impl Harness {
             transfer,
         };
         self.feed(node, DaemonResponse::ReplicaLoad(load))
+    }
+
+    /// `node_stats` with one slot class of `host_slots`, `host_used` in use.
+    pub fn host_usage(&mut self, node: usize, host_slots: u32, host_used: u32) -> Vec<Output> {
+        let classes = vec![ClassUsage { class: ClassId(0), host_slots, host_free: host_slots - host_used, disk_slots: 1 << 20, disk_free: 1 << 19 }];
+        let s = NodeStats { node: node_name(node), epoch: PoolEpoch(1), at_ms: self.now / 1000, rails_up: 8, rails_total: 8, classes, ..Default::default() };
+        self.feed(node, DaemonResponse::NodeStats(s))
     }
 
     pub fn node_stats(&mut self, node: usize, pull: XferStat, read_bytes: u64) -> Vec<Output> {

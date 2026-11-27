@@ -257,13 +257,13 @@ fn routes_holds_and_replies_out_of_order() {
     assert_eq!(w.cached.gpu, 40 * 64);
 
     // Stats over the frontend port, metrics over HTTP.
-    assert_eq!(fe.stat("kvpool_router_routes_total{result=\"held\",cacheable=\"true\"}"), Some(1.0));
+    assert_eq!(fe.stat("kvpool_router_routes_total{cacheable=\"true\",result=\"held\"}"), Some(1.0));
     assert_eq!(fe.stat("kvpool_router_active"), Some(1.0));
     let mut http = TcpStream::connect(svc.metrics_addr.unwrap()).unwrap();
     http.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     let mut body = String::new();
     http.read_to_string(&mut body).unwrap();
-    assert!(body.starts_with("HTTP/1.1 200") && body.contains("kvpool_router_info{version=\"2.0.0\",role=\"primary\"} 1"), "{body}");
+    assert!(body.starts_with("HTTP/1.1 200") && body.contains("kvpool_router_info{role=\"primary\",version=\"2.0.0\"} 1"), "{body}");
     assert!(body.contains("# TYPE kvpool_router_route_seconds histogram"));
     svc.shutdown();
 }
@@ -338,5 +338,76 @@ fn hello_comes_first_and_versions_must_match() {
         other => panic!("{other:?}"),
     }
     assert!(read_frame(&mut old.s).unwrap().is_none(), "the router closes after a version mismatch");
+    svc.shutdown();
+}
+
+/// The SDK's `RouterClient` against the router: holds (announced by `held`
+/// frames) are waited through and answered after the predecessor's first
+/// token; `finished` for a held request reaches the router, which closes the
+/// route with `gone`, and the waiting `route` call fails with `Gone` instead
+/// of falling back.
+#[test]
+fn router_client_waits_through_holds_and_cancels_held_routes() {
+    use kvpool_sdk::{DecisionSource, LeastInflight, RouteInput as ClientInput, RouteRequest as ClientRequest, RouterClient, RouterConfig, SdkError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d0 = fake_daemon("n0", vec![replica("n0", "r0"), replica("n0", "r1")]);
+    let svc = start(&[&d0], dir.path());
+    let mut fe = Front { s: UnixStream::connect(svc.unix_path.as_ref().unwrap()).unwrap(), next: 0 };
+    fe.hello();
+    fe.wait_stat("kvpool_router_replica_generation{replica=\"n0/r1\"}", 1.0);
+    d0.publish(&chain(9, 1));
+
+    let mut cfg = RouterConfig::new(vec![svc.unix_path.as_ref().unwrap().display().to_string().parse().unwrap()], "test-client");
+    cfg.timeout = Duration::from_millis(500);
+    cfg.schemas = vec![test_schema()];
+    let client = Arc::new(RouterClient::new(cfg, Box::new(LeastInflight::new())).unwrap());
+    let req = |id: &str, keys: &[BlockKey]| ClientRequest {
+        id: id.into(),
+        schema: test_schema().name,
+        tenant: Vec::new(),
+        adapter: None,
+        input: ClientInput::Keys { group: 8, keys: keys.to_vec() },
+        prompt_tokens: keys.len() as u32 * 64 + 10,
+        extra_block_hashes: Vec::new(),
+        cacheable: true,
+        candidates: vec![name("n0/r0"), name("n0/r1")],
+        session: None,
+    };
+    let x = chain(20, 40);
+    let p = client.route(req("p", &x)).unwrap();
+    assert_eq!(p.source, DecisionSource::Router { endpoint: 0 });
+
+    // Held behind `p`, released by its first token.
+    let c = client.clone();
+    let xw = x.clone();
+    let w = std::thread::spawn(move || c.route(req("w", &xw)));
+    fe.wait_stat("kvpool_router_held", 1.0);
+    client.started("p");
+    let w = w.join().unwrap().unwrap();
+    assert_eq!((w.replica.clone(), w.source.clone()), (p.replica.clone(), DecisionSource::Router { endpoint: 0 }));
+    assert!(w.held_ms > 0 && w.cached.gpu == 40 * 64, "{w:?}");
+
+    // Held behind `q`, then finished while held.
+    let y = chain(21, 40);
+    client.route(req("q", &y)).unwrap();
+    let c = client.clone();
+    let yh = y.clone();
+    let h = std::thread::spawn(move || c.route(req("h", &yh)));
+    fe.wait_stat("kvpool_router_held", 1.0);
+    let t = Instant::now();
+    client.finished("h", Outcome::Cancelled);
+    let r = h.join().unwrap();
+    assert!(matches!(r, Err(SdkError::Wire(WireError::Gone))), "{r:?}");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    fe.wait_stat("kvpool_router_held", 0.0);
+    assert_eq!(fe.stat("kvpool_router_hold_cancelled_total"), Some(1.0));
+    let m = client.metrics();
+    assert!(m.iter().filter(|(k, _)| k.starts_with("kvpool_sdk_route_fallback_total")).all(|(_, v)| *v == 0.0), "no fallback placement: {m:?}");
+    for id in ["p", "w", "q"] {
+        client.finished(id, Outcome::Completed);
+    }
+    fe.wait_stat("kvpool_router_inflight", 0.0);
+    client.close();
     svc.shutdown();
 }

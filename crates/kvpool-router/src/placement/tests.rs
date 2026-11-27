@@ -35,6 +35,35 @@ fn cached_blocks_are_loaded_wherever_the_request_runs() {
 }
 
 #[test]
+fn remote_disk_only_blocks_cost_their_promotion_at_the_source() {
+    let route = |host_used: u32| {
+        let mut h = Harness::new(Config { disk_bytes_per_s: 2e8, ..Config::default() }, 2, 1);
+        let k = chain(70, 40);
+        h.publish(0, &k[..32]);
+        h.host_usage(0, 1_000, host_used);
+        busy(&mut h, &rn(0, 0), 2_000_000);
+        let d = one_routed(&h.route("r", k)).unwrap();
+        assert_eq!(d.replica.name, rn(1, 0));
+        assert_eq!((d.cached.remote, d.cached.disk), (32 * 64, 0), "remote blocks stay remote, wherever they sit at the source");
+        d.est_ttft_ms
+    };
+    // All 32 held blocks in host memory, then all on disk: the source must
+    // promote 3.7 MB at 200 MB/s (18.7 ms) before they can be read.
+    let (hot, cold) = (route(32), route(0));
+    assert!((cold - hot - 18.7).abs() < 2.0, "hot {hot} ms, cold {cold} ms");
+}
+
+#[test]
+fn local_pool_hits_are_split_into_host_and_disk_by_node_usage() {
+    let mut h = Harness::new(Config::default(), 1, 1);
+    let k = chain(71, 40);
+    h.publish(0, &k[..32]);
+    h.host_usage(0, 1_000, 16);
+    let d = one_routed(&h.route("r", k)).unwrap();
+    assert_eq!((d.cached.gpu, d.cached.host, d.cached.disk, d.cached.remote), (0, 16 * 64, 16 * 64, 0));
+}
+
+#[test]
 fn every_candidate_is_scored_not_only_the_longest_prefix() {
     for (policy, expect) in [(Policy::Ttft, rn(0, 1)), (Policy::LongestPrefix, rn(0, 0))] {
         let mut h = Harness::new(Config { policy, ..Config::default() }, 1, 2);
@@ -307,10 +336,10 @@ fn stats_use_the_registry_names() {
     h.router.observe_route_seconds(0.0002);
     let st = h.router.stats(h.now);
     for name in [
-        "kvpool_router_info{version=\"2.0.0\",role=\"primary\"}",
+        "kvpool_router_info{role=\"primary\",version=\"2.0.0\"}",
         "kvpool_router_active",
         "kvpool_router_route_seconds_count",
-        "kvpool_router_routes_total{result=\"routed\",cacheable=\"true\"}",
+        "kvpool_router_routes_total{cacheable=\"true\",result=\"routed\"}",
         "kvpool_router_prompt_tokens_total",
         "kvpool_router_cached_tokens_total{tier=\"gpu\"}",
         "kvpool_router_inflight",
@@ -335,7 +364,7 @@ fn stats_use_the_registry_names() {
     ] {
         assert!(st.counters.contains_key(name), "{name} missing");
     }
-    assert_eq!(st.counters["kvpool_router_routes_total{result=\"routed\",cacheable=\"true\"}"], 1.0);
+    assert_eq!(st.counters["kvpool_router_routes_total{cacheable=\"true\",result=\"routed\"}"], 1.0);
     assert_eq!(st.info["policy"], "ttft");
     assert!(h.router.exposition(h.now).text.contains("# TYPE kvpool_router_routes_total counter"));
 }

@@ -70,14 +70,18 @@ fn escape(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
+/// `name{a="..",b=".."}` with the labels sorted by name, so a series has one
+/// spelling whatever order the caller listed its labels in.
 fn series(name: &str, labels: &[(&str, &str)]) -> String {
     if labels.is_empty() {
         return name.to_string();
     }
+    let mut sorted = labels.to_vec();
+    sorted.sort_by_key(|l| l.0);
     let mut s = String::with_capacity(name.len() + 16 * labels.len());
     s.push_str(name);
     s.push('{');
-    for (i, (k, v)) in labels.iter().enumerate() {
+    for (i, (k, v)) in sorted.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
@@ -211,7 +215,7 @@ mod tests {
         e.counter("kvpool_router_routes_total", &[("result", "routed"), ("cacheable", "true")], 3.0);
         e.histogram("kvpool_router_route_seconds", &[], &h);
         e.gauge("kvpool_router_info", &[("version", "2.0.0"), ("role", "pri\"mary")], 1.0);
-        assert_eq!(e.map["kvpool_router_routes_total{result=\"routed\",cacheable=\"true\"}"], 3.0);
+        assert_eq!(e.map["kvpool_router_routes_total{cacheable=\"true\",result=\"routed\"}"], 3.0);
         assert_eq!(e.map["kvpool_router_route_seconds_count"], 4.0);
         assert!(e.text.contains("# TYPE kvpool_router_route_seconds histogram"));
         assert!(e.text.contains("kvpool_router_route_seconds_bucket{le=\"+Inf\"} 4"));

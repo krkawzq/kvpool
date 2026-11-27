@@ -270,15 +270,15 @@ mod tests {
         let before = c.prefill_a.get();
         c.observe(&report(100, 1000.0, 0, 0), 1827.0, 0.0, &cfg);
         assert_eq!(c.prefill_a.get(), before);
-        // 1827 B/token, 182.7 MB in 180 ms: 1.8 us/token.
+        // 1827 B/token, 182.7 MB in 18 ms: 0.18 us/token.
         c.observe(&report(0, 0.0, 0, 0), 1827.0, 0.0, &cfg);
         for i in 1..=100u64 {
-            c.observe(&report(0, 0.0, i * 182_700_000, i * 180_000), 1827.0, 0.0, &cfg);
+            c.observe(&report(0, 0.0, i * 182_700_000, i * 18_000), 1827.0, 0.0, &cfg);
         }
-        assert!((c.h2d_s_per_token.get() - 1.8e-6).abs() < 0.05e-6, "{}", c.h2d_s_per_token.get());
+        assert!((c.h2d_s_per_token.get() - 0.18e-6).abs() < 0.005e-6, "{}", c.h2d_s_per_token.get());
         // Absurd samples are clamped to the band.
         for i in 101..=400u64 {
-            c.observe(&report(0, 0.0, i * 182_700_000, i * 180_000 + (i - 100) * 1_000_000_000), 1827.0, 0.0, &cfg);
+            c.observe(&report(0, 0.0, i * 182_700_000, i * 18_000 + (i - 100) * 1_000_000_000), 1827.0, 0.0, &cfg);
         }
         assert!(c.h2d_s_per_token.get() <= cfg.h2d_s_per_ktok / 1000.0 * cfg.h2d_bounds.1 + 1e-12);
     }

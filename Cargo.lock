@@ -317,6 +317,7 @@ dependencies = [
  "crossbeam-channel",
  "kvpool-core",
  "kvpool-proto",
+ "kvpool-sdk",
  "parking_lot",
  "serde",
  "serde_bytes",

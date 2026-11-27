@@ -90,7 +90,8 @@ pub struct RouterConfig {
     pub failover_after: u32,
     pub probe_interval: Duration,
     pub client_name: String,
-    /// Schemas whose keys this client computes itself.
+    /// Schemas whose keys this client computes from token input; token
+    /// input of other schemas goes to the router unchanged.
     pub schemas: Vec<Schema>,
 }
 
@@ -434,6 +435,9 @@ struct Inner {
     sel: Mutex<Selector>,
     /// Live request id -> endpoint its route was sent to.
     inflight: Mutex<HashMap<String, Option<usize>>>,
+    /// Routes awaiting their answer (possibly held): request id -> endpoint
+    /// and whether `finished` arrived meanwhile.
+    routing: Mutex<HashMap<String, (usize, bool)>>,
     next_req: Arc<AtomicU64>,
     closed: Mutex<bool>,
     closed_cv: Condvar,
@@ -679,6 +683,7 @@ impl RouterClient {
             eps,
             sel: Mutex::new(Selector { active, failures: 0 }),
             inflight: Mutex::new(HashMap::new()),
+            routing: Mutex::new(HashMap::new()),
             next_req: Arc::new(AtomicU64::new(1)),
             closed: Mutex::new(false),
             closed_cv: Condvar::new(),
@@ -695,10 +700,16 @@ impl RouterClient {
         Ok(RouterClient { inner, probe: Mutex::new(probe) })
     }
 
-    /// Places one request. Fails with `NoCandidates` only when the routers
-    /// cannot answer and the request names no candidates (or the fallback
-    /// declines), and with `Config` when a configured schema cannot key the
-    /// request (no route group, invalid extras).
+    /// Places one request. Token input of a schema in
+    /// `RouterConfig::schemas` is keyed here and sent as keys; token input
+    /// of any other schema is sent unchanged, with its extra block hashes,
+    /// for the router to key; key input is sent as given.
+    ///
+    /// Fails with `NoCandidates` only when the routers cannot answer and the
+    /// request names no candidates (or the fallback declines), and with
+    /// `Config` when a configured schema cannot key the request (no route
+    /// group, invalid extras), and with `Wire(Gone)` when `finished(id)` is
+    /// called while the route waits (held).
     pub fn route(&self, req: RouteRequest) -> Result<RouteDecision, SdkError> {
         let inner = &self.inner;
         if inner.is_closed() {
@@ -752,7 +763,26 @@ impl RouterClient {
                     }
                 };
                 tried_at = Some(idx);
-                match inner.exchange(&conn, &wire, &req.id, start) {
+                inner.routing.lock().insert(req.id.clone(), (idx, false));
+                let answer = inner.exchange(&conn, &wire, &req.id, start);
+                let finished = inner.routing.lock().remove(&req.id).is_some_and(|r| r.1);
+                if finished {
+                    // `finished` reached the router while this route was
+                    // waiting (typically held): the router ends the route
+                    // with `gone`, or has already released a placement that
+                    // raced it. Nothing is placed, by the router or the fallback.
+                    match answer {
+                        Exchange::Routed(..) => {
+                            inner.record_answer(idx);
+                            // The `finished` may have overtaken the route.
+                            inner.fire(Some(idx), &FrontRequest::Finished { id: req.id.clone(), outcome: Outcome::Cancelled });
+                        }
+                        Exchange::Rejected(_) => inner.record_answer(idx),
+                        Exchange::Timeout | Exchange::Broken => {}
+                    }
+                    return Err(SdkError::Wire(WireError::Gone));
+                }
+                match answer {
                     Exchange::Routed(r, held) => {
                         inner.record_answer(idx);
                         let total = start.elapsed();
@@ -821,8 +851,18 @@ impl RouterClient {
         self.inner.fire(idx, &FrontRequest::Started { id: id.to_string() });
     }
 
-    /// End of `id` (also for requests still held). Fire-and-forget.
+    /// End of `id` (also for requests still held). Fire-and-forget. For a
+    /// route still waiting for its answer, the router is told on that
+    /// route's endpoint and the waiting `route` call fails with `Gone`.
     pub fn finished(&self, id: &str, outcome: Outcome) {
+        let routing = self.inner.routing.lock().get_mut(id).map(|r| {
+            r.1 = true;
+            r.0
+        });
+        if let Some(idx) = routing {
+            self.inner.fire(Some(idx), &FrontRequest::Finished { id: id.to_string(), outcome });
+            return;
+        }
         let idx = self.inner.inflight.lock().remove(id).flatten();
         self.inner.fallback.finished(id);
         self.inner.fire(idx, &FrontRequest::Finished { id: id.to_string(), outcome });

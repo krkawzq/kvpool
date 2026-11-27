@@ -84,7 +84,8 @@ pub struct Config {
     /// (scheduling, first decode step).
     pub request_overhead_s: f64,
 
-    /// Host pool to GPU, per 1K cached tokens (measured 0.9 ms).
+    /// Host pool to GPU, per 1K cached tokens (0.06 ms: one H200 loads
+    /// about 31 GB/s from the pool; calibrated online from reports).
     pub h2d_s_per_ktok: f64,
     /// Already in the replica's GPU, per 1K tokens (0.1 ms).
     pub gpu_s_per_ktok: f64,
@@ -180,7 +181,7 @@ impl Default for Config {
             rate_min_step_tokens: 2048,
             calib_alpha: 0.05,
             request_overhead_s: 0.138,
-            h2d_s_per_ktok: 0.0009,
+            h2d_s_per_ktok: 0.00006,
             gpu_s_per_ktok: 0.0001,
             h2d_bounds: (0.1, 10.0),
             disk_bytes_per_s: 6e9,

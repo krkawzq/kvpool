@@ -55,7 +55,7 @@ struct Args {
     #[arg(long, default_value_t = 26.8)]
     prefill_ms_per_ktok: f64,
     /// Host-to-GPU prior, ms per 1K cached tokens.
-    #[arg(long, default_value_t = 0.9)]
+    #[arg(long, default_value_t = 0.06)]
     h2d_ms_per_ktok: f64,
     /// Cost of tokens already in the replica's GPU, ms per 1K.
     #[arg(long, default_value_t = 0.1)]
