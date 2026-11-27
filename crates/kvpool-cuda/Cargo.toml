@@ -5,7 +5,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "kvpool-bench"
+path = "src/bin/kvpool-bench.rs"
 
 [dependencies]
 kvpool-core.workspace = true
 thiserror.workspace = true
+libc.workspace = true
+crossbeam-channel.workspace = true
+# Bench binary only.
+anyhow.workspace = true
+clap.workspace = true
