@@ -44,7 +44,8 @@ from __future__ import annotations
 import select
 import time
 from array import array
-from itertools import groupby
+from itertools import groupby, repeat
+from operator import itemgetter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -388,6 +389,71 @@ class KvPoolManager(OffloadingManager):
         lr.extended_at = now
         self._dirty = True
 
+    def lookup_prefix(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> list[LookupResult]:
+        """``lookup`` of a request's consecutive blocks. The first key goes
+        through ``lookup``, which reads or takes this step's lease; when the
+        keys after it are the next blocks of the same group (checked from
+        vLLM's key positions, as ``_resolve`` maps them), they are resolved
+        and answered at once from the lease's ready and pending counts."""
+        out: list[LookupResult] = []
+        n = len(keys)
+        r = req_context.get_state(_Req)
+        # Off once the run's keys are found not to be consecutive blocks:
+        # the rest is looked up key by key.
+        fast = r is not None
+        at = 0
+        while at < n:
+            res = self.lookup(keys[at], req_context)
+            out.append(res)
+            at += 1
+            if res is LookupResult.MISS:
+                break
+            if at == n or not fast or r is None:
+                continue
+            loc = r.index.get(keys[at - 1])
+            if loc is None:
+                continue
+            g, i = loc
+            lr = r.leases.get(g)
+            if lr is None or lr.seen_step != self._step or lr.lost is not None or i < lr.start:
+                continue
+            j = i + 1 - lr.start
+            m = n - at
+            hits = min(max(lr.ready - j, 0), m)
+            pending = min(max(lr.ready + lr.pending - j - hits, 0), m - hits)
+            if not self._resolve_run(r, g, i + 1, keys[at : at + hits + pending], req_context):
+                fast = False
+                continue
+            out.extend([LookupResult.HIT] * hits)
+            out.extend([LookupResult.HIT_PENDING] * pending)
+            self._hit_blocks += hits
+            self._pending_blocks += pending
+            self._lookups += hits + pending
+            # The block after the lease's run, if asked, goes through lookup
+            # (a MISS) on the next turn.
+            at += hits + pending
+        return out
+
+    def _resolve_run(self, r: _Req, g: int, first: int, run: Sequence[OffloadKey], req_context: ReqContext) -> bool:
+        """Maps ``run`` to blocks ``first, first + 1, ...`` of group ``g`` in
+        ``r.index`` when vLLM's positions of its keys say so (what
+        ``_resolve`` would record key by key); False, recording nothing,
+        otherwise."""
+        if not run:
+            return True
+        bt = self._block_tokens.get(g)
+        if bt is None:
+            return False
+        tag = g.to_bytes(4, "big")
+        if not all(map(bytes.endswith, run, repeat(tag))):
+            return False
+        ends = req_context.get_offload_key_positions(run)
+        if ends != list(range((first + 1) * bt, (first + 1 + len(run)) * bt, bt)):
+            return False
+        r.index.update(zip(run, zip(repeat(g), range(first, first + len(run)))))
+        self._owners.update(zip(map(itemgetter(slice(-12, -4)), run), zip(repeat(r), run)))
+        return True
+
     def get_load_source(self, key: OffloadKey, req_context: ReqContext) -> CacheHitSource:
         loc = self._locate(key, req_context)
         if loc is None:
@@ -397,6 +463,18 @@ class KvPoolManager(OffloadingManager):
         if lr is None:
             return CacheHitSource.EXTERNAL_UNSPECIFIED
         return lr.source(i - lr.start)
+
+    def get_load_sources(self, keys: Sequence[OffloadKey], req_context: ReqContext) -> list[CacheHitSource]:
+        r = req_context.get_state(_Req)
+        if r is None or r.keys is None:
+            return [CacheHitSource.EXTERNAL_UNSPECIFIED] * len(keys)
+        out: list[CacheHitSource] = []
+        index, loads, leases = r.index, r.loads, r.leases
+        for key in keys:
+            loc = index.get(key) or self._resolve(r, key, req_context)
+            lr = None if loc is None else (loads.get(key) or leases.get(loc[0]))
+            out.append(CacheHitSource.EXTERNAL_UNSPECIFIED if lr is None or loc is None else lr.source(loc[1] - lr.start))
+        return out
 
     # ---- load --------------------------------------------------------------
 

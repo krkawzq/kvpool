@@ -89,6 +89,35 @@ def test_lookup_load_release(daemon: FakeDaemon, schema: kvpool.Schema, settings
     assert not m.has_pending_work()
 
 
+def per_key_prefix(m: KvPoolManager, keys: list[bytes], ctx: Ctx) -> list[LookupResult]:
+    out: list[LookupResult] = []
+    for k in keys:
+        out.append(m.lookup(k, ctx))
+        if out[-1] is LookupResult.MISS:
+            break
+    return out
+
+
+def test_a_prefix_lookup_answers_like_per_key_lookups(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
+    toks = tokens(8, 3)
+    put(daemon, schema, toks, 5)
+    m = make_manager(daemon, schema, settings)
+    names = ("lookups", "hit_blocks", "pending_blocks", "acquires")
+    for run in (lambda ks: ks, lambda ks: ks[:2] + ks[3:]):
+        a, b = new_request(m, f"a{id(run)}", toks), new_request(m, f"b{id(run)}", toks)
+        c0 = m.counters
+        expected = per_key_prefix(m, run(b.chunk_keys(1, 8)), b)
+        c1 = m.counters
+        assert m.lookup_prefix(run(a.chunk_keys(1, 8)), a) == expected
+        c2 = m.counters
+        assert [c2[n] - c1[n] for n in names] == [c1[n] - c0[n] for n in names]
+    assert expected[:2] == [LookupResult.HIT] * 2 and expected[-1] is LookupResult.MISS
+    assert per_key_prefix(m, a.chunk_keys(1, 8), a) == [LookupResult.HIT] * 4 + [LookupResult.MISS]
+    keys = a.chunk_keys(1, 5)
+    assert m.get_load_sources(keys, a) == [m.get_load_source(k, a) for k in keys] == [CacheHitSource.HOST] * 4
+    assert m.lookup_prefix([], a) == []
+
+
 def test_lease_and_miss_survive_steps_without_round_trips(daemon: FakeDaemon, schema: kvpool.Schema, settings: Settings) -> None:
     toks = tokens(6, 2)
     put(daemon, schema, toks, 4)

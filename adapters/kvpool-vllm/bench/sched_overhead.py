@@ -1,9 +1,11 @@
 """Scheduler-side cost of ``KvPoolManager`` for one long prompt.
 
 Replays the manager calls vLLM's OffloadingConnector makes for a request
-whose whole prefix is in the pool (one call per block for the per-key
-hooks), against a daemon (the SDK's fake daemon by default), and prints the
-time spent in each hook:
+whose whole prefix is in the pool (``lookup_prefix`` and
+``get_load_sources`` once per request, or with ``--per-key`` one ``lookup``
+and ``get_load_source`` per block as without the batch hooks), against a
+daemon (the SDK's fake daemon by default), and prints the time spent in
+each hook:
 
     KVPOOL_FAKE_SERVER=.../examples/fake_server python bench/sched_overhead.py --tokens 262144
 
@@ -92,6 +94,7 @@ def main() -> None:
     ap.add_argument("--socket", help="a running daemon instead of the fake one")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--per-key", action="store_true", help="per-block hooks instead of the batch ones")
     args = ap.parse_args()
     blocks = args.tokens // BLOCK_TOKENS
     sch = schema()
@@ -122,15 +125,24 @@ def main() -> None:
         timed(out, "on_new_request", lambda: m.on_new_request(ctx))
         # Step 1: the first lookup asks the daemon; the scheduler then scans
         # every block.
-        first = timed(out, "lookup (asks)", lambda: m.lookup(okeys[0], ctx))
-        hits = [first, *timed(out, "lookup", lambda: [m.lookup(k, ctx) for k in okeys[1:]])]
-        assert all(h.name == "HIT" for h in hits), {h.name for h in hits}
+        if args.per_key:
+            first = timed(out, "lookup (asks)", lambda: m.lookup(okeys[0], ctx))
+            hits = [first, *timed(out, "lookup", lambda: [m.lookup(k, ctx) for k in okeys[1:]])]
+        else:
+            hits = list(timed(out, "lookup_prefix (asks)", lambda: m.lookup_prefix(okeys, ctx)))
+        assert len(hits) == blocks and all(h.name == "HIT" for h in hits), {h.name for h in hits}
         timed(out, "on_schedule_end", lambda: m.on_schedule_end(ScheduleEndContext((), (), None)))
         # Step 2: scheduled; looked up again, loaded.
-        timed(out, "lookup", lambda: [m.lookup(k, ctx) for k in okeys])
+        if args.per_key:
+            timed(out, "lookup", lambda: [m.lookup(k, ctx) for k in okeys])
+        else:
+            timed(out, "lookup_prefix", lambda: m.lookup_prefix(okeys, ctx))
         spec = timed(out, "prepare_load", lambda: m.prepare_load(okeys, ctx))
         assert spec.valid and len(spec.slots[GROUP]) == blocks
-        timed(out, "get_load_source", lambda: [m.get_load_source(k, ctx) for k in okeys])
+        if args.per_key:
+            timed(out, "get_load_source", lambda: [m.get_load_source(k, ctx) for k in okeys])
+        else:
+            timed(out, "get_load_sources", lambda: m.get_load_sources(okeys, ctx))
         timed(out, "on_schedule_end", lambda: m.on_schedule_end(ScheduleEndContext((ctx.req_id,), (), None)))
         invalid = timed(out, "complete_load", lambda: m.complete_load(okeys, ctx))
         assert not invalid
@@ -146,7 +158,7 @@ def main() -> None:
         rounds.append(out)
     best = {k: min(r[k] for r in rounds) for k in rounds[0]}
     if args.json:
-        print(json.dumps({"tokens": args.tokens, "blocks": blocks, "rounds": rounds, "best": best}))
+        print(json.dumps({"tokens": args.tokens, "blocks": blocks, "per_key": args.per_key, "rounds": rounds, "best": best}))
     else:
         print(f"{args.tokens} tokens = {blocks} blocks; best of {args.rounds} rounds (ms):")
         for k, v in best.items():
