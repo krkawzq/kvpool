@@ -15,9 +15,10 @@
 //! Streams: per priority one H2D stream and one load-kernel stream (H2D of
 //! the next chunk overlaps the scatter of the previous one), plus one gather
 //! stream and one D2H stream for stores, so loads and stores use both PCIe
-//! directions at once. Expedited loads use high-priority streams, take
-//! chunks first, have chunks reserved for them and their CPU copies go to
-//! the copy threads' expedited queue, so they never queue behind normal jobs.
+//! directions at once. Expedited jobs (loads, and the stages and scatters of
+//! sharded loads) use the high-priority streams, take chunks first, have
+//! chunks reserved for them and their CPU copies go to the copy threads'
+//! expedited queue, so they never queue behind normal jobs.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,7 +36,8 @@ use crate::memcpy::CopyKind;
 use crate::numa::HostBuffer;
 use crate::plan::{split_pieces, ChunkPlan, Desc, GatherGeom, PlanKind, Planner, DESC_BYTES};
 use crate::{
-    shard_range, CudaError, EngineConfig, EngineStats, GroupLayout, JobId, JobResult, KvLayout, LoadRequest, Priority, ScatterRequest, StageRequest, Staged, StagingId, StoreRequest, ZeroCopy,
+    shard_range, CudaError, EngineConfig, EngineStats, FailReason, GroupLayout, Histogram, JobId, JobKind, JobResult, KvLayout, LoadRequest, Priority, ScatterRequest, StageRequest, Staged,
+    StagingId, StoreRequest, ZeroCopy, BANDWIDTH_BUCKETS, D2H, H2D, JOB_SECONDS_BUCKETS,
 };
 
 /// In-flight (submitted, not yet finished) jobs beyond which submissions
@@ -152,6 +154,8 @@ struct Job {
     epoch: Option<PoolEpoch>,
     _view: Option<Arc<HostPoolView>>,
     submitted: Instant,
+    /// First device work (see `Driver::activate`).
+    started: Option<Instant>,
     bytes: u64,
     error: Option<CudaError>,
     inflight: usize,
@@ -172,6 +176,11 @@ impl Job {
 
     fn loads(&self) -> bool {
         self.kind() != PlanKind::Store
+    }
+
+    /// Stream set of the job's priority: 1 expedited, 0 normal.
+    fn q(&self) -> usize {
+        self.expedited as usize
     }
 
     fn more_chunks(&self) -> bool {
@@ -253,6 +262,10 @@ struct Counters {
     d2h_jobs: u64,
     d2h: Busy,
     failed_jobs: u64,
+    jobs_failed: [[u64; 4]; 4],
+    job_seconds: [Histogram<14>; 4],
+    bandwidth: [Histogram<10>; 2],
+    staging_exhausted: u64,
     pinned_in_use: usize,
     dev_in_use: usize,
 }
@@ -390,6 +403,7 @@ impl Shared {
             epoch,
             _view: view,
             submitted: Instant::now(),
+            started: None,
             bytes,
             error: None,
             inflight: 0,
@@ -399,6 +413,18 @@ impl Shared {
             staging: None,
             tail: None,
         }
+    }
+
+    /// Counts a refused submission.
+    fn refused<T>(&self, kind: JobKind, r: Result<T, CudaError>) -> Result<T, CudaError> {
+        if let Err(e) = &r {
+            let mut c = self.counters.lock().unwrap();
+            match FailReason::of(e) {
+                Some(reason) => c.jobs_failed[kind as usize][reason as usize] += 1,
+                None => c.staging_exhausted += 1,
+            }
+        }
+        r
     }
 
     fn finish(&self, r: JobResult) {
@@ -545,6 +571,22 @@ impl Engine {
     }
 
     pub fn load(&self, req: &LoadRequest<'_>) -> Result<JobId, CudaError> {
+        self.shared.refused(JobKind::Load, self.submit_load(req))
+    }
+
+    pub fn store(&self, req: &StoreRequest<'_>) -> Result<JobId, CudaError> {
+        self.shared.refused(JobKind::Store, self.submit_store(req))
+    }
+
+    pub fn stage(&self, req: &StageRequest<'_>) -> Result<Staged, CudaError> {
+        self.shared.refused(JobKind::Stage, self.submit_stage(req))
+    }
+
+    pub fn scatter(&self, req: &ScatterRequest<'_>) -> Result<JobId, CudaError> {
+        self.shared.refused(JobKind::Scatter, self.submit_scatter(req))
+    }
+
+    fn submit_load(&self, req: &LoadRequest<'_>) -> Result<JobId, CudaError> {
         let sh = &self.shared;
         sh.check_open()?;
         let view = sh.view_for(req.epoch)?;
@@ -560,7 +602,7 @@ impl Engine {
         sh.submit(sh.new_job(planner, req.priority == Priority::Expedited, after, Some(req.epoch), Some(view), bytes))
     }
 
-    pub fn store(&self, req: &StoreRequest<'_>) -> Result<JobId, CudaError> {
+    fn submit_store(&self, req: &StoreRequest<'_>) -> Result<JobId, CudaError> {
         let sh = &self.shared;
         sh.check_open()?;
         let view = sh.view_for(req.epoch)?;
@@ -583,7 +625,7 @@ impl Engine {
         }
     }
 
-    pub fn stage(&self, req: &StageRequest<'_>) -> Result<Staged, CudaError> {
+    fn submit_stage(&self, req: &StageRequest<'_>) -> Result<Staged, CudaError> {
         let sh = &self.shared;
         sh.check_open()?;
         let view = sh.view_for(req.epoch)?;
@@ -623,7 +665,7 @@ impl Engine {
         let shard_offset = sh.tp.rank as u64 * shard_bytes;
         let bytes = req.slots.len() as u64 * geom.section;
         let planner = Planner::new(PlanKind::Stage, &g.tensors, g.blocks_per_slot, hosts, Vec::new(), None);
-        let mut job = sh.new_job(planner, false, after, Some(req.epoch), Some(view), bytes);
+        let mut job = sh.new_job(planner, req.priority == Priority::Expedited, after, Some(req.epoch), Some(view), bytes);
         job.base = gather_ptr + shard_offset;
         job.pad = (shard_bytes > bytes).then_some((gather_ptr + shard_offset + bytes, shard_bytes - bytes));
         job.staging = Some(id);
@@ -632,7 +674,7 @@ impl Engine {
         Ok(Staged { id, job: jid, gather_ptr, gather_bytes, shard_offset, shard_bytes, shard_slots: geom.shard_slots() })
     }
 
-    pub fn scatter(&self, req: &ScatterRequest<'_>) -> Result<JobId, CudaError> {
+    fn submit_scatter(&self, req: &ScatterRequest<'_>) -> Result<JobId, CudaError> {
         let sh = &self.shared;
         sh.check_open()?;
         let g = sh.group(req.group)?;
@@ -661,7 +703,7 @@ impl Engine {
         })?;
         let bytes = req.total_slots as u64 * geom.section;
         let planner = Planner::new(PlanKind::Scatter, &g.tensors, g.blocks_per_slot, Vec::new(), req.gpu_blocks.to_vec(), Some(geom));
-        let mut job = sh.new_job(planner, false, after, None, None, bytes);
+        let mut job = sh.new_job(planner, req.priority == Priority::Expedited, after, None, None, bytes);
         job.base = req.gathered_ptr;
         job.staging = req.release;
         sh.submit(job).map_err(undo)
@@ -739,6 +781,10 @@ impl Engine {
             d2h_busy_us: c.d2h.us(now),
             d2h_jobs: c.d2h_jobs,
             failed_jobs: c.failed_jobs,
+            jobs_failed: c.jobs_failed,
+            job_seconds: c.job_seconds.clone(),
+            bandwidth: c.bandwidth.clone(),
+            staging_exhausted: c.staging_exhausted,
             staging_bytes: sh.geo.npinned as u64 * sh.geo.chunk_bytes,
             staging_in_use: c.pinned_in_use as u64 * sh.geo.chunk_bytes,
             gpu_staging_in_use: c.dev_in_use as u64 * sh.geo.chunk_bytes + gather_used,
@@ -868,9 +914,8 @@ impl Driver {
             // A stage of zero slots still zero-fills its shard.
             self.activate(id);
             let job = self.jobs.get_mut(&id).unwrap();
-            let tail = self.sh.take_event().and_then(|e| {
-                self.sh.gpu.record(e, self.s_h2d[0]).map(|_| e).inspect_err(|_| self.sh.put_event(e))
-            });
+            let s = self.s_h2d[job.q()];
+            let tail = self.sh.take_event().and_then(|e| self.sh.gpu.record(e, s).map(|_| e).inspect_err(|_| self.sh.put_event(e)));
             match tail {
                 Ok(e) => {
                     job.tail = Some(e);
@@ -889,6 +934,7 @@ impl Driver {
             return;
         }
         job.active = true;
+        job.started = Some(Instant::now());
         match job.kind() {
             PlanKind::Load | PlanKind::Stage => self.sh.counters.lock().unwrap().h2d.start(Instant::now()),
             PlanKind::Store => self.sh.counters.lock().unwrap().d2h.start(Instant::now()),
@@ -896,7 +942,7 @@ impl Driver {
             PlanKind::Scatter => {}
         }
         if job.kind() == PlanKind::Stage {
-            let s = self.s_h2d[0];
+            let s = self.s_h2d[job.q()];
             let r = Self::wait_after(&self.sh, job, s).and_then(|_| match job.pad {
                 Some((ptr, len)) => self.sh.gpu.memset(ptr, len, s),
                 None => Ok(()),
@@ -1105,7 +1151,7 @@ impl Driver {
         let data = self.data(p);
         let c = self.chunks[p].as_ref().unwrap();
         let job = &self.jobs[&c.job];
-        let s = self.s_h2d[0];
+        let s = self.s_h2d[job.q()];
         self.sh.gpu.h2d(job.base + c.plan.start, data, c.plan.len, s)?;
         let e = self.sh.take_event()?;
         self.sh.gpu.record(e, s).inspect_err(|_| self.sh.put_event(e))?;
@@ -1117,7 +1163,7 @@ impl Driver {
         let c = self.chunks[p].as_ref().unwrap();
         let n = c.plan.ndesc;
         let job = self.jobs.get_mut(&c.job).unwrap();
-        let s = self.s_kload[0];
+        let s = self.s_kload[job.q()];
         Self::wait_after(&self.sh, job, s)?;
         self.sh.gpu.copy_descs(descs, n, job.base, 0, s)?;
         let e = self.sh.take_event()?;
@@ -1232,8 +1278,33 @@ impl Driver {
         }
         let now = Instant::now();
         let ok = job.error.is_none();
+        let kind = match job.kind() {
+            PlanKind::Load => JobKind::Load,
+            PlanKind::Store => JobKind::Store,
+            PlanKind::Stage => JobKind::Stage,
+            PlanKind::Scatter => JobKind::Scatter,
+        };
         {
             let mut c = self.sh.counters.lock().unwrap();
+            match &job.error {
+                None => {
+                    c.job_seconds[kind as usize].observe(&JOB_SECONDS_BUCKETS, now.duration_since(job.submitted).as_secs_f64());
+                    let dir = match kind {
+                        JobKind::Load | JobKind::Stage => Some(H2D),
+                        JobKind::Store => Some(D2H),
+                        JobKind::Scatter => None,
+                    };
+                    if let (Some(d), Some(t), true) = (dir, job.started, job.bytes > 0) {
+                        let secs = now.duration_since(t).as_secs_f64().max(1e-9);
+                        c.bandwidth[d].observe(&BANDWIDTH_BUCKETS, job.bytes as f64 / secs);
+                    }
+                }
+                Some(e) => {
+                    if let Some(reason) = FailReason::of(e) {
+                        c.jobs_failed[kind as usize][reason as usize] += 1;
+                    }
+                }
+            }
             match job.kind() {
                 PlanKind::Load | PlanKind::Stage => {
                     if job.active {

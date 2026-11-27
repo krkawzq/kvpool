@@ -3,7 +3,7 @@
 //! stage/scatter, epochs, ordering after foreign streams, error paths.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvpool_core::pool::{MappedClass, MappedSegment};
 use kvpool_core::{ClassId, HostPoolView, PoolEpoch, Replication};
@@ -290,6 +290,11 @@ pub fn round_trip(dm: &dyn DevMem, device: i32, seed: u64, iterations: usize) {
         assert_eq!(st.h2d_bytes, (n * section) as u64);
         assert_eq!(st.inflight_jobs, 0);
         assert_eq!(st.staging_in_use, 0);
+        assert_eq!(st.job_seconds[JobKind::Load as usize].count, 1);
+        assert_eq!(st.job_seconds[JobKind::Store as usize].count, 2);
+        assert_eq!(st.bandwidth[H2D].count, 1);
+        assert_eq!(st.bandwidth[D2H].count, 1 + u64::from(half > 0), "empty jobs have no bandwidth");
+        assert!(st.bandwidth[H2D].sum > 0.0);
         e.shutdown();
         kv.free(dm);
     }
@@ -320,6 +325,7 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     };
     let g0 = &kvs[0].group;
     let bps = g0.blocks_per_slot as usize;
+    let priority = if seed % 2 == 0 { Priority::Expedited } else { Priority::Normal };
     let pool = Pool::new(g0.section_bytes(), 300);
     for s in 0..pool.nslots {
         let b = rng.bytes(pool.slot_bytes as usize);
@@ -334,7 +340,7 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     let mut staged = Vec::new();
     for (r, e) in engines.iter().enumerate() {
         let sh = shard_range(total, ranks, r as u32);
-        let st = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(5), slots: &slots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: 0 }).unwrap();
+        let st = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(5), slots: &slots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: 0, priority }).unwrap();
         assert_eq!(st.shard_slots, padded_shard_slots(total, ranks));
         assert_eq!(st.shard_bytes, st.shard_slots as u64 * g0.section_bytes());
         assert_eq!(st.shard_offset, r as u64 * st.shard_bytes);
@@ -363,7 +369,7 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
     }
     let mut jobs = Vec::new();
     for (e, st) in engines.iter().zip(&staged) {
-        let j = e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: total, gpu_blocks: &blocks, after_stream: 0, release: Some(st.id) }).unwrap();
+        let j = e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: total, gpu_blocks: &blocks, after_stream: 0, release: Some(st.id), priority }).unwrap();
         jobs.push(j);
     }
     for (e, (j, kv)) in engines.iter().zip(jobs.iter().zip(&kvs)) {
@@ -372,7 +378,10 @@ pub fn stage_scatter(dm: &dyn DevMem, device: i32, seed: u64, total: u32, ranks:
         for (i, &s) in slots.iter().enumerate() {
             assert_eq!(kv.section(&snap, &blocks[i * bps..(i + 1) * bps]), &pool.slot(s)[..section], "scatter slot {i}");
         }
-        assert_eq!(e.stats().gpu_staging_in_use, 0, "area released by the scatter");
+        let st = e.stats();
+        assert_eq!(st.gpu_staging_in_use, 0, "area released by the scatter");
+        assert_eq!((st.job_seconds[JobKind::Stage as usize].count, st.job_seconds[JobKind::Scatter as usize].count), (1, 1));
+        assert_eq!(st.h2d_jobs, 1, "a stage is an h2d job, a scatter is not");
     }
     for e in &engines {
         e.shutdown();
@@ -442,10 +451,14 @@ pub fn epoch_remap(dm: &dyn DevMem, device: i32) {
     assert!(changed > 0, "some of 40 queued jobs were still in flight");
     let err = e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &blocks, after_stream: 0, priority: Priority::Normal });
     assert_eq!(err, Err(CudaError::EpochChanged { engine: PoolEpoch(2), request: PoolEpoch(1) }));
-    let err = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, total_slots: slots.len() as u32, after_stream: 0 });
+    let err = e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, total_slots: slots.len() as u32, after_stream: 0, priority: Priority::Normal });
     assert!(matches!(err, Err(CudaError::EpochChanged { .. })));
     let j = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(2), gpu_blocks: &blocks[..bps], slots: &[3], after_stream: 0 }).unwrap();
     ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
+    let st = e.stats();
+    assert_eq!(st.failed_jobs, changed as u64);
+    assert_eq!(st.failed(JobKind::Load, FailReason::Epoch) + st.failed(JobKind::Store, FailReason::Epoch), changed as u64 + 1, "aborted jobs and the refused load");
+    assert_eq!(st.failed(JobKind::Stage, FailReason::Epoch), 1);
     let snap = kv.snapshot(dm);
     assert_eq!(&pool2.slot(3)[..g.section_bytes() as usize], &kv.section(&snap, &blocks[..bps])[..]);
     e.shutdown();
@@ -468,11 +481,11 @@ pub fn errors(dm: &dyn DevMem, device: i32) {
     inval(load(GROUP, &[16], &blocks));
     inval(load(GROUP, &[0], &vec![16; bps]));
     // Rank 1 of 2 stages exactly shard 1.
-    let stage = |slots: &[u32], total| e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots, total_slots: total, after_stream: 0 });
+    let stage = |slots: &[u32], total| e.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots, total_slots: total, after_stream: 0, priority: Priority::Normal });
     assert!(matches!(stage(&[0, 1], 3), Err(CudaError::InvalidArgument(_))));
     let st = stage(&[2], 3).unwrap();
-    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes - 1, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: None }));
-    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: Some(StagingId(12345)) }));
+    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes - 1, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: None, priority: Priority::Normal }));
+    inval(e.scatter(&ScatterRequest { group: GROUP, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: 3, gpu_blocks: &vec![0; 3 * bps], after_stream: 0, release: Some(StagingId(12345)), priority: Priority::Normal }));
     e.release_staging(st.id);
     // A gather area larger than all of device staging can never fit.
     let arena = 4 << 20; // gpu_staging_bytes of small_cfg
@@ -504,7 +517,7 @@ pub fn errors(dm: &dyn DevMem, device: i32) {
     pr.replication = Replication::PerRank { ranks: 2 };
     let pool2 = Pool::new(2 * pr.section_bytes(), 4);
     let e2 = engine(dm, &pool2, 1, &pr, small_cfg(device, 1, 2));
-    assert!(matches!(e2.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[1], total_slots: 2, after_stream: 0 }), Err(CudaError::InvalidArgument(_))));
+    assert!(matches!(e2.stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &[1], total_slots: 2, after_stream: 0, priority: Priority::Normal }), Err(CudaError::InvalidArgument(_))));
     // Zero copy cannot be forced; mismatched devices are refused.
     let layout = KvLayout { device, groups: vec![kv.group.clone()] };
     let mut cfg = small_cfg(device, 1, 2);
@@ -519,6 +532,13 @@ pub fn errors(dm: &dyn DevMem, device: i32) {
     e.shutdown();
     assert_eq!(load(GROUP, &[0], &blocks), Err(CudaError::ShutDown));
     assert_eq!(e.remap(pool.view(3)), Err(CudaError::ShutDown));
+    let st = e.stats();
+    assert_eq!(st.failed(JobKind::Load, FailReason::Invalid), 4);
+    assert_eq!(st.failed(JobKind::Load, FailReason::Shutdown), 1);
+    assert_eq!(st.failed(JobKind::Stage, FailReason::Invalid), 2);
+    assert_eq!(st.failed(JobKind::Scatter, FailReason::Invalid), 2);
+    assert_eq!(st.staging_exhausted, 1);
+    assert_eq!(st.failed_jobs, 0, "refusals are not accepted jobs");
     e2.shutdown();
     kv.free(dm);
 }
@@ -577,6 +597,71 @@ pub fn concurrency(dm: &dyn DevMem, device: i32) {
     kv.free(dm);
 }
 
+/// A sharded load submitted `Expedited` (stage and scatter) completes while
+/// a large batch of normal loads submitted before it is still running.
+pub fn expedited_shard_overtakes(dm: &dyn DevMem, device: i32, normal_jobs: usize) {
+    let page = 64u64 << 10;
+    let nblocks = 256u32;
+    let base = dm.gpu().alloc(page * nblocks as u64).unwrap();
+    let tensor = TensorLayout { base_ptr: base, num_blocks: nblocks, block_stride_bytes: page, page_bytes: page, page_offset: 0 };
+    let group = GroupLayout { group_id: GROUP, blocks_per_slot: 1, replication: Replication::Replicated { ranks: 2 }, tensors: vec![tensor] };
+    let pool = Pool::new(page, 256);
+    let mut rng = Rng::new(31);
+    for s in 0..pool.nslots {
+        let b = rng.bytes(pool.slot_bytes as usize);
+        pool.slot(s).copy_from_slice(&b);
+    }
+    let cfg = EngineConfig { chunk_bytes: 256 << 10, staging_bytes: 16 * (256 << 10), gpu_staging_bytes: 8 << 20, ..small_cfg(device, 0, 2) };
+    let e = engine(dm, &pool, 1, &group, cfg);
+    let slots: Vec<u32> = (0..128).collect();
+    let t0 = Instant::now();
+    let normals: Vec<JobId> = (0..normal_jobs)
+        .map(|_| e.load(&LoadRequest { group: GROUP, epoch: PoolEpoch(1), slots: &slots, gpu_blocks: &slots, after_stream: 0, priority: Priority::Normal }).unwrap())
+        .collect();
+    // Slots 200..216 into blocks 200..216; this rank stages the first half.
+    let total = 16u32;
+    let xslots: Vec<u32> = (200..200 + total).collect();
+    let sh = shard_range(total, 2, 0);
+    let st = e
+        .stage(&StageRequest { group: GROUP, epoch: PoolEpoch(1), slots: &xslots[sh.start as usize..sh.end as usize], total_slots: total, after_stream: 0, priority: Priority::Expedited })
+        .unwrap();
+    ok(e.wait(&[st.job], Some(Duration::from_secs(30))), &[st.job]);
+    // The peer's shard, as the all-gather delivers it.
+    let peer: Vec<u8> = (sh.end..total).flat_map(|i| pool.slot(xslots[i as usize])[..page as usize].to_vec()).collect();
+    dm.write(st.gather_ptr + st.shard_bytes, &peer);
+    let j = e
+        .scatter(&ScatterRequest {
+            group: GROUP,
+            gathered_ptr: st.gather_ptr,
+            gathered_bytes: st.gather_bytes,
+            total_slots: total,
+            gpu_blocks: &xslots,
+            after_stream: 0,
+            release: Some(st.id),
+            priority: Priority::Expedited,
+        })
+        .unwrap();
+    ok(e.wait(&[j], Some(Duration::from_secs(30))), &[j]);
+    let expedited = t0.elapsed();
+    let mut finished = e.poll();
+    let early = finished.len();
+    finished.extend(e.wait(&normals, Some(Duration::from_secs(120))));
+    let all = t0.elapsed();
+    assert_eq!(finished.len(), normal_jobs);
+    assert!(finished.iter().all(|r| r.status.is_ok()));
+    assert!(early < normal_jobs, "the sharded load finished before the normal batch");
+    assert!(expedited * 2 < all, "sharded load took {expedited:?}, the normal batch {all:?}");
+    for (k, &s) in xslots.iter().enumerate() {
+        assert_eq!(dm.read(base + s as u64 * page, page as usize), &pool.slot(xslots[k])[..page as usize], "slot {s}");
+    }
+    let stats = e.stats();
+    assert_eq!(stats.job_seconds[JobKind::Load as usize].count, normal_jobs as u64);
+    assert_eq!((stats.job_seconds[JobKind::Stage as usize].count, stats.job_seconds[JobKind::Scatter as usize].count), (1, 1));
+    assert_eq!(stats.bandwidth[H2D].count, normal_jobs as u64 + 1);
+    e.shutdown();
+    dm.gpu().free(base);
+}
+
 fn fake(delay_us: u64) -> Fake {
     Fake(Arc::new(FakeGpu::new(delay_us)))
 }
@@ -612,6 +697,11 @@ fn fake_errors() {
 #[test]
 fn fake_concurrency() {
     concurrency(&fake(100), 0);
+}
+
+#[test]
+fn fake_expedited_shard() {
+    expedited_shard_overtakes(&fake(100), 0, 32);
 }
 
 #[test]

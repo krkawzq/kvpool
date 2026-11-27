@@ -46,13 +46,16 @@ impl std::fmt::Debug for PoolHandle {
 
 impl PoolHandle {
     /// Maps every segment of `info` from the descriptors received with the
-    /// hello reply (`fds[segment.fd_index]`).
+    /// hello reply (`fds[segment.fd_index]`), with `MAP_POPULATE`.
     pub fn attach(info: &PoolInfo, fds: Vec<OwnedFd>) -> Result<Self, SdkError> {
-        Self::attach_with(info, fds, false)
+        Self::attach_with(info, fds, true)
     }
 
-    /// `populate`: prefault the page tables of the mapping (`MAP_POPULATE`).
-    pub(crate) fn attach_with(info: &PoolInfo, fds: Vec<OwnedFd>, populate: bool) -> Result<Self, SdkError> {
+    /// `populate`: build the page tables of the mapping up front
+    /// (`MAP_POPULATE`), allocating any page not allocated yet. Takes time
+    /// proportional to the pool size; spares the first transfers a page
+    /// fault per page.
+    pub fn attach_with(info: &PoolInfo, fds: Vec<OwnedFd>, populate: bool) -> Result<Self, SdkError> {
         let mut mapping = Mapping { regions: Vec::new() };
         let mut classes = Vec::with_capacity(info.classes.len());
         for class in &info.classes {

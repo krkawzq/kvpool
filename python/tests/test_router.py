@@ -52,7 +52,16 @@ def test_timeout_and_rejection_fall_back(router: FakeServer, schema: kvpool.Sche
     assert rc.route(request("e")).fallback_reason == "rejected"
     with pytest.raises(kvpool.BadRequest):
         rc.route(request("n", candidates=[]))
-    assert rc.stats()['kvpool_sdk_route_fallback_total{reason="timeout"}'] == 1  # type: ignore[attr-defined]
+    assert rc.stats()['kvpool_sdk_route_fallback_total{reason="timeout"}'] == 1
+    rc.close()
+
+
+def test_probe_interval_is_configurable(router: FakeServer) -> None:
+    rc = kvpool.RouterClient([router.endpoint], probe_interval_ms=50.0)
+    assert rc.active_endpoint == 0
+    with pytest.raises(ValueError):
+        kvpool.RouterClient([router.endpoint], probe_interval_ms=-1.0)
+    rc.close()
 
 
 class Recorder:

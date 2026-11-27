@@ -32,20 +32,41 @@
 //! The daemon releases everything a session holds when its connection
 //! closes, so a disconnection voids every lease and reservation at once:
 //! their local state turns lost (`Wakeup::LeaseLost` / `ReservationLost`
-//! with `Gone`) together with a `Wakeup::StateChanged`, before any reader
-//! could use a slot that is no longer pinned. Deferred ops queued for the
-//! lost connection are dropped. After every replica (re-)registration the
+//! with `Gone`, and `lease_state` reports `lost: Some(Gone)`) together with
+//! a `Wakeup::StateChanged`, as soon as the connection breaks and before any
+//! reader could use a slot that is no longer pinned. They are not kept until
+//! a reconnection reveals whether the epoch changed. Deferred ops queued for
+//! the lost connection are dropped. After every replica (re-)registration the
 //! session raises `Wakeup::GpuResyncRequested`, since the router starts the
 //! new generation with an empty GPU view.
 //!
 //! # Epochs
 //!
 //! A reconnection may find a new pool epoch (daemon restart). Every lease
-//! and reservation of the old epoch is already lost (see above); a
+//! and reservation of the old epoch is already lost with `Gone` (see
+//! above), so none is reported with `EpochChanged`; a
 //! `Wakeup::StateChanged` is raised, and worker sessions get a new
 //! [`PoolHandle`] from `pool()`. Transfer engines must `remap` to it before
 //! using slots of the new epoch; slots carry their epoch everywhere. The old
 //! handle stays mapped while anyone holds it or a view taken from it.
+//!
+//! # Pool mapping
+//!
+//! Worker sessions map the pool with `MAP_POPULATE` by default
+//! (`SessionConfig::map_populate`): the page tables of this process exist
+//! before the first transfer, so the engine's copy threads do not take a
+//! page fault per 4 KiB page on first touch, which otherwise cuts the
+//! transfer bandwidth of the first pass over the pool (loads from untouched
+//! slots: about 25 instead of 31 GB/s on an H200 host). `MAP_POPULATE` maps
+//! the pages of a shared mapping read-only, so the first store into a slot
+//! still takes a write fault per page. The cost is paid at every
+//! (re)connection: building the page tables takes time proportional to the
+//! pool size (about 0.2 s for 8 GiB the daemon has allocated), and pages the
+//! daemon has not allocated yet are allocated then (about 3 s for 8 GiB).
+//! The handshake allows for it: once the hello reply names the pool,
+//! `connect` keeps waiting for the mapping beyond `connect_timeout`, by an
+//! allowance of one second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the pool likewise extends the
+//! wait up to the hello timeout of a populating daemon (300 s).
 //!
 //! # Threads
 //!
@@ -98,7 +119,13 @@ pub struct SessionConfig {
     pub replica: Option<ReplicaSpec>,
     /// Workers: receive and map the pool.
     pub want_pool: bool,
+    /// Workers: ask the daemon to touch every page of the pool before it
+    /// replies to hello (allocates the whole pool on the daemon's NUMA
+    /// policy).
     pub populate: bool,
+    /// Workers: map the pool with `MAP_POPULATE` (default on; see the
+    /// module docs for the cost).
+    pub map_populate: bool,
 }
 
 impl SessionConfig {
@@ -117,6 +144,7 @@ impl SessionConfig {
             replica: None,
             want_pool: role == Role::Worker,
             populate: false,
+            map_populate: true,
         }
     }
 }
@@ -219,7 +247,8 @@ pub struct LeaseSnapshot {
     pub pending: u32,
     pub slots: Vec<u32>,
     pub expires_in_ms: u32,
-    /// Set once the lease ended without a release (expired, epoch change).
+    /// Set once the lease ended without a release: `Gone` when the
+    /// connection broke (or the daemon dropped it), `Expired` past its TTL.
     pub lost: Option<WireError>,
 }
 
@@ -303,6 +332,11 @@ const AUTO_FLUSH_DELAY: Duration = Duration::from_millis(20);
 /// How long `close` waits for the final flush to be answered.
 const CLOSE_GRACE: Duration = Duration::from_millis(200);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
+/// Hello timeout when the daemon populates the pool first.
+const POPULATE_HELLO_TIMEOUT: Duration = Duration::from_secs(300);
+/// Slowest rate at which `MAP_POPULATE` is expected to map the pool, in
+/// bytes per second: it sizes how long `connect` waits for the mapping.
+pub const MAP_POPULATE_RATE: u64 = 1 << 30;
 
 fn ms(d: Duration) -> u32 {
     d.as_millis().min(u32::MAX as u128) as u32
@@ -381,6 +415,9 @@ struct Shared {
     closing: bool,
     /// The socket of a handshake in progress, so `close` can interrupt it.
     handshaking: Option<UnixStream>,
+    /// How long `connect` keeps waiting for the handshake in progress
+    /// beyond `connect_timeout` (daemon populate, pool mapping).
+    handshake_until: Option<Instant>,
 }
 
 impl Shared {
@@ -825,14 +862,30 @@ fn handshake(inner: &Inner, first: bool) -> Result<Connected, HandshakeError> {
         sh.handshaking = Some(stream.try_clone()?);
     }
     let result = handshake_on(inner, stream, first);
-    inner.shared.lock().handshaking = None;
+    let mut sh = inner.shared.lock();
+    sh.handshaking = None;
+    sh.handshake_until = None;
     result
+}
+
+/// Lets `connect` wait for the handshake until `until`.
+fn extend_handshake(inner: &Inner, until: Instant) {
+    inner.shared.lock().handshake_until = Some(until);
+    inner.state_cv.notify_all();
+}
+
+/// Time `MAP_POPULATE` may take for `bytes` of pool.
+fn map_allowance(bytes: u64) -> Duration {
+    Duration::from_secs_f64(bytes as f64 / MAP_POPULATE_RATE as f64)
 }
 
 fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connected, HandshakeError> {
     let cfg = &inner.cfg;
     // Pre-faulting a large pool takes time on the daemon side.
-    let timeout = if cfg.populate { Duration::from_secs(300) } else { cfg.connect_timeout.max(Duration::from_secs(2)) };
+    let timeout = if cfg.populate { POPULATE_HELLO_TIMEOUT } else { cfg.connect_timeout.max(Duration::from_secs(2)) };
+    if cfg.populate && cfg.role == Role::Worker {
+        extend_handshake(inner, Instant::now() + timeout);
+    }
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let hello = Hello {
@@ -852,7 +905,11 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
     };
     let pool = if cfg.want_pool {
         let info = reply.pool.as_ref().ok_or_else(|| HandshakeError::Retry("daemon sent no pool".into()))?;
-        Some(PoolHandle::attach_with(info, fds, cfg.populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
+        if cfg.map_populate {
+            let bytes: u64 = info.classes.iter().map(|c| c.nslots as u64 * c.slot_bytes).sum();
+            extend_handshake(inner, Instant::now() + cfg.connect_timeout + map_allowance(bytes));
+        }
+        Some(PoolHandle::attach_with(info, fds, cfg.map_populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
     } else {
         None
     };
@@ -1105,7 +1162,9 @@ fn close_handle(h: &Handle) {
 
 impl CacheSession {
     /// Validates the config, starts the I/O thread and waits up to
-    /// `connect_timeout` for the first hello. Fails only for configuration
+    /// `connect_timeout` for the first hello, longer while the daemon
+    /// populates the pool or the pool is mapped (see the module docs on the
+    /// pool mapping). Fails only for configuration
     /// errors and for refusals that reconnecting cannot fix
     /// (`SchemaMismatch`, `VersionMismatch`); an unreachable daemon yields a
     /// `Detached` session.
@@ -1142,6 +1201,7 @@ impl CacheSession {
                 fatal: None,
                 closing: false,
                 handshaking: None,
+                handshake_until: None,
             }),
             state_cv: Condvar::new(),
             wake: EventFd::new()?,
@@ -1168,9 +1228,14 @@ impl CacheSession {
                 session.close();
                 return Err(SdkError::Wire(e));
             }
-            if sh.state != SessionState::Connecting || inner.state_cv.wait_until(&mut sh, until).timed_out() {
+            if sh.state != SessionState::Connecting {
                 break;
             }
+            let deadline = sh.handshake_until.map_or(until, |h| h.max(until));
+            if Instant::now() >= deadline {
+                break;
+            }
+            let _ = inner.state_cv.wait_until(&mut sh, deadline);
         }
         if let Some(e) = sh.fatal.clone() {
             drop(sh);

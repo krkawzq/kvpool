@@ -97,7 +97,7 @@ def test_reserve_commit_and_deferred_ops(daemon: FakeServer, schema: kvpool.Sche
         st = daemon.stats()
         assert st["batches"] == before + 1
         assert st["blocks"] == 2 and st["reports"] == 1
-        snap = kvpool._native.GpuEvent.snapshot(8, k)  # type: ignore[attr-defined]
+        snap = kvpool.GpuEvent.snapshot(8, k)
         s.report(None, [snap, kvpool.GpuEvent.stored(8, b"", k), kvpool.GpuEvent.removed(8, k[:16])])
         s.flush()
         assert wait_for(lambda: daemon.stats()["gpu_events"] == 4)
@@ -179,6 +179,16 @@ def test_epoch_change_remaps_the_pool(daemon: FakeServer, schema: kvpool.Schema)
         assert ctypes.string_at(addr, 2) == b"ZZ", "the old mapping lives while its handle does"
         with pytest.raises(kvpool.BadRequest):
             new.slot_addr(8, 10_000)
+
+
+def test_workers_map_the_pool_with_or_without_populate(daemon: FakeServer, schema: kvpool.Schema) -> None:
+    for map_populate in (True, False):
+        with connect(daemon, schema, role="worker", map_populate=map_populate) as s:
+            pool = s.pool()
+            assert pool is not None
+            addr = pool.slot_addr(8, 1)
+            ctypes.memset(addr, 0x11, 64)
+            assert ctypes.string_at(addr, 2) == b"\x11\x11"
 
 
 def test_unreachable_and_refused(sock_dir: Path, schema: kvpool.Schema) -> None:

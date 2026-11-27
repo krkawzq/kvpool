@@ -352,6 +352,7 @@ pub struct kvpool_session_config_t {
     pub replica_len: usize,
     pub want_pool: u32,
     pub populate: u32,
+    pub no_map_populate: u32,
 }
 
 #[repr(C)]
@@ -403,11 +404,9 @@ pub const KVPOOL_WAKEUP_LEASE_LOST: u32 = 1;
 pub const KVPOOL_WAKEUP_QUERY_READY: u32 = 2;
 pub const KVPOOL_WAKEUP_RESERVATION_LOST: u32 = 3;
 pub const KVPOOL_WAKEUP_STATE_CHANGED: u32 = 4;
-/// Not declared in `kvpool.h` yet: the router asked for a GPU snapshot
-/// (`Wakeup::GpuResyncRequested`).
 pub const KVPOOL_WAKEUP_GPU_RESYNC_REQUESTED: u32 = 5;
 
-unsafe fn session_config(c: &kvpool_session_config_t) -> Result<SessionConfig, String> {
+pub(crate) unsafe fn session_config(c: &kvpool_session_config_t) -> Result<SessionConfig, String> {
     let socket = cstr(c.socket_path, "socket_path")?;
     let schema = schema_of(c.schema)?;
     let role = match c.role {
@@ -441,6 +440,7 @@ unsafe fn session_config(c: &kvpool_session_config_t) -> Result<SessionConfig, S
     }
     cfg.want_pool = c.want_pool != 0;
     cfg.populate = c.populate != 0;
+    cfg.map_populate = c.no_map_populate == 0;
     Ok(cfg)
 }
 
@@ -719,6 +719,7 @@ pub struct kvpool_router_config_t {
     pub schemas: *const kvpool_schema_t,
     pub n_schemas: usize,
     pub fallback: u32,
+    pub probe_interval_ms: u32,
 }
 
 #[repr(C)]
@@ -759,7 +760,7 @@ pub struct kvpool_route_decision_t {
     pub n_keys: usize,
 }
 
-unsafe fn router_config(c: &kvpool_router_config_t) -> Result<(RouterConfig, Box<dyn Fallback>), String> {
+pub(crate) unsafe fn router_config(c: &kvpool_router_config_t) -> Result<(RouterConfig, Box<dyn Fallback>), String> {
     let mut endpoints = Vec::with_capacity(c.n_endpoints);
     for &p in slice(c.endpoints, c.n_endpoints) {
         endpoints.push(cstr(p, "endpoint")?.parse::<Endpoint>().map_err(|e| e.to_string())?);
@@ -770,6 +771,9 @@ unsafe fn router_config(c: &kvpool_router_config_t) -> Result<(RouterConfig, Box
     }
     if c.failover_after != 0 {
         cfg.failover_after = c.failover_after;
+    }
+    if c.probe_interval_ms != 0 {
+        cfg.probe_interval = Duration::from_millis(c.probe_interval_ms as u64);
     }
     for i in 0..c.n_schemas {
         if c.schemas.is_null() {
@@ -1008,6 +1012,9 @@ pub mod engine {
         pub numa: i32,
         pub gpu_staging_bytes: u64,
         pub zero_copy: c_int,
+        pub device: i32,
+        pub cpus: *const u32,
+        pub n_cpus: usize,
     }
 
     #[repr(C)]
@@ -1068,9 +1075,17 @@ pub mod engine {
         Ok(KvLayout { device: l.device, groups })
     }
 
-    unsafe fn engine_config(device: i32, c: *const kvpool_engine_config_t) -> Result<EngineConfig, String> {
-        let mut cfg = EngineConfig { device, ..EngineConfig::default() };
+    /// `layout_device` is the device of a config that names none.
+    pub(crate) unsafe fn engine_config(layout_device: i32, c: *const kvpool_engine_config_t) -> Result<EngineConfig, String> {
+        let mut cfg = EngineConfig { device: layout_device, ..EngineConfig::default() };
         let Some(c) = c.as_ref() else { return Ok(cfg) };
+        if c.device >= 0 {
+            cfg.device = c.device;
+        }
+        if c.n_cpus > 0 && c.cpus.is_null() {
+            return Err("cpus is NULL".into());
+        }
+        cfg.cpus = slice(c.cpus, c.n_cpus).iter().map(|&cpu| cpu as usize).collect();
         cfg.tp = TpRank { rank: c.rank, ranks: c.ranks.max(1) };
         if c.staging_bytes != 0 {
             cfg.staging_bytes = c.staging_bytes;
@@ -1095,6 +1110,14 @@ pub mod engine {
             z => return Err(format!("unknown zero_copy mode {z}")),
         };
         Ok(cfg)
+    }
+
+    fn priority(expedited: c_int) -> Priority {
+        if expedited != 0 {
+            Priority::Expedited
+        } else {
+            Priority::Normal
+        }
     }
 
     fn result_of(r: &JobResult) -> kvpool_job_result_t {
@@ -1196,7 +1219,7 @@ pub mod engine {
             slots: slice(slots, n_slots),
             gpu_blocks: slice(gpu_blocks, n_blocks),
             after_stream,
-            priority: if expedited != 0 { Priority::Expedited } else { Priority::Normal },
+            priority: priority(expedited),
         };
         submit(job, e.engine.load(&req))
     }
@@ -1227,12 +1250,13 @@ pub mod engine {
         n_slots: usize,
         total_slots: u32,
         after_stream: u64,
+        expedited: c_int,
         out: *mut kvpool_staged_t,
     ) -> kvpool_status_t {
         let (Some(e), false) = (e.as_ref(), out.is_null()) else {
             return fail(KVPOOL_INVALID_ARGUMENT, "engine and out must not be NULL");
         };
-        let req = StageRequest { group, epoch: PoolEpoch(epoch), slots: slice(slots, n_slots), total_slots, after_stream };
+        let req = StageRequest { group, epoch: PoolEpoch(epoch), slots: slice(slots, n_slots), total_slots, after_stream, priority: priority(expedited) };
         match e.engine.stage(&req) {
             Ok(s) => {
                 *out = kvpool_staged_t {
@@ -1261,6 +1285,7 @@ pub mod engine {
         n_blocks: usize,
         after_stream: u64,
         release_staging: u64,
+        expedited: c_int,
         job: *mut u64,
     ) -> kvpool_status_t {
         let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
@@ -1272,6 +1297,7 @@ pub mod engine {
             gpu_blocks: slice(gpu_blocks, n_blocks),
             after_stream,
             release: (release_staging != 0).then_some(StagingId(release_staging)),
+            priority: priority(expedited),
         };
         submit(job, e.engine.scatter(&req))
     }

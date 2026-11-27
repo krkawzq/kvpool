@@ -34,7 +34,9 @@
 //! then every rank calls [`TransferEngine::scatter`] with the gathered
 //! buffer and all `n` slots' GPU blocks. Without a collective, every rank
 //! simply calls `load` with all slots. Sharded stores need no collective:
-//! rank `r` stores the slots of its `shard_range`.
+//! rank `r` stores the slots of its `shard_range`. A sharded load that the
+//! current step waits for submits both halves with `Priority::Expedited`,
+//! the same as a direct `load` would.
 //!
 //! # Epochs
 //!
@@ -55,6 +57,7 @@ mod gpu;
 mod memcpy;
 mod numa;
 mod plan;
+mod stats;
 mod sys;
 #[cfg(test)]
 mod tests_engine;
@@ -208,6 +211,8 @@ pub struct StageRequest<'a> {
     pub slots: &'a [u32],
     pub total_slots: u32,
     pub after_stream: u64,
+    /// Scheduled as for `LoadRequest::priority`.
+    pub priority: Priority,
 }
 
 /// A device gather area of `ranks * shard_slots * section_bytes` bytes,
@@ -240,6 +245,8 @@ pub struct ScatterRequest<'a> {
     pub after_stream: u64,
     /// Release this staging area when the scatter completes.
     pub release: Option<StagingId>,
+    /// Scheduled as for `LoadRequest::priority`.
+    pub priority: Priority,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,20 +259,138 @@ pub struct JobResult {
     pub elapsed_us: u64,
 }
 
+/// What a job does; indexes the per-kind statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    Load = 0,
+    Store = 1,
+    Stage = 2,
+    Scatter = 3,
+}
+
+impl JobKind {
+    pub const ALL: [JobKind; 4] = [JobKind::Load, JobKind::Store, JobKind::Stage, JobKind::Scatter];
+
+    /// The `kind` label of the metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            JobKind::Load => "load",
+            JobKind::Store => "store",
+            JobKind::Stage => "stage",
+            JobKind::Scatter => "scatter",
+        }
+    }
+}
+
+/// Why a job failed; indexes `EngineStats::jobs_failed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FailReason {
+    /// `EpochChanged`.
+    Epoch = 0,
+    /// `Cuda`.
+    Cuda = 1,
+    /// `InvalidArgument` and `Unsupported`.
+    Invalid = 2,
+    /// `ShutDown`.
+    Shutdown = 3,
+}
+
+impl FailReason {
+    pub const ALL: [FailReason; 4] = [FailReason::Epoch, FailReason::Cuda, FailReason::Invalid, FailReason::Shutdown];
+
+    /// The `reason` label of the metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            FailReason::Epoch => "epoch",
+            FailReason::Cuda => "cuda",
+            FailReason::Invalid => "invalid",
+            FailReason::Shutdown => "shutdown",
+        }
+    }
+
+    /// `None` for `StagingExhausted`, which is a back-pressure signal
+    /// counted on its own (`EngineStats::staging_exhausted`).
+    pub fn of(e: &CudaError) -> Option<FailReason> {
+        match e {
+            CudaError::EpochChanged { .. } => Some(FailReason::Epoch),
+            CudaError::Cuda { .. } => Some(FailReason::Cuda),
+            CudaError::InvalidArgument(_) | CudaError::Unsupported(_) => Some(FailReason::Invalid),
+            CudaError::ShutDown => Some(FailReason::Shutdown),
+            CudaError::StagingExhausted => None,
+        }
+    }
+}
+
+/// Upper bounds (seconds) of `EngineStats::job_seconds`.
+pub const JOB_SECONDS_BUCKETS: [f64; 14] = [50e-6, 100e-6, 250e-6, 500e-6, 1e-3, 2.5e-3, 5e-3, 10e-3, 25e-3, 50e-3, 100e-3, 250e-3, 1.0, 5.0];
+/// Upper bounds (bytes per second) of `EngineStats::bandwidth`.
+pub const BANDWIDTH_BUCKETS: [f64; 10] = [0.5e9, 1e9, 2e9, 5e9, 10e9, 20e9, 40e9, 60e9, 80e9, 120e9];
+
+/// A histogram over fixed upper bounds. `buckets[i]` counts observations in
+/// `(bound[i-1], bound[i]]` (not cumulative); `count` also includes those
+/// above the last bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Histogram<const N: usize> {
+    pub buckets: [u64; N],
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl<const N: usize> Default for Histogram<N> {
+    fn default() -> Self {
+        Histogram { buckets: [0; N], sum: 0.0, count: 0 }
+    }
+}
+
+impl<const N: usize> Histogram<N> {
+    pub fn observe(&mut self, bounds: &[f64; N], v: f64) {
+        if let Some(i) = bounds.iter().position(|&b| v <= b) {
+            self.buckets[i] += 1;
+        }
+        self.sum += v;
+        self.count += 1;
+    }
+}
+
+/// Transfer directions, indexing `EngineStats::bandwidth`.
+pub const H2D: usize = 0;
+pub const D2H: usize = 1;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EngineStats {
+    /// Payload bytes of successful loads and stages.
     pub h2d_bytes: u64,
     pub h2d_busy_us: u64,
     pub h2d_jobs: u64,
     pub d2h_bytes: u64,
     pub d2h_busy_us: u64,
     pub d2h_jobs: u64,
+    /// Jobs that were accepted and finished with an error.
     pub failed_jobs: u64,
+    /// Failed jobs by `[JobKind][FailReason]`: accepted jobs that finished
+    /// with an error, and submissions refused with an error other than
+    /// `StagingExhausted`.
+    pub jobs_failed: [[u64; 4]; 4],
+    /// Submission-to-completion time of successful jobs, by `JobKind`.
+    pub job_seconds: [Histogram<14>; 4],
+    /// Payload bytes over the time from a job's first device work to its
+    /// completion, for successful non-empty jobs, by direction (`H2D`:
+    /// loads and stages, `D2H`: stores). Scatters are device-to-device and
+    /// not counted.
+    pub bandwidth: [Histogram<10>; 2],
+    /// Submissions refused with `StagingExhausted`.
+    pub staging_exhausted: u64,
     pub staging_bytes: u64,
     pub staging_in_use: u64,
     pub gpu_staging_in_use: u64,
     pub inflight_jobs: u64,
     pub zero_copy: bool,
+}
+
+impl EngineStats {
+    pub fn failed(&self, kind: JobKind, reason: FailReason) -> u64 {
+        self.jobs_failed[kind as usize][reason as usize]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

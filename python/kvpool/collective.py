@@ -43,6 +43,8 @@ def load_sharded(
     slots: Sequence[int],
     gpu_blocks: Sequence[int],
     stream: int,
+    *,
+    expedited: bool = True,
 ) -> int:
     """Loads ``slots`` into ``gpu_blocks`` with each rank reading 1/ranks of
     the host data: stage this rank's shard, wait for it, all-gather on
@@ -51,12 +53,15 @@ def load_sharded(
 
     Every rank of the group must call it with the same ``slots`` and
     ``gpu_blocks`` order. A hook of world size 1 loads directly.
+
+    The call blocks on the stage, so by default every transfer is submitted
+    ``expedited`` and does not queue behind normal loads and stores.
     """
     total = len(slots)
     if hook.world_size <= 1:
-        return engine.load(group, epoch, slots, gpu_blocks, after_stream=stream)
+        return engine.load(group, epoch, slots, gpu_blocks, after_stream=stream, expedited=expedited)
     start, end = shard_range(total, hook.world_size, hook.rank)
-    staged = engine.stage(group, epoch, slots[start:end], total, after_stream=stream)
+    staged = engine.stage(group, epoch, slots[start:end], total, after_stream=stream, expedited=expedited)
     try:
         done = engine.wait([staged.job])
         if not done:
@@ -75,4 +80,5 @@ def load_sharded(
         gpu_blocks,
         after_stream=stream,
         release=staged.id,
+        expedited=expedited,
     )

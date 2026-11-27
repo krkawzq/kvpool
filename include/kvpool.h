@@ -145,7 +145,12 @@ typedef struct kvpool_session_config {
     const uint8_t *replica_msgpack;     /* ReplicaSpec, or NULL */
     size_t replica_len;
     uint32_t want_pool;                 /* workers: map the pool */
-    uint32_t populate;
+    uint32_t populate;                  /* workers: the daemon touches every pool page before hello completes */
+    /* Workers: 1 maps the pool without MAP_POPULATE. By default the mapping
+     * is populated so first transfers do not fault per page; this costs time
+     * proportional to the pool size at every (re)connection, which
+     * kvpool_session_connect waits for beyond connect_timeout_ms. */
+    uint32_t no_map_populate;
 } kvpool_session_config_t;
 
 typedef enum kvpool_session_state {
@@ -201,6 +206,9 @@ typedef struct kvpool_reservation {
     int64_t *slots;       /* caller buffer of n_keys entries; -1 where nothing is reserved */
 } kvpool_reservation_t;
 
+/* parents[i] is the parent key of keys[i] (the zero key for the first block
+ * of a sequence); both arrays have n_keys entries and must not be NULL when
+ * n_keys > 0, nor may inout->slots. */
 kvpool_status_t kvpool_session_reserve(kvpool_session_t *s, uint32_t group, const kvpool_key_t *keys,
                                        const kvpool_key_t *parents, size_t n_keys, uint32_t ttl_ms,
                                        uint32_t deadline_us, kvpool_reservation_t *inout);
@@ -217,7 +225,8 @@ typedef enum kvpool_wakeup_kind {
     KVPOOL_WAKEUP_LEASE_LOST = 1,
     KVPOOL_WAKEUP_QUERY_READY = 2,
     KVPOOL_WAKEUP_RESERVATION_LOST = 3,
-    KVPOOL_WAKEUP_STATE_CHANGED = 4
+    KVPOOL_WAKEUP_STATE_CHANGED = 4,
+    KVPOOL_WAKEUP_GPU_RESYNC_REQUESTED = 5   /* report a GPU snapshot of every cacheable group */
 } kvpool_wakeup_kind_t;
 
 typedef struct kvpool_wakeup {
@@ -245,8 +254,9 @@ typedef struct kvpool_router_config {
     uint32_t failover_after;       /* 0: 2 */
     const char *client_name;
     const kvpool_schema_t *schemas;
-    size_t n_schemas;
+    size_t n_schemas;              /* token input of these schemas is keyed locally; other schemas' tokens go to the router */
     kvpool_fallback_t fallback;
+    uint32_t probe_interval_ms;    /* 0: 1000; how often endpoints before the active one are probed */
 } kvpool_router_config_t;
 
 typedef struct kvpool_route_request {
@@ -326,6 +336,9 @@ typedef struct kvpool_engine_config {
     int32_t numa;                /* -1: from the pool segments */
     uint64_t gpu_staging_bytes;  /* 0: 256 MiB */
     int zero_copy;               /* 0 auto, 1 off, 2 force */
+    int32_t device;              /* CUDA device; must equal layout->device; -1: layout->device */
+    const uint32_t *cpus;        /* CPUs the copy threads are pinned to; NULL/0: the CPUs of numa */
+    size_t n_cpus;
 } kvpool_engine_config_t;
 
 typedef struct kvpool_staged {
@@ -345,7 +358,8 @@ typedef struct kvpool_job_result {
     uint64_t elapsed_us;
 } kvpool_job_result_t;
 
-/* Takes the pool of a worker session's current epoch. */
+/* Takes the pool of a worker session's current epoch. cfg may be NULL for
+ * the defaults. */
 kvpool_status_t kvpool_engine_new(const kvpool_session_t *worker, const kvpool_kv_layout_t *layout,
                                   const kvpool_engine_config_t *cfg, kvpool_engine_t **out);
 void kvpool_engine_free(kvpool_engine_t *e);
@@ -358,13 +372,16 @@ kvpool_status_t kvpool_engine_load(kvpool_engine_t *e, uint32_t group, uint64_t 
 kvpool_status_t kvpool_engine_store(kvpool_engine_t *e, uint32_t group, uint64_t epoch,
                                     const uint32_t *gpu_blocks, size_t n_blocks, const uint32_t *slots, size_t n_slots,
                                     uint64_t after_stream, uint64_t *job);
+/* expedited (load, stage, scatter): never queued behind normal jobs; use it
+ * for transfers the current step waits for, including both halves of a
+ * sharded load. */
 kvpool_status_t kvpool_engine_stage(kvpool_engine_t *e, uint32_t group, uint64_t epoch,
                                     const uint32_t *slots, size_t n_slots, uint32_t total_slots,
-                                    uint64_t after_stream, kvpool_staged_t *out);
+                                    uint64_t after_stream, int expedited, kvpool_staged_t *out);
 /* release_staging: 0 for none. */
 kvpool_status_t kvpool_engine_scatter(kvpool_engine_t *e, uint32_t group, uint64_t gathered_ptr, uint64_t gathered_bytes,
                                       uint32_t total_slots, const uint32_t *gpu_blocks, size_t n_blocks,
-                                      uint64_t after_stream, uint64_t release_staging, uint64_t *job);
+                                      uint64_t after_stream, uint64_t release_staging, int expedited, uint64_t *job);
 void kvpool_engine_release_staging(kvpool_engine_t *e, uint64_t staging);
 kvpool_status_t kvpool_engine_poll(kvpool_engine_t *e, kvpool_job_result_t *out, size_t cap, size_t *n);
 /* timeout_ms 0: wait forever. */

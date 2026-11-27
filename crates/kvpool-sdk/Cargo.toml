@@ -34,5 +34,10 @@ tracing.workspace = true
 name = "fake_server"
 required-features = ["testing"]
 
+# Transfer bandwidth against a running kvpool-node (needs a GPU).
+[[example]]
+name = "daemon_transfer"
+required-features = ["cuda"]
+
 [dev-dependencies]
 serde_json.workspace = true

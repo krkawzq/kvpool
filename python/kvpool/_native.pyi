@@ -192,6 +192,10 @@ class GpuEvent:
     def removed(group: int, keys: bytes) -> GpuEvent: ...
     @staticmethod
     def cleared() -> GpuEvent: ...
+    @staticmethod
+    def snapshot(group: int, keys: bytes) -> GpuEvent:
+        """Every block of ``group`` held in GPU memory, answering a
+        ``gpu_resync_requested`` wakeup."""
 
 # ---- cache session ----------------------------------------------------------
 
@@ -303,9 +307,16 @@ class CacheSession:
         replica: ReplicaSpec | None = None,
         want_pool: bool | None = None,
         populate: bool = False,
+        map_populate: bool = True,
     ) -> CacheSession:
         """Raises only for invalid configuration, ``SchemaMismatch`` and
-        ``VersionMismatch``; an unreachable daemon gives a detached session."""
+        ``VersionMismatch``; an unreachable daemon gives a detached session.
+
+        Workers map the pool with ``MAP_POPULATE`` unless ``map_populate`` is
+        false: first transfers do not fault per page, at the cost of time
+        proportional to the pool size at every (re)connection, which
+        ``connect`` waits for beyond ``connect_timeout_ms``. ``populate`` asks
+        the daemon to touch every pool page before it answers."""
     @property
     def state(self) -> Literal["connecting", "connected", "detached", "closed"]: ...
     @property
@@ -408,18 +419,23 @@ class RouterClient:
         *,
         timeout_ms: float = 50.0,
         failover_after: int = 2,
+        probe_interval_ms: float = 1000.0,
         client_name: str = "",
         schemas: Sequence[Schema] = (),
         fallback: object | None = None,
     ) -> None:
         """``fallback``: ``LeastInflight()`` (default), ``Random()``, or any
-        object implementing ``kvpool.Fallback``."""
+        object implementing ``kvpool.Fallback``. Token input of a schema in
+        ``schemas`` is keyed locally; other schemas' tokens go to the router
+        unchanged for it to key."""
     def route(self, request: RouteRequest) -> RouteDecision:
         """Blocking (GIL released); use ``kvpool.aio.route`` from asyncio."""
     def started(self, id: str) -> None: ...
     def finished(self, id: str, outcome: Literal["completed", "failed", "cancelled"] = "completed") -> None: ...
     @property
     def active_endpoint(self) -> int | None: ...
+    def stats(self) -> dict[str, float]:
+        """``kvpool_sdk_route_*`` and ``kvpool_sdk_router_*`` series."""
     def close(self) -> None: ...
 
 # ---- transfer engine --------------------------------------------------------
@@ -512,7 +528,11 @@ class TransferEngine:
         """Returns a job id; raises ``EpochChanged``, ``CudaError`` or
         ``BadRequest`` (``StagingExhausted`` is ``CudaError`` with code 107)."""
     def store(self, group: int, epoch: int, gpu_blocks: Sequence[int], slots: Sequence[int], *, after_stream: int = 0) -> int: ...
-    def stage(self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int = 0) -> Staged: ...
+    def stage(
+        self, group: int, epoch: int, slots: Sequence[int], total_slots: int, *, after_stream: int = 0, expedited: bool = False
+    ) -> Staged:
+        """``expedited`` as for ``load``; a sharded load the step waits for
+        stages and scatters expedited."""
     def scatter(
         self,
         group: int,
@@ -523,11 +543,14 @@ class TransferEngine:
         *,
         after_stream: int = 0,
         release: int | None = None,
+        expedited: bool = False,
     ) -> int: ...
     def release_staging(self, staging: int) -> None: ...
     def poll(self) -> list[JobResult]: ...
     def wait(self, jobs: Sequence[int], timeout_ms: float | None = None) -> list[JobResult]: ...
-    def stats(self) -> dict[str, float]: ...
+    def stats(self) -> dict[str, float]:
+        """Every ``kvpool_transfer_*`` series (``docs/v2/metrics.md``);
+        histograms as ``_bucket{...,le=...}``, ``_sum`` and ``_count``."""
     def shutdown(self) -> None: ...
 
 def shard_range(total: int, ranks: int, rank: int) -> tuple[int, int]: ...

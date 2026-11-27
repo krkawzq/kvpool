@@ -76,6 +76,12 @@ fn gpu_concurrency() {
     sc::concurrency(&cuda(), 0);
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_expedited_shard() {
+    sc::expedited_shard_overtakes(&cuda(), 0, 64);
+}
+
 /// The public constructor on the real device with the default config.
 #[test]
 #[ignore = "needs a GPU"]

@@ -529,6 +529,7 @@ fn xfer_bench(a: &XferArgs, load: bool) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn sharded_load(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[TransferEngine], streams: &[sys::CUstream], n: usize, it: usize, maxb: u32) -> Result<u64> {
     let ranks = engines.len() as u32;
+    let priority = if a.expedited { Priority::Expedited } else { Priority::Normal };
     let mut staged = Vec::new();
     let mut all_blocks = Vec::new();
     for j in 0..a.jobs {
@@ -537,7 +538,7 @@ fn sharded_load(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[Transfe
         let mut per = Vec::new();
         for (r, e) in engines.iter().enumerate() {
             let sh = shard_range(n as u32, ranks, r as u32);
-            per.push(e.stage(&StageRequest { group: 8, epoch: PoolEpoch(1), slots: &slots[sh.start as usize..sh.end as usize], total_slots: n as u32, after_stream: 0 }).map_err(|e| anyhow::anyhow!("stage: {e}"))?);
+            per.push(e.stage(&StageRequest { group: 8, epoch: PoolEpoch(1), slots: &slots[sh.start as usize..sh.end as usize], total_slots: n as u32, after_stream: 0, priority }).map_err(|e| anyhow::anyhow!("stage: {e}"))?);
         }
         staged.push(per);
     }
@@ -558,7 +559,7 @@ fn sharded_load(a: &XferArgs, pool: &MemfdPool, devs: &[Dev], engines: &[Transfe
         for (r, e) in engines.iter().enumerate() {
             let st = &per[r];
             scatters[r].push(
-                e.scatter(&ScatterRequest { group: 8, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: n as u32, gpu_blocks: &all_blocks[j], after_stream: streams[r] as u64, release: Some(st.id) })
+                e.scatter(&ScatterRequest { group: 8, gathered_ptr: st.gather_ptr, gathered_bytes: st.gather_bytes, total_slots: n as u32, gpu_blocks: &all_blocks[j], after_stream: streams[r] as u64, release: Some(st.id), priority })
                     .map_err(|e| anyhow::anyhow!("scatter: {e}"))?,
             );
         }

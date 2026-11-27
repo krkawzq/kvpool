@@ -904,7 +904,7 @@ impl CacheSession {
     #[pyo3(signature = (
         socket, schema, role = "scheduler", *, client_name = String::new(), numa = None, default_deadline_ms = 5.0,
         connect_timeout_ms = 1000.0, reconnect_max_ms = 1000.0, lease_ttl_ms = 30_000, reservation_ttl_ms = 30_000,
-        replica = None, want_pool = None, populate = false
+        replica = None, want_pool = None, populate = false, map_populate = true
     ))]
     fn connect(
         py: Python<'_>,
@@ -921,6 +921,7 @@ impl CacheSession {
         replica: Option<Py<ReplicaSpec>>,
         want_pool: Option<bool>,
         populate: bool,
+        map_populate: bool,
     ) -> PyResult<Self> {
         let role = match role {
             "scheduler" => Role::Scheduler,
@@ -937,6 +938,7 @@ impl CacheSession {
         cfg.replica = replica.map(|r| r.get().inner.clone());
         cfg.want_pool = want_pool.unwrap_or(role == Role::Worker);
         cfg.populate = populate;
+        cfg.map_populate = map_populate;
         let inner = py.detach(|| kvpool_sdk::CacheSession::connect(cfg)).map_err(sdk_err)?;
         Ok(CacheSession { inner })
     }
@@ -1301,12 +1303,16 @@ struct RouterClient {
 #[pymethods]
 impl RouterClient {
     #[new]
-    #[pyo3(signature = (endpoints, *, timeout_ms = 50.0, failover_after = 2, client_name = String::new(), schemas = Vec::new(), fallback = None))]
+    #[pyo3(signature = (
+        endpoints, *, timeout_ms = 50.0, failover_after = 2, probe_interval_ms = 1000.0, client_name = String::new(), schemas = Vec::new(),
+        fallback = None
+    ))]
     fn new(
         py: Python<'_>,
         endpoints: Vec<String>,
         timeout_ms: f64,
         failover_after: u32,
+        probe_interval_ms: f64,
         client_name: String,
         schemas: Vec<Py<Schema>>,
         fallback: Option<Py<PyAny>>,
@@ -1315,6 +1321,7 @@ impl RouterClient {
         let mut cfg = kvpool_sdk::RouterConfig::new(endpoints, client_name);
         cfg.timeout = duration_ms(timeout_ms, "timeout_ms")?;
         cfg.failover_after = failover_after;
+        cfg.probe_interval = duration_ms(probe_interval_ms, "probe_interval_ms")?;
         cfg.schemas = schemas.iter().map(|s| s.get().inner.clone()).collect();
         let fallback: Box<dyn kvpool_sdk::Fallback> = match fallback {
             None => Box::new(kvpool_sdk::LeastInflight::new()),
@@ -1385,6 +1392,14 @@ fn cuda_err(e: kvpool_cuda::CudaError) -> PyErr {
         E::Cuda { .. } => kv_err::<CudaError>(CODE_CUDA_ERROR, msg),
         E::Unsupported(_) => kv_err::<KvpoolError>(CODE_UNSUPPORTED, msg),
         E::ShutDown => kv_err::<KvpoolError>(CODE_CLOSED, msg),
+    }
+}
+
+fn priority(expedited: bool) -> kvpool_cuda::Priority {
+    if expedited {
+        kvpool_cuda::Priority::Expedited
+    } else {
+        kvpool_cuda::Priority::Normal
     }
 }
 
@@ -1594,8 +1609,7 @@ impl TransferEngine {
 
     #[pyo3(signature = (group, epoch, slots, gpu_blocks, *, after_stream = 0, expedited = false))]
     fn load(&self, group: u32, epoch: u64, slots: Vec<u32>, gpu_blocks: Vec<u32>, after_stream: u64, expedited: bool) -> PyResult<u64> {
-        let priority = if expedited { kvpool_cuda::Priority::Expedited } else { kvpool_cuda::Priority::Normal };
-        let req = kvpool_cuda::LoadRequest { group, epoch: PoolEpoch(epoch), slots: &slots, gpu_blocks: &gpu_blocks, after_stream, priority };
+        let req = kvpool_cuda::LoadRequest { group, epoch: PoolEpoch(epoch), slots: &slots, gpu_blocks: &gpu_blocks, after_stream, priority: priority(expedited) };
         self.inner.load(&req).map(|j| j.0).map_err(cuda_err)
     }
 
@@ -1605,13 +1619,13 @@ impl TransferEngine {
         self.inner.store(&req).map(|j| j.0).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, epoch, slots, total_slots, *, after_stream = 0))]
-    fn stage(&self, group: u32, epoch: u64, slots: Vec<u32>, total_slots: u32, after_stream: u64) -> PyResult<Staged> {
-        let req = kvpool_cuda::StageRequest { group, epoch: PoolEpoch(epoch), slots: &slots, total_slots, after_stream };
+    #[pyo3(signature = (group, epoch, slots, total_slots, *, after_stream = 0, expedited = false))]
+    fn stage(&self, group: u32, epoch: u64, slots: Vec<u32>, total_slots: u32, after_stream: u64, expedited: bool) -> PyResult<Staged> {
+        let req = kvpool_cuda::StageRequest { group, epoch: PoolEpoch(epoch), slots: &slots, total_slots, after_stream, priority: priority(expedited) };
         self.inner.stage(&req).map(|inner| Staged { inner }).map_err(cuda_err)
     }
 
-    #[pyo3(signature = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, *, after_stream = 0, release = None))]
+    #[pyo3(signature = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, *, after_stream = 0, release = None, expedited = false))]
     fn scatter(
         &self,
         group: u32,
@@ -1621,6 +1635,7 @@ impl TransferEngine {
         gpu_blocks: Vec<u32>,
         after_stream: u64,
         release: Option<u64>,
+        expedited: bool,
     ) -> PyResult<u64> {
         let req = kvpool_cuda::ScatterRequest {
             group,
@@ -1630,6 +1645,7 @@ impl TransferEngine {
             gpu_blocks: &gpu_blocks,
             after_stream,
             release: release.map(kvpool_cuda::StagingId),
+            priority: priority(expedited),
         };
         self.inner.scatter(&req).map(|j| j.0).map_err(cuda_err)
     }
@@ -1652,21 +1668,7 @@ impl TransferEngine {
 
     /// Transfer metrics (`kvpool_transfer_*` of `docs/v2/metrics.md`).
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let s = self.inner.stats();
-        let mut m = BTreeMap::new();
-        m.insert("kvpool_transfer_bytes_total{dir=\"h2d\"}".to_string(), s.h2d_bytes as f64);
-        m.insert("kvpool_transfer_bytes_total{dir=\"d2h\"}".to_string(), s.d2h_bytes as f64);
-        m.insert("kvpool_transfer_busy_seconds_total{dir=\"h2d\"}".to_string(), s.h2d_busy_us as f64 / 1e6);
-        m.insert("kvpool_transfer_busy_seconds_total{dir=\"d2h\"}".to_string(), s.d2h_busy_us as f64 / 1e6);
-        m.insert("kvpool_transfer_jobs_total{dir=\"h2d\"}".to_string(), s.h2d_jobs as f64);
-        m.insert("kvpool_transfer_jobs_total{dir=\"d2h\"}".to_string(), s.d2h_jobs as f64);
-        m.insert("kvpool_transfer_jobs_failed_total".to_string(), s.failed_jobs as f64);
-        m.insert("kvpool_transfer_staging_bytes".to_string(), s.staging_bytes as f64);
-        m.insert("kvpool_transfer_staging_in_use_bytes".to_string(), s.staging_in_use as f64);
-        m.insert("kvpool_transfer_gpu_staging_in_use_bytes".to_string(), s.gpu_staging_in_use as f64);
-        m.insert("kvpool_transfer_inflight_jobs".to_string(), s.inflight_jobs as f64);
-        m.insert("kvpool_transfer_zero_copy".to_string(), if s.zero_copy { 1.0 } else { 0.0 });
-        metrics_dict(py, m)
+        metrics_dict(py, self.inner.stats().metrics())
     }
 
     fn shutdown(&self, py: Python<'_>) {

@@ -397,6 +397,56 @@ fn a_new_epoch_gives_workers_a_new_pool() {
 }
 
 #[test]
+fn a_daemon_restart_loses_leases_as_gone_at_once() {
+    let d = FakeDaemon::start(sock("epoch-gone"), schema(), 16);
+    let k = keys(4, 12);
+    d.state().put(&k);
+    let s = connect(&d);
+    let l = s.acquire(8, &k, &AcquireOptions::default());
+    let r = s.reserve(8, &keys(1, 120), &[BlockKey::NONE], None, None);
+    assert_eq!((l.ready, r.status.clone()), (4, CallStatus::Ok));
+    s.drain_wakeups();
+
+    d.restart();
+    assert!(wait_until(WAIT, || s.epoch() == Some(kvpool_core::PoolEpoch(2))));
+    assert_eq!(s.lease_state(l.id).unwrap().lost, Some(WireError::Gone));
+    let ws = s.drain_wakeups();
+    assert!(ws.contains(&Wakeup::LeaseLost(l.id, WireError::Gone)), "{ws:?}");
+    assert!(ws.contains(&Wakeup::ReservationLost(r.id, WireError::Gone)), "{ws:?}");
+    assert!(!ws.iter().any(|w| matches!(w, Wakeup::LeaseLost(_, WireError::EpochChanged { .. }) | Wakeup::ReservationLost(_, WireError::EpochChanged { .. }))), "{ws:?}");
+    assert_eq!(s.stats().live_leases, 0);
+}
+
+/// Resident pages of the first segment of `view`'s first class.
+fn resident_pages(view: &kvpool_core::HostPoolView) -> (usize, usize) {
+    let seg = &view.classes[0].segments[0];
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+    let pages = (seg.len as usize).div_ceil(page);
+    let mut v = vec![0u8; pages];
+    // SAFETY: the range is one mapping kept alive by `view`.
+    assert_eq!(unsafe { libc::mincore(seg.base_ptr as *mut libc::c_void, seg.len as usize, v.as_mut_ptr()) }, 0);
+    (v.iter().filter(|&&b| b & 1 != 0).count(), pages)
+}
+
+#[test]
+fn workers_map_the_pool_populated_unless_disabled() {
+    for map_populate in [true, false] {
+        let d = FakeDaemon::start(sock(if map_populate { "map-pop" } else { "map-lazy" }), schema(), 16);
+        let mut cfg = config(&d, Role::Worker);
+        cfg.map_populate = map_populate;
+        assert!(SessionConfig::new("/x", schema(), Role::Worker, "w").map_populate);
+        let s = CacheSession::connect(cfg).unwrap();
+        let view = s.pool().unwrap().view();
+        let (resident, pages) = resident_pages(&view);
+        if map_populate {
+            assert_eq!(resident, pages);
+        } else {
+            assert_eq!(resident, 0, "pages appear on first touch only");
+        }
+    }
+}
+
+#[test]
 fn an_absent_daemon_gives_a_detached_session_that_attaches_later() {
     let path = sock("late-daemon");
     let mut cfg = SessionConfig::new(&path, schema(), Role::Scheduler, "test");
@@ -723,6 +773,7 @@ mod capi_tests {
             replica_len: replica.len(),
             want_pool: 0,
             populate: 0,
+            no_map_populate: 0,
         };
         let mut s: *mut kvpool_session_t = std::ptr::null_mut();
         unsafe {
@@ -810,6 +861,7 @@ mod capi_tests {
                 replica_len: 0,
                 want_pool: 0,
                 populate: 0,
+                no_map_populate: 0,
             };
             assert_eq!(kvpool_session_connect(&cfg, &mut s), kvpool_status_t::KVPOOL_INVALID_ARGUMENT);
             assert!(last_error().contains("socket_path"));
@@ -834,6 +886,7 @@ mod capi_tests {
             schemas: &sch.raw,
             n_schemas: 1,
             fallback: 0,
+            probe_interval_ms: 0,
         };
         let id = CString::new("req-1").unwrap();
         let schema_name = CString::new("test-schema").unwrap();
@@ -882,6 +935,68 @@ mod capi_tests {
         }
     }
 
+    #[test]
+    fn config_fields_reach_the_rust_configs() {
+        let sch = c_schema();
+        let path = CString::new("/tmp/kvpool-none.sock").unwrap();
+        let mut cfg = kvpool_session_config_t {
+            socket_path: path.as_ptr(),
+            schema: &sch.raw,
+            role: 1,
+            client_name: std::ptr::null(),
+            numa: -1,
+            default_deadline_us: 0,
+            connect_timeout_ms: 0,
+            reconnect_backoff_max_ms: 0,
+            lease_ttl_ms: 0,
+            reservation_ttl_ms: 0,
+            replica_msgpack: std::ptr::null(),
+            replica_len: 0,
+            want_pool: 1,
+            populate: 0,
+            no_map_populate: 0,
+        };
+        assert!(unsafe { session_config(&cfg) }.unwrap().map_populate, "MAP_POPULATE by default");
+        cfg.no_map_populate = 1;
+        assert!(!unsafe { session_config(&cfg) }.unwrap().map_populate);
+
+        let ep = CString::new("/tmp/kvpool-router.sock").unwrap();
+        let eps = [ep.as_ptr()];
+        let mut rc = kvpool_router_config_t {
+            endpoints: eps.as_ptr(),
+            n_endpoints: 1,
+            timeout_ms: 0,
+            failover_after: 0,
+            client_name: std::ptr::null(),
+            schemas: std::ptr::null(),
+            n_schemas: 0,
+            fallback: 0,
+            probe_interval_ms: 0,
+        };
+        assert_eq!(unsafe { router_config(&rc) }.unwrap().0.probe_interval, Duration::from_secs(1));
+        rc.probe_interval_ms = 50;
+        assert_eq!(unsafe { router_config(&rc) }.unwrap().0.probe_interval, Duration::from_millis(50));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn engine_configs_take_device_and_cpus() {
+        use engine::*;
+        let cpus = [4u32, 5, 6];
+        let mut c: kvpool_engine_config_t = unsafe { std::mem::zeroed() };
+        c.device = -1;
+        let cfg = unsafe { engine_config(1, &c) }.unwrap();
+        assert_eq!((cfg.device, cfg.cpus.clone(), cfg.copy_threads), (1, vec![], 3), "the layout's device, the defaults");
+        c.device = 2;
+        c.cpus = cpus.as_ptr();
+        c.n_cpus = cpus.len();
+        let cfg = unsafe { engine_config(1, &c) }.unwrap();
+        assert_eq!((cfg.device, cfg.cpus), (2, vec![4, 5, 6]));
+        c.cpus = std::ptr::null();
+        assert!(unsafe { engine_config(1, &c) }.unwrap_err().contains("cpus"));
+        assert_eq!(unsafe { engine_config(3, std::ptr::null()) }.unwrap().device, 3);
+    }
+
     /// A C session on `d` (scheduler or worker); the strings live in the
     /// returned holder.
     #[cfg(feature = "cuda")]
@@ -910,6 +1025,7 @@ mod capi_tests {
             replica_len: 0,
             want_pool: u32::from(worker),
             populate: 0,
+            no_map_populate: 0,
         };
         let mut raw = std::ptr::null_mut();
         assert_eq!(unsafe { kvpool_session_connect(&cfg, &mut raw) }, kvpool_status_t::KVPOOL_OK, "{}", last_error());
@@ -973,7 +1089,14 @@ mod capi_tests {
         let layout = c_layout(dev as u64, &mut t, &mut g);
         let mut e: *mut kvpool_engine_t = std::ptr::null_mut();
         unsafe {
-            assert_eq!(kvpool_engine_new(s.raw, &layout, std::ptr::null(), &mut e), kvpool_status_t::KVPOOL_OK, "{}", last_error());
+            let cpus = [0u32, 1, 2];
+            let mut cfg: kvpool_engine_config_t = std::mem::zeroed();
+            cfg.ranks = 1;
+            cfg.numa = -1;
+            cfg.device = -1;
+            cfg.cpus = cpus.as_ptr();
+            cfg.n_cpus = cpus.len();
+            assert_eq!(kvpool_engine_new(s.raw, &layout, &cfg, &mut e), kvpool_status_t::KVPOOL_OK, "{}", last_error());
             assert_eq!(kvpool_engine_epoch(e), 1);
             let mut job = 0;
             assert_eq!(kvpool_engine_load(e, 8, 1, [0u32].as_ptr(), 1, [3u32].as_ptr(), 1, 0, 1, &mut job), kvpool_status_t::KVPOOL_OK);
@@ -987,6 +1110,15 @@ mod capi_tests {
             assert_eq!(kvpool_engine_store(e, 8, 1, [3u32].as_ptr(), 1, [1u32].as_ptr(), 1, 0, &mut job), kvpool_status_t::KVPOOL_OK);
             assert_eq!(kvpool_engine_wait(e, &job, 1, 10_000, res.as_mut_ptr(), 1, &mut n), kvpool_status_t::KVPOOL_OK);
             assert_eq!(*(dst as *const u8), 0x5a);
+            let mut st: kvpool_staged_t = std::mem::zeroed();
+            assert_eq!(kvpool_engine_stage(e, 8, 1, [0u32].as_ptr(), 1, 1, 0, 1, &mut st), kvpool_status_t::KVPOOL_OK, "{}", last_error());
+            assert_eq!(kvpool_engine_wait(e, &st.job, 1, 10_000, res.as_mut_ptr(), 1, &mut n), kvpool_status_t::KVPOOL_OK);
+            assert_eq!(res[0].status, kvpool_status_t::KVPOOL_OK);
+            assert_eq!(kvpool_engine_scatter(e, 8, st.gather_ptr, st.gather_bytes, 1, [5u32].as_ptr(), 1, 0, st.id, 1, &mut job), kvpool_status_t::KVPOOL_OK);
+            assert_eq!(kvpool_engine_wait(e, &job, 1, 10_000, res.as_mut_ptr(), 1, &mut n), kvpool_status_t::KVPOOL_OK);
+            assert_eq!(res[0].status, kvpool_status_t::KVPOOL_OK);
+            assert_eq!(memcpy(back.as_mut_ptr().cast(), (dev as *const u8).add(5 * 4096).cast(), 4096, 2), 0);
+            assert!(back.iter().all(|&b| b == 0x5a), "the expedited sharded load wrote block 5");
             assert_eq!(kvpool_engine_load(e, 8, 2, [0u32].as_ptr(), 1, [3u32].as_ptr(), 1, 0, 0, &mut job), kvpool_status_t::KVPOOL_EPOCH_CHANGED);
             assert_eq!(kvpool_engine_poll(e, res.as_mut_ptr(), 1, &mut n), kvpool_status_t::KVPOOL_OK);
             assert_eq!(n, 0);
