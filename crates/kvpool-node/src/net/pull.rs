@@ -45,6 +45,8 @@ pub(crate) struct PullSettings {
     pub workers: usize,
     pub queue_jobs: usize,
     pub rail_backoff_ms: (u32, u32),
+    /// How long a job keeps acquiring keys its source is promoting.
+    pub fill_deadline_ms: u32,
     /// One pull in this many emits a `kvpool::trace` record (0: none).
     pub trace_every: u64,
 }
@@ -73,6 +75,13 @@ enum Block {
     /// failed; the fill is retired (`BlockIndex::retire_fill`): waiters are
     /// told at once and the slot is never reused.
     Quarantined,
+}
+
+/// What the source said about the keys after a round's grant.
+struct NextRound {
+    granted: usize,
+    promoting: u32,
+    retry_after_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,54 +518,92 @@ impl Puller {
     }
 
     /// Runs the job's transfer; returns each block's fate and the acquire,
-    /// RDMA and release durations in ms.
+    /// RDMA and release durations in ms (summed over rounds).
+    ///
+    /// A round acquires the fills from the first one not yet granted, reads
+    /// and releases what was granted. When the source reports the keys
+    /// after its grant as promoting (disk-only blocks it is bringing to its
+    /// host pool), the next round starts after `retry_after_ms`, as long as
+    /// the job's fill deadline allows; keys never granted fail on their own.
     fn execute(&self, link: &PeerLink, job: &PullJob) -> (Vec<Block>, (f64, f64, f64)) {
         let n = job.fills.len();
         let mut trace = (0.0, 0.0, 0.0);
-        if !self.health.usable(&link.addr) {
-            return (vec![Block::Failed(Scope::Peer); n], trace);
-        }
-        let (mut conn, info) = match self.checkout(link) {
-            Ok(x) => x,
-            Err(e) => {
-                self.peer_failed(link, "connect", &e);
-                return (vec![Block::Failed(Scope::Peer); n], trace);
+        let mut blocks = vec![Block::Failed(Scope::Run); n];
+        let deadline = Instant::now() + Duration::from_millis(self.cfg.fill_deadline_ms as u64);
+        let mut from = 0;
+        loop {
+            if !self.health.usable(&link.addr) {
+                blocks[from..].fill(Block::Failed(Scope::Peer));
+                break;
             }
-        };
-        let rails = link.usable_rails(&info, &self.rails);
-        if rails.is_empty() {
-            link.checkin(conn);
-            return (vec![Block::Failed(Scope::Rail); n], trace);
+            let (conn, info) = match self.checkout(link) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.peer_failed(link, "connect", &e);
+                    blocks[from..].fill(Block::Failed(Scope::Peer));
+                    break;
+                }
+            };
+            let rails = link.usable_rails(&info, &self.rails);
+            if rails.is_empty() {
+                link.checkin(conn);
+                blocks[from..].fill(Block::Failed(Scope::Rail));
+                break;
+            }
+            let Some(next) = self.round(link, conn, &info, rails, job, from, &mut blocks, &mut trace) else { break };
+            from += next.granted;
+            if from >= n || next.promoting == 0 {
+                break;
+            }
+            let wake = Instant::now() + Duration::from_millis(next.retry_after_ms.max(1) as u64);
+            if wake >= deadline || self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(wake.saturating_duration_since(Instant::now()));
+            self.counters.reacquires.fetch_add(1, Ordering::Relaxed);
         }
+        (blocks, trace)
+    }
+
+    /// One acquire, read and release of `job.fills[from..]` on `conn`
+    /// (checked in or discarded here). Sets the fate of the granted fills;
+    /// `None` when the job cannot continue (refusal, transport failure,
+    /// stale geometry, lease lost).
+    #[allow(clippy::too_many_arguments)]
+    fn round(&self, link: &PeerLink, mut conn: Conn, info: &PeerInfo, rails: Vec<usize>, job: &PullJob, from: usize, blocks: &mut [Block], trace: &mut (f64, f64, f64)) -> Option<NextRound> {
+        let fills = &job.fills[from..];
+        let n = fills.len();
         let lease = LeaseId(self.next_lease.fetch_add(1, Ordering::Relaxed));
-        let keys = KeyList::new(job.fills.iter().map(|f| f.key).collect());
+        let keys = KeyList::new(fills.iter().map(|f| f.key).collect());
         let t0 = Instant::now();
         let grant = match conn.call(&DaemonRequest::PeerAcquire(PeerAcquire { lease, keys, ttl_ms: self.cfg.lease_ttl_ms })) {
             Ok(DaemonResponse::PeerGrant(g)) if g.lease == lease => g,
             Ok(DaemonResponse::Error(e)) => {
                 debug!(peer = link.addr, error = %e, "peer refused a read lease");
                 link.checkin(conn);
-                return (vec![Block::Failed(Scope::Run); n], trace);
+                return None;
             }
             Ok(other) => {
                 link.discard();
                 self.peer_failed(link, "acquire", &anyhow::anyhow!("unexpected {} reply", kind(&other)));
-                return (vec![Block::Failed(Scope::Peer); n], trace);
+                blocks[from..].fill(Block::Failed(Scope::Peer));
+                return None;
             }
             Err(e) => {
                 link.discard();
                 self.peer_failed(link, "acquire", &e);
-                return (vec![Block::Failed(Scope::Peer); n], trace);
+                blocks[from..].fill(Block::Failed(Scope::Peer));
+                return None;
             }
         };
         let t1 = Instant::now();
-        trace.0 = ms(t0, t1);
-        let mut blocks = vec![Block::Failed(Scope::Run); n];
+        trace.0 += ms(t0, t1);
         let mut ops = Vec::new();
-        if grant.epoch == info.epoch {
+        let stale = grant.epoch != info.epoch;
+        if !stale {
             for (i, s) in grant.slots.iter().take(n).enumerate() {
                 let Some(remote) = info.remote_addr(s, job.slot_bytes) else { break };
-                ops.push(ReadOp { remote, local: self.local.slot_ptr(job.fills[i].slot) as u64, len: job.slot_bytes });
+                ops.push(ReadOp { remote, local: self.local.slot_ptr(fills[i].slot) as u64, len: job.slot_bytes });
             }
         } else {
             // The peer restarted since its hello: its geometry is stale.
@@ -566,9 +613,9 @@ impl Puller {
         // failed rail's blocks and to release.
         let ttl = Duration::from_millis(self.cfg.lease_ttl_ms as u64);
         let deadlines = [t1 + ttl / 2, t1 + ttl * 3 / 4];
-        let reads = if ops.is_empty() { Vec::new() } else { self.read_striped(link, &info, rails, &ops, deadlines) };
+        let reads = if ops.is_empty() { Vec::new() } else { self.read_striped(link, info, rails, &ops, deadlines) };
         let t2 = Instant::now();
-        trace.1 = ms(t1, t2);
+        trace.1 += ms(t1, t2);
         let read_ok = reads.iter().filter(|r| **r == ReadState::Ok).count() as u64;
         let read_bytes = read_ok * job.slot_bytes;
         self.counters.pull_bytes.fetch_add(read_bytes, Ordering::Relaxed);
@@ -606,19 +653,23 @@ impl Puller {
                 }
             }
         };
-        trace.2 = ms(t2, Instant::now());
+        trace.2 += ms(t2, Instant::now());
         for (i, r) in reads.iter().enumerate() {
-            blocks[i] = match r {
+            blocks[from + i] = match r {
                 ReadState::Poisoned => Block::Quarantined,
                 ReadState::Failed => Block::Failed(Scope::Rail),
                 ReadState::Ok if !intact => Block::Failed(Scope::Run),
-                ReadState::Ok => match self.local.verify_slot(job.fills[i].slot, job.fills[i].key) {
+                ReadState::Ok => match self.local.verify_slot(fills[i].slot, fills[i].key) {
                     Some(parent) => Block::Done(parent),
                     None => Block::Failed(Scope::Key),
                 },
             };
         }
-        (blocks, trace)
+        let all_done = reads.len() == grant.slots.len().min(n) && reads.iter().all(|r| *r == ReadState::Ok);
+        if stale || (!grant.slots.is_empty() && !intact) || !all_done {
+            return None;
+        }
+        Some(NextRound { granted: reads.len(), promoting: grant.promoting, retry_after_ms: grant.retry_after_ms })
     }
 
     /// Reads `ops` striped round-robin over `rails` by `deadlines[0]`;

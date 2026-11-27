@@ -81,9 +81,24 @@ pub trait LocalPool: Send + Sync {
     /// retired them with `BlockIndex::retire_fill`), so C1 can push lease
     /// updates and query completions to waiting sessions.
     fn fills_done(&self, outcomes: Vec<(BlockKey, FillOutcome)>);
+    /// For a peer's read lease that ended before `keys`: brings the leading
+    /// keys this node holds on disk only to the host pool (`DAEMON`
+    /// promotions under the local promotion admission and budget, as for a
+    /// session's query). Reports how many leading `keys` are now filling
+    /// (promotions started here or fills already running) and their ETA.
+    fn promote_for_peer(&self, keys: &[BlockKey]) -> PeerPromotion;
     /// Telemetry frames for router subscriptions.
     fn telemetry(&self) -> Arc<dyn TelemetrySource>;
     fn now_ms(&self) -> NowMs;
+}
+
+/// Answer of [`LocalPool::promote_for_peer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerPromotion {
+    /// Leading keys filling in the host pool (not pinned).
+    pub filling: u32,
+    /// Expected time until they are ready; 0 when `filling == 0`.
+    pub eta_ms: u32,
 }
 
 /// Replica and load telemetry (implemented by C1, forwarded by C2's
@@ -92,13 +107,30 @@ pub trait TelemetrySource: Send + Sync {
     /// Current replica set, sent first and after every change.
     fn replicas(&self) -> Replicas;
     /// New telemetry frames (`replicas`, `replica_load`, `gpu_events`) in
-    /// the order they happened. Each call returns a new receiver that sees
-    /// frames from now on; a receiver that falls behind its bound loses the
-    /// oldest frames and gets a fresh `replicas` frame.
-    fn watch(&self) -> crossbeam_channel::Receiver<DaemonResponse>;
+    /// the order they happened. Each call returns a new watch that sees
+    /// frames from now on; a watch that falls behind its bound loses the
+    /// oldest frames and gets a fresh `replicas` frame. Dropping the watch
+    /// ends it: the source stops queueing frames for it at once.
+    fn watch(&self) -> TelemetryWatch;
     /// Local part of node statistics; the publisher adds the network fields
     /// from [`RemotePlane::net_stats`] and sends it every second.
     fn node_stats(&self) -> NodeStats;
+}
+
+/// A telemetry receiver ([`TelemetrySource::watch`]); dereferences to the
+/// channel. The source keeps only a weak reference to `alive`, so it can
+/// tell a dropped watch from a slow one without waiting for its queue.
+pub struct TelemetryWatch {
+    pub rx: crossbeam_channel::Receiver<DaemonResponse>,
+    pub alive: Arc<()>,
+}
+
+impl std::ops::Deref for TelemetryWatch {
+    type Target = crossbeam_channel::Receiver<DaemonResponse>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
 }
 
 /// A leading run of keys held by one peer.

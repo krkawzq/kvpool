@@ -12,12 +12,12 @@
 //! Frames are broadcast to watchers in the order the changes happened (one
 //! lock orders mutation and broadcast). Each watcher has a bounded queue; a
 //! watcher that falls behind loses its oldest frames and is sent a fresh
-//! `replicas` frame, and a watcher whose queue stays full for
-//! [`ABANDONED_AFTER`] is presumed gone and dropped.
+//! `replicas` frame. A watcher whose watch handle was dropped is forgotten
+//! at the next broadcast or watch, however full its queue.
 
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use kvpool_core::{GpuEvent, LoadReport, ReplicaGeneration, ReplicaName, ReplicaSpec, SessionId};
@@ -25,12 +25,10 @@ use kvpool_proto::stream::{GpuEvents, NodeStats, ReplicaState, Replicas, XferSta
 use kvpool_proto::{DaemonResponse, WireError};
 use parking_lot::Mutex;
 
-use crate::iface::TelemetrySource;
+use crate::iface::{TelemetrySource, TelemetryWatch};
 
 /// Frames a watcher may have queued.
 pub const WATCH_BOUND: usize = 4096;
-/// A watcher whose queue stays full this long is dropped.
-pub const ABANDONED_AFTER: Duration = Duration::from_secs(30);
 
 pub fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
@@ -45,9 +43,11 @@ struct Record {
 
 struct Watcher {
     tx: Sender<DaemonResponse>,
-    /// Lets the broadcaster drop the oldest frame when the queue is full.
+    /// Lets the broadcaster drop the oldest frame when the queue is full
+    /// (it also keeps the channel connected after the watch is dropped).
     rx: Receiver<DaemonResponse>,
-    full_since: Option<Instant>,
+    /// Gone once the watch handle is dropped.
+    alive: Weak<()>,
 }
 
 #[derive(Default)]
@@ -81,18 +81,14 @@ impl Telemetry {
 
     fn broadcast(&self, inner: &mut Inner, frame: DaemonResponse) {
         let Inner { replicas, watchers } = inner;
-        let now = Instant::now();
-        watchers.retain_mut(|w| match w.tx.try_send(frame.clone()) {
-            Ok(()) => {
-                w.full_since = None;
-                true
+        watchers.retain_mut(|w| {
+            if w.alive.strong_count() == 0 {
+                return false;
             }
+            match w.tx.try_send(frame.clone()) {
+            Ok(()) => true,
             Err(TrySendError::Disconnected(_)) => false,
             Err(TrySendError::Full(f)) => {
-                let since = *w.full_since.get_or_insert(now);
-                if now.duration_since(since) >= ABANDONED_AFTER {
-                    return false;
-                }
                 // Make room for the frame and a fresh replica set.
                 let _ = w.rx.try_recv();
                 let _ = w.rx.try_recv();
@@ -100,6 +96,7 @@ impl Telemetry {
                 let fresh = Replicas { node: self.node.clone(), replicas: replicas.values().map(|r| r.state.clone()).collect() };
                 let _ = w.tx.try_send(DaemonResponse::Replicas(fresh));
                 true
+            }
             }
         });
     }
@@ -194,12 +191,14 @@ impl TelemetrySource for Telemetry {
 
     /// The new receiver starts with the current replica set, so a watcher
     /// never misses a change between reading the set and watching.
-    fn watch(&self) -> Receiver<DaemonResponse> {
+    fn watch(&self) -> TelemetryWatch {
         let (tx, rx) = bounded(WATCH_BOUND);
+        let alive = Arc::new(());
         let mut g = self.inner.lock();
+        g.watchers.retain(|w| w.alive.strong_count() > 0);
         let _ = tx.try_send(DaemonResponse::Replicas(self.replicas_frame(&g)));
-        g.watchers.push(Watcher { tx, rx: rx.clone(), full_since: None });
-        rx
+        g.watchers.push(Watcher { tx, rx: rx.clone(), alive: Arc::downgrade(&alive) });
+        TelemetryWatch { rx, alive }
     }
 
     fn node_stats(&self) -> NodeStats {
@@ -256,6 +255,7 @@ impl XferMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn spec(name: &str) -> ReplicaSpec {
         ReplicaSpec { name: ReplicaName::new(name).unwrap(), node: "n0".into(), schema_fp: 7, gpu_capacity_blocks: 10, attrs: Default::default() }
@@ -326,9 +326,14 @@ mod tests {
         let frames: Vec<_> = rx.try_iter().collect();
         assert!(frames.len() <= WATCH_BOUND);
         assert!(matches!(frames.last(), Some(DaemonResponse::Replicas(_))), "a fresh replica set follows a loss");
+        // A dropped watch is forgotten at the next frame, full queue or not.
+        let other = t.watch();
         drop(rx);
         t.report_load(SessionId(1), load("n0/r0")).unwrap();
-        assert_eq!(t.inner.lock().watchers.len(), 1, "kept until it stays full for the abandon time");
+        assert_eq!(t.inner.lock().watchers.len(), 1);
+        drop(other);
+        let _third = t.watch();
+        assert_eq!(t.inner.lock().watchers.len(), 1, "a new watch also forgets dropped ones");
     }
 
     #[test]

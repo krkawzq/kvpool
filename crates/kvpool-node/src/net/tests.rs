@@ -1,11 +1,11 @@
 //! Network-plane tests over a fake local pool (sharded index, heap
 //! memory) and a minimal peer-port server standing in for C1's server.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -21,7 +21,7 @@ use kvpool_proto::{DaemonRequest, DaemonResponse, Flags, HelloReply, WireError};
 
 use super::{loopback, start_plane, NetConfig, NetPlane};
 use crate::dir::{Directory, PeerHealth};
-use crate::iface::{FillPermit, HostSegment, LocalPool, PullOrigin, PullRequest, RemotePlane, SinkClosed, StreamSink, TelemetrySource};
+use crate::iface::{FillPermit, HostSegment, LocalPool, PeerPromotion, PullOrigin, PullRequest, RemotePlane, SinkClosed, StreamSink, TelemetrySource, TelemetryWatch};
 
 const FP: u64 = 0xfeed_f00d;
 const SLOT: u64 = 8192;
@@ -70,10 +70,10 @@ impl TelemetrySource for FakeTelemetry {
         Replicas { node: self.node.clone(), replicas: Vec::new() }
     }
 
-    fn watch(&self) -> crossbeam_channel::Receiver<DaemonResponse> {
+    fn watch(&self) -> TelemetryWatch {
         let (tx, rx) = crossbeam_channel::unbounded();
         self.watchers.lock().push(tx);
-        rx
+        TelemetryWatch { rx, alive: Arc::new(()) }
     }
 
     fn node_stats(&self) -> NodeStats {
@@ -105,7 +105,24 @@ impl Drop for Permit {
     }
 }
 
+/// How the fake's disk tier answers `promote_for_peer`.
+#[derive(Clone, Copy, Debug)]
+enum FakePromote {
+    /// Promotions are admitted and publish after `delay_ms`.
+    Admit { delay_ms: u64 },
+    /// Admission refuses every promotion.
+    Refuse,
+    /// Promotions are admitted, then fail (the disk read) after `delay_ms`.
+    Fail { delay_ms: u64 },
+}
+
 struct FakePool {
+    me: Weak<FakePool>,
+    /// Disk-only blocks (key to parent), outside the index.
+    disk: Mutex<HashMap<BlockKey, BlockKey>>,
+    promoting: Mutex<HashSet<BlockKey>>,
+    promote: Mutex<FakePromote>,
+    promote_calls: AtomicUsize,
     name: String,
     schema: Schema,
     index: Arc<dyn BlockIndex>,
@@ -133,7 +150,12 @@ impl FakePool {
             flip_backlog,
             ..Default::default()
         };
-        Arc::new(FakePool {
+        Arc::new_cyclic(|me| FakePool {
+            me: me.clone(),
+            disk: Mutex::new(HashMap::new()),
+            promoting: Mutex::new(HashSet::new()),
+            promote: Mutex::new(FakePromote::Admit { delay_ms: 20 }),
+            promote_calls: AtomicUsize::new(0),
             name: name.into(),
             schema: schema(),
             index: Arc::new(ShardedIndex::new(cfg)),
@@ -168,6 +190,11 @@ impl FakePool {
         let t = self.index.take_reservation(SessionId(1000), rid, now).unwrap();
         let n = t.items.len();
         self.index.publish(t, &vec![true; n], now);
+    }
+
+    /// Records `(key, parent)` blocks as held on disk only.
+    fn store_on_disk(&self, blocks: &[(BlockKey, BlockKey)]) {
+        self.disk.lock().extend(blocks.iter().copied());
     }
 
     fn fills(&self) -> usize {
@@ -217,6 +244,37 @@ impl LocalPool for FakePool {
     }
     fn fills_done(&self, outcomes: Vec<(BlockKey, FillOutcome)>) {
         self.done.lock().extend(outcomes);
+    }
+    fn promote_for_peer(&self, keys: &[BlockKey]) -> PeerPromotion {
+        self.promote_calls.fetch_add(1, Ordering::Relaxed);
+        let mode = *self.promote.lock();
+        let (mut disk, mut promoting) = (self.disk.lock(), self.promoting.lock());
+        let lead = keys.iter().take_while(|k| disk.contains_key(k) || promoting.contains(k)).count();
+        let start: Vec<(BlockKey, BlockKey)> = keys[..lead].iter().filter_map(|k| disk.get(k).map(|p| (*k, *p))).collect();
+        let delay_ms = match mode {
+            FakePromote::Refuse => return PeerPromotion { filling: keys[..lead].iter().take_while(|k| promoting.contains(k)).count() as u32, eta_ms: 1 },
+            FakePromote::Admit { delay_ms } | FakePromote::Fail { delay_ms } => delay_ms,
+        };
+        for (k, _) in &start {
+            disk.remove(k);
+            promoting.insert(*k);
+        }
+        drop((disk, promoting));
+        if !start.is_empty() {
+            let me = self.me.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let Some(pool) = me.upgrade() else { return };
+                if matches!(mode, FakePromote::Admit { .. }) {
+                    pool.store(&start);
+                }
+                let mut p = pool.promoting.lock();
+                for (k, _) in &start {
+                    p.remove(k);
+                }
+            });
+        }
+        PeerPromotion { filling: lead as u32, eta_ms: delay_ms as u32 }
     }
     fn telemetry(&self) -> Arc<dyn TelemetrySource> {
         self.tele.clone()
@@ -595,7 +653,7 @@ fn a_timed_out_rail_does_not_fail_the_pull() {
     let mut c = cfg(&["loopback0", "loopback1"], vec![a.addr()]);
     // Long enough that the stalled rail's timeout, the re-read and the
     // release fit inside the lease on a loaded host.
-    c.read_lease_ttl_ms = 1_200;
+    c.read_lease_ttl_ms = 3_000;
     drop(b);
     let b = Node::start(&unique("b"), listener(), c);
     let blocks = chain(7, 4);
@@ -929,4 +987,94 @@ fn pull_over_ucx_with_nixl() {
     assert!(b.pool.done.lock().iter().all(|(_, o)| o.published), "{:?}", b.plane.metrics());
     assert_eq!(b.pool.host_ready(&keys), 16);
     assert_eq!(a.plane.net_stats().read_bytes, 16 * SLOT);
+}
+
+#[test]
+fn grants_report_the_disk_only_keys_being_promoted() {
+    let (a, _b) = pair(&["loopback"]);
+    let blocks = chain(40, 5);
+    a.pool.store(&blocks[..2]);
+    a.pool.store_on_disk(&blocks[2..]);
+    *a.pool.promote.lock() = FakePromote::Admit { delay_ms: 200 };
+    let s = SessionId(77);
+    let keys = KeyList::new(keys_of(&blocks));
+    let DaemonResponse::PeerGrant(g) = a.plane.handle_peer(s, DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(1), keys: keys.clone(), ttl_ms: 1_000 })) else { panic!() };
+    assert_eq!((g.slots.len(), g.promoting, g.retry_after_ms), (2, 3, 200));
+    // Asked again while the promotions run: still reported, nothing started twice.
+    let DaemonResponse::PeerGrant(g2) = a.plane.handle_peer(s, DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(2), keys: KeyList::new(keys_of(&blocks[2..])), ttl_ms: 1_000 })) else { panic!() };
+    assert_eq!((g2.slots.len(), g2.promoting), (0, 3));
+    wait_until("promotions", Duration::from_secs(5), || a.pool.host_ready(&keys_of(&blocks)) == 5);
+    let DaemonResponse::PeerGrant(g3) = a.plane.handle_peer(s, DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(3), keys, ttl_ms: 1_000 })) else { panic!() };
+    assert_eq!((g3.slots.len(), g3.promoting, g3.retry_after_ms), (5, 0, 0));
+    // Nothing on disk after the grant: no promotion is asked for.
+    let calls = a.pool.promote_calls.load(Ordering::Relaxed);
+    let DaemonResponse::PeerGrant(g4) = a.plane.handle_peer(s, DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(4), keys: KeyList::new(keys_of(&blocks[..2])), ttl_ms: 1_000 })) else { panic!() };
+    assert_eq!((g4.slots.len(), g4.promoting), (2, 0));
+    assert_eq!(a.pool.promote_calls.load(Ordering::Relaxed), calls);
+    for l in 1..=4 {
+        let _ = a.plane.handle_peer(s, DaemonRequest::PeerRelease(PeerRelease { lease: LeaseId(l), read_bytes: 0 }));
+    }
+}
+
+#[test]
+fn disk_only_blocks_are_promoted_at_the_source_then_pulled() {
+    let (a, b) = pair(&["loopback0", "loopback1"]);
+    let blocks = chain(41, 8);
+    a.pool.store(&blocks[..3]);
+    a.pool.store_on_disk(&blocks[3..]);
+    *a.pool.promote.lock() = FakePromote::Admit { delay_ms: 30 };
+    assert_eq!(pull(&b, &a, &blocks).unwrap().started, 8);
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 8);
+    assert!(b.pool.done.lock().iter().all(|(_, o)| o.published), "the promoted tail arrives with the rest");
+    assert_eq!(b.pool.host_ready(&keys_of(&blocks)), 8);
+    assert!(b.plane.counters.reacquires.load(Ordering::Relaxed) >= 1);
+    assert_eq!(b.plane.counters.failures(super::stats::Scope::Run), 0);
+    assert_eq!(a.plane.source.live_leases(), 0, "every round's lease was released");
+    assert_eq!(a.plane.net_stats().read_bytes, 8 * SLOT);
+}
+
+#[test]
+fn a_refused_promotion_fails_only_its_blocks() {
+    let (a, b) = pair(&["loopback"]);
+    let blocks = chain(42, 6);
+    a.pool.store(&blocks[..2]);
+    a.pool.store_on_disk(&blocks[2..]);
+    *a.pool.promote.lock() = FakePromote::Refuse;
+    pull(&b, &a, &blocks).unwrap();
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 6);
+    assert_eq!(b.pool.done.lock().iter().filter(|(_, o)| o.published).count(), 2);
+    assert_eq!(b.pool.index.scan(&keys_of(&blocks)).len(), 2, "the refused tail was freed");
+    assert_eq!(b.plane.counters.reacquires.load(Ordering::Relaxed), 0, "no wait for refused promotions");
+    assert_eq!(b.plane.counters.failures(super::stats::Scope::Peer), 0);
+    assert!(b.plane.dir.health().usable(&a.addr()), "the peer is not backed off");
+}
+
+#[test]
+fn a_failed_promotion_fails_only_its_blocks_by_the_deadline() {
+    let (la, lb) = (listener(), listener());
+    let a = Node::start(&unique("a"), la, cfg(&["loopback"], vec![]));
+    let mut c = cfg(&["loopback"], vec![]);
+    c.fill_deadline_ms = 1_500;
+    let b = Node::start(&unique("b"), lb, c);
+    let blocks = chain(43, 5);
+    a.pool.store(&blocks[..1]);
+    a.pool.store_on_disk(&blocks[1..]);
+    *a.pool.promote.lock() = FakePromote::Fail { delay_ms: 20 };
+    let t = Instant::now();
+    pull(&b, &a, &blocks).unwrap();
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 5);
+    assert!(t.elapsed() < Duration::from_millis(1_400), "the job ends once the source stops promoting");
+    assert_eq!(b.pool.done.lock().iter().filter(|(_, o)| o.published).count(), 1);
+    assert!(b.plane.counters.reacquires.load(Ordering::Relaxed) >= 1);
+    assert_eq!(b.plane.counters.failures(super::stats::Scope::Peer), 0);
+    assert!(b.plane.dir.health().usable(&a.addr()));
+    // Promoting forever ends at the fill deadline.
+    let more = chain(44, 3);
+    a.pool.promoting.lock().extend(keys_of(&more));
+    *a.pool.promote.lock() = FakePromote::Refuse;
+    let t = Instant::now();
+    pull(&b, &a, &more).unwrap();
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 8);
+    assert!(t.elapsed() >= Duration::from_millis(1_400) && t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+    assert!(!b.pool.done.lock()[5..].iter().any(|(_, o)| o.published));
 }

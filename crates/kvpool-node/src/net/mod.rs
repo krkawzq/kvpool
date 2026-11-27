@@ -69,6 +69,9 @@ pub struct NetConfig {
     pub subscriber_backlog: usize,
     /// Fraction of pulls recorded under `kvpool::trace`; 0 disables.
     pub trace_sample: f64,
+    /// How long a pull keeps acquiring the keys its source reports as
+    /// promoting from disk (`PeerGrant.promoting`), from the job's start.
+    pub fill_deadline_ms: u32,
 }
 
 /// Zero fields of a `NetConfig` take these values.
@@ -77,6 +80,7 @@ const DEFAULT_QUEUE_DEPTH: usize = 64;
 const DEFAULT_LEASE_TTL_MS: u32 = 5_000;
 const DEFAULT_BACKOFF_MS: (u32, u32) = (100, 5_000);
 const DEFAULT_SUBSCRIBER_BACKLOG: usize = 4_096;
+const DEFAULT_FILL_DEADLINE_MS: u32 = 2_000;
 /// Upper bound of a read lease the source grants.
 const MAX_LEASE_TTL_MS: u32 = 60_000;
 
@@ -98,6 +102,9 @@ fn normalized(mut cfg: NetConfig) -> NetConfig {
     }
     if cfg.subscriber_backlog == 0 {
         cfg.subscriber_backlog = DEFAULT_SUBSCRIBER_BACKLOG;
+    }
+    if cfg.fill_deadline_ms == 0 {
+        cfg.fill_deadline_ms = DEFAULT_FILL_DEADLINE_MS;
     }
     cfg
 }
@@ -135,6 +142,7 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
         workers,
         queue_jobs: workers * 8,
         rail_backoff_ms: cfg.peer_backoff_ms,
+        fill_deadline_ms: cfg.fill_deadline_ms,
         trace_every: crate::config::sample_every(cfg.trace_sample),
     };
     let puller = pull::Puller::start(local.clone(), rails.clone(), health.clone(), counters.clone(), settings)?;

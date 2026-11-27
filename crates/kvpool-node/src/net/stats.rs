@@ -139,6 +139,10 @@ pub(crate) struct NetCounters {
     /// Source side: bytes peers reported as read.
     pub(crate) read_bytes: AtomicU64,
     pub(crate) pulls_sampled: AtomicU64,
+    /// Source side: keys reported to peers as promoting (`PeerGrant.promoting`).
+    pub(crate) promoting_for_peers: AtomicU64,
+    /// Puller side: `peer_acquire` repeated for keys the source was promoting.
+    pub(crate) reacquires: AtomicU64,
 }
 
 impl NetCounters {
@@ -184,5 +188,7 @@ impl NetCounters {
         }
         out.push(("kvpool_daemon_rdma_granted_bytes_total".into(), self.granted_bytes.load(Ordering::Relaxed) as f64));
         out.push(("kvpool_daemon_rdma_read_bytes_total".into(), self.read_bytes.load(Ordering::Relaxed) as f64));
+        out.push(("kvpool_daemon_peer_promoting_blocks_total".into(), self.promoting_for_peers.load(Ordering::Relaxed) as f64));
+        out.push(("kvpool_daemon_rdma_pull_reacquires_total".into(), self.reacquires.load(Ordering::Relaxed) as f64));
     }
 }

@@ -726,6 +726,10 @@ fn expiry_is_reported_as_lost_leases_and_reservations() {
         }
     }
     d.remote.hold(false);
+    // Ending a lost lease, or one that never existed, is a no-op.
+    let r = c.batch(vec![Op::Release { lease: LeaseId(8), from: 0 }, Op::Release { lease: LeaseId(99), from: 0 }, Op::Release { lease: LeaseId(99), from: 1 }]);
+    assert_eq!(&r[..2], &[OpResult::Ok, OpResult::Ok]);
+    assert_eq!(r[2], OpResult::Error(WireError::Gone), "truncating a lease that is gone still fails");
     let DaemonResponse::Stats(st) = c.call(DaemonRequest::Stats) else { panic!() };
     assert_eq!(st.counters["kvpool_daemon_lease_expired_total"], 1.0);
     assert_eq!(st.counters["kvpool_daemon_reservation_expired_total"], 1.0);
@@ -1001,6 +1005,35 @@ fn gather_promotes_and_pulls_without_pinning() {
     let g2 = Gather { keys: chain(3, 11_000).into(), parents: parents(&chain(3, 11_000)).into(), sources: vec![GatherSource { from: 0, to: 3, ..g.sources[0].clone() }], ..g };
     let DaemonResponse::Gathered(r) = router.call(DaemonRequest::Gather(g2)) else { panic!() };
     assert_eq!((r.pulling, r.rejected), (0, 3));
+    d.stop();
+}
+
+#[test]
+fn peer_reads_promote_the_disk_only_tail_within_admission() {
+    let dir = tmp();
+    let disks = vec![dir.path().join("d0")];
+    let d = Daemon::start(dir.path(), disk_cfg(&disks));
+    let mut c = session(&d, Role::Scheduler);
+    let keys = chain(6, 12_000);
+    d.store(&mut c, 1, &keys);
+    wait_written_back(&d, keys.len());
+    make_disk_only(&d, &keys[3..]);
+    let local = d.node.local_pool();
+    // The source's grant ended at keys[3]: the disk-only rest is promoted.
+    let p = local.promote_for_peer(&keys[3..]);
+    assert_eq!(p.filling, 3);
+    assert!(p.eta_ms >= 1);
+    wait_until("promoted", Duration::from_secs(5), || d.node.index().scan(&keys).iter().all(|p| matches!(p, Presence::HostReady(_))));
+    assert_eq!(d.node.metrics.promotions.get("ok"), 3);
+    // Without promotion budget nothing starts and nothing is reported.
+    make_disk_only(&d, &keys[4..]);
+    let all = d.node.promote.budget.available() as usize;
+    assert!(d.node.promote.budget.take(all));
+    assert_eq!(local.promote_for_peer(&keys[4..]).filling, 0);
+    assert!(d.node.metrics.promotions.get("rejected") >= 2);
+    d.node.promote.budget.give(all);
+    // Absent keys are not promoting.
+    assert_eq!(local.promote_for_peer(&chain(2, 12_100)).filling, 0);
     d.stop();
 }
 

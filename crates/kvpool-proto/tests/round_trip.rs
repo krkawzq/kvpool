@@ -199,6 +199,8 @@ fn every_daemon_response_round_trips() {
             epoch: PoolEpoch(5),
             slots: vec![PeerSlot { class: ClassId(0), slot: 7, generation: 9 }],
             ttl_ms: 2000,
+            promoting: 4,
+            retry_after_ms: 12,
         }),
         DaemonResponse::PeerReleased(PeerReleased { intact: false }),
         DaemonResponse::Gathered(Gathered { promoting: 1, pulling: 3, rejected: 0 }),

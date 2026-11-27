@@ -1,8 +1,10 @@
 //! Peer request handlers (package C2), the source side of a pull:
 //! `net_hello` (rail metadata and the registered geometry of every slot
 //! class), `peer_acquire` (an index lease held by the peer's session, with
-//! a TTL, over the leading host-ready keys) and `peer_release` (reports
-//! whether the lease was still intact).
+//! a TTL, over the leading host-ready keys; the disk-only keys right after
+//! them are promoted through C1, `LocalPool::promote_for_peer`, and
+//! reported as `promoting` for the puller to acquire again) and
+//! `peer_release` (reports whether the lease was still intact).
 //!
 //! Leases are pinned in the index under the peer connection's session, so
 //! a closed connection releases them with the session. A puller that stops
@@ -21,7 +23,7 @@ use kvpool_proto::peer::{NetHello, NetHelloReply, PeerAcquire, PeerClass, PeerGr
 use kvpool_proto::{DaemonRequest, DaemonResponse, WireError};
 
 use super::stats::NetCounters;
-use crate::iface::LocalPool;
+use crate::iface::{LocalPool, PeerPromotion};
 
 /// Expired leases are remembered this long, so their late release still
 /// answers `intact = false` rather than `gone`.
@@ -108,7 +110,18 @@ impl Source {
             self.counters.granted_bytes.fetch_add(bytes, Ordering::Relaxed);
             self.leases.lock().insert((session, a.lease), Granted { bytes, expires_at: grant.expires_at, expired_at: None });
         }
-        Ok(DaemonResponse::PeerGrant(PeerGrant { lease: a.lease, epoch: self.local.epoch(), slots, ttl_ms }))
+        let promo = if ready < a.keys.len() { self.local.promote_for_peer(&a.keys.as_slice()[ready..]) } else { PeerPromotion::default() };
+        if promo.filling > 0 {
+            self.counters.promoting_for_peers.fetch_add(promo.filling as u64, Ordering::Relaxed);
+        }
+        Ok(DaemonResponse::PeerGrant(PeerGrant {
+            lease: a.lease,
+            epoch: self.local.epoch(),
+            slots,
+            ttl_ms,
+            promoting: promo.filling,
+            retry_after_ms: if promo.filling > 0 { promo.eta_ms.max(1) } else { 0 },
+        }))
     }
 
     fn release(&self, session: SessionId, r: PeerRelease) -> Result<DaemonResponse, WireError> {

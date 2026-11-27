@@ -26,7 +26,7 @@ use tracing::{info, warn};
 use crate::config::{plan_classes, ClassPlan, NodeConfig};
 use crate::disk::DiskSet;
 use crate::hostpool::HostPool;
-use crate::iface::{FillPermit, HostSegment, LocalPool, PullOrigin, PullRequest, RemotePlane, TelemetrySource};
+use crate::iface::{FillPermit, HostSegment, LocalPool, PeerPromotion, PullOrigin, PullRequest, RemotePlane, TelemetrySource};
 use crate::metrics::{MetricSet, Metrics, ROLES};
 use crate::net::NetConfig;
 use crate::promote::{Budget, PromoteAdmission};
@@ -554,8 +554,14 @@ impl Node {
                 if from == 0 || r.is_err() {
                     self.unwatch_lease(s, lease);
                 }
-                r?;
-                Ok(OpResult::Ok)
+                match r {
+                    // Ending a lease is idempotent: one that expired (its
+                    // `lease_lost{expired}` was pushed) or is already gone
+                    // has nothing left to release. Clients end leases they
+                    // gave up on (late grants, lost leases) this way.
+                    Err(IndexError::Expired | IndexError::Gone) if from == 0 => Ok(OpResult::Ok),
+                    r => r.map(|_| OpResult::Ok).map_err(Into::into),
+                }
             }
             Op::Reserve { group, reservation, keys, parents, ttl_ms } => {
                 let class = self.class_for(group)?;
@@ -639,7 +645,7 @@ impl Node {
         if prefetch && ready < local_end {
             let (window, cands) = self.disk_window(keys, &pres, ready);
             if !cands.is_empty() {
-                let started = self.promote_run(&keys[ready..window], &cands, class, s.numa, now);
+                let started = self.promote_run(&keys[ready..window], &cands, self.host_usage(class), s.numa, now);
                 eta_ms = self.promotion_eta(started.len());
                 promoted.extend(started);
             }
@@ -690,10 +696,10 @@ impl Node {
         (pres.len(), cands)
     }
 
-    /// Admits and starts promotions of the leading `cands` within `window`;
-    /// returns the keys now promoting.
-    fn promote_run(self: &Arc<Self>, window: &[BlockKey], cands: &[BlockKey], class: ClassId, numa: Option<u16>, now: NowMs) -> Vec<BlockKey> {
-        let granted = self.promote.admit(cands, self.host_usage(class));
+    /// Admits (at host pool usage `usage`) and starts promotions of the
+    /// leading `cands` within `window`; returns the keys now promoting.
+    fn promote_run(self: &Arc<Self>, window: &[BlockKey], cands: &[BlockKey], usage: f32, numa: Option<u16>, now: NowMs) -> Vec<BlockKey> {
+        let granted = self.promote.admit(cands, usage);
         if granted < cands.len() {
             self.metrics.promotions.add("rejected", (cands.len() - granted) as u64);
         }
@@ -707,6 +713,32 @@ impl Node {
         let keys = promos.iter().map(|p| p.key).collect();
         self.start_promotions(promos);
         keys
+    }
+
+    /// See [`LocalPool::promote_for_peer`]. A peer's keys carry no group,
+    /// so admission uses the fullest class's host usage.
+    pub(crate) fn promote_for_peer(self: &Arc<Self>, keys: &[BlockKey]) -> PeerPromotion {
+        if keys.is_empty() || self.is_shut_down() {
+            return PeerPromotion::default();
+        }
+        let now = self.now_ms();
+        let pres = self.index.scan(keys);
+        let (window, cands) = self.disk_window(keys, &pres, 0);
+        let mut promoted = HashSet::new();
+        if !cands.is_empty() {
+            let usage = self.plans.iter().map(|p| self.host_usage(p.id)).fold(0.0, f32::max);
+            promoted.extend(self.promote_run(&keys[..window], &cands, usage, None, now));
+        }
+        let filling = pres
+            .iter()
+            .zip(keys)
+            .take(window)
+            .take_while(|(p, k)| match p {
+                Presence::HostReady(_) | Presence::HostFilling => true,
+                Presence::Disk { .. } => promoted.contains(*k),
+            })
+            .count();
+        PeerPromotion { filling: filling as u32, eta_ms: self.promotion_eta(filling) }
     }
 
     fn promotion_eta(&self, blocks: usize) -> u32 {
@@ -956,7 +988,7 @@ impl Node {
             let pres = self.index.scan(&g.keys);
             let (window, cands) = self.disk_window(&g.keys, &pres, 0);
             if !cands.is_empty() {
-                let started = self.promote_run(&g.keys[..window], &cands, class, None, now);
+                let started = self.promote_run(&g.keys[..window], &cands, self.host_usage(class), None, now);
                 out.promoting = started.len() as u32;
                 out.rejected += (cands.len() - started.len()) as u32;
             }
@@ -1235,6 +1267,10 @@ impl LocalPool for LocalView {
         if let Some(n) = self.node.upgrade() {
             n.fills_done(outcomes);
         }
+    }
+
+    fn promote_for_peer(&self, keys: &[BlockKey]) -> PeerPromotion {
+        self.node.upgrade().map_or_else(PeerPromotion::default, |n| n.promote_for_peer(keys))
     }
 
     fn telemetry(&self) -> Arc<dyn TelemetrySource> {

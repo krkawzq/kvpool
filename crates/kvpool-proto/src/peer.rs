@@ -5,7 +5,14 @@
 //! the source's registered segments. Each pull is:
 //!
 //! 1. `peer_acquire`: the source pins the leading host-ready keys under a
-//!    lease with a TTL and returns their slots and generations;
+//!    lease with a TTL and returns their slots and generations. Keys right
+//!    after that run which the source holds on disk only are promoted to
+//!    its host pool (as daemon fills, within its promotion admission and
+//!    budget); the grant reports how many leading keys after the run are
+//!    becoming ready (`promoting`) and when to ask again (`retry_after_ms`).
+//!    The puller acquires those keys again under a new lease until they are
+//!    granted, the source stops reporting them, or its fill deadline passes;
+//!    keys never granted fail on their own (block scope), never the peer;
 //! 2. RDMA reads of those slots, striped over the healthy rails;
 //! 3. `peer_release` with the bytes actually read. `intact == false` means
 //!    the lease expired before the release, so the slots may have been
@@ -78,6 +85,16 @@ pub struct PeerGrant {
     pub epoch: PoolEpoch,
     pub slots: Vec<PeerSlot>,
     pub ttl_ms: u32,
+    /// Keys right after `slots` (`keys[slots.len()..]`, leading) that are
+    /// filling in the source's host pool, from disk promotions this acquire
+    /// started or fills already running; not pinned. 0 when the next key is
+    /// absent, or on disk and its promotion was not admitted.
+    #[serde(default)]
+    pub promoting: u32,
+    /// When `promoting > 0`: expected time until they are ready, after which
+    /// the puller acquires them again.
+    #[serde(default)]
+    pub retry_after_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -421,6 +421,10 @@ pub struct Args {
     pub peer_backoff_max_ms: u32,
     #[arg(long, default_value_t = 4096)]
     pub subscriber_backlog: usize,
+    /// How long a pull keeps re-acquiring blocks its source is promoting
+    /// from disk before they fail.
+    #[arg(long, default_value_t = 2_000)]
+    pub fill_deadline_ms: u32,
     #[arg(long, default_value_t = 8)]
     pub server_threads: usize,
     /// Fraction of pulls and promotions logged under the `kvpool::trace`
@@ -527,6 +531,7 @@ impl Args {
             peer_backoff_ms: (self.peer_backoff_min_ms, self.peer_backoff_max_ms),
             subscriber_backlog: self.subscriber_backlog,
             trace_sample: self.trace_sample,
+            fill_deadline_ms: self.fill_deadline_ms,
         };
         cfg.validate()?;
         Ok(cfg)
