@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use kvpool_core::{BlockKey, KeyList, LoadReport, ReplicaGeneration, ReplicaName, Schema};
 use kvpool_proto::front::{Held, Outcome, RouteInput, RouteRequest, Routed, RoutedReplica};
 use kvpool_proto::hello::{HelloReply, Limits, ServerKind, PROTO_MAJOR, PROTO_MINOR};
-use kvpool_proto::stream::{Gather, GatherSource, GpuEvents, GpuResync, Replicas, Resync};
+use kvpool_proto::stream::{Gather, GatherSource, GpuEvents, GpuResync, ReplicaState, Replicas, Resync};
 use kvpool_proto::{DaemonRequest, DaemonResponse, FrontResponse, StatsReply, WireError};
 
 use crate::calib::{prefill_s, work_tokens};
@@ -48,7 +48,7 @@ use crate::ha::Activity;
 use crate::metrics::{Exposition, Histogram, ERROR_S_BUCKETS, LATENCY_BUCKETS, TOKEN_ERROR_BUCKETS};
 use crate::score::{stripes, Estimate, PriceCtx, Scan};
 use crate::timers::{diff_s, key_map, secs, KeyMap, Slab, Time, Timer, TimerHeap, WaitTable};
-use crate::view::{ClusterView, NodeId, Replica, ReplicaId, Report};
+use crate::view::{ClusterView, NodeId, Replica, ReplicaId, Report, SnapshotProgress};
 
 /// Where a reply goes: a frontend connection and the request's `req_id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1046,21 +1046,21 @@ impl Router {
     // ----- daemons -----
 
     pub fn daemon_up(&mut self, now: Time, node: NodeId, reply: &HelloReply) {
-        self.retire_node_replicas(node);
+        self.retire_node_replicas(now, node);
         self.view.node_up(node, &reply.node);
         self.finish(now);
     }
 
     pub fn daemon_down(&mut self, now: Time, node: NodeId) {
-        self.retire_node_replicas(node);
+        self.retire_node_replicas(now, node);
         self.view.node_down(node);
         self.finish(now);
     }
 
-    fn retire_node_replicas(&mut self, node: NodeId) {
-        for r in self.view.nodes[node as usize].replicas.clone() {
-            self.remove_replica(r);
-        }
+    /// Forgets the node's registrations: its replicas go, or move to
+    /// another node that registered them too.
+    fn retire_node_replicas(&mut self, now: Time, node: NodeId) {
+        self.set_replicas(now, node, Replicas { node: String::new(), replicas: Vec::new() });
     }
 
     fn remove_replica(&mut self, r: ReplicaId) {
@@ -1077,7 +1077,10 @@ impl Router {
         self.view.collect_added = !self.waits.is_empty();
         match resp {
             DaemonResponse::DirSnapshot(s) => {
-                self.view.dir_snapshot(node, s);
+                let shard = s.shard;
+                if self.view.dir_snapshot(now, node, s) == SnapshotProgress::Resync {
+                    self.out.push(Output::Daemon { node, req: DaemonRequest::Resync(Resync { shard }) });
+                }
             }
             DaemonResponse::DirDelta(d) => {
                 let shard = d.shard;
@@ -1126,57 +1129,68 @@ impl Router {
         self.counters.gathers_error += 1;
     }
 
+    /// The node's registrations are now `rs`: every name it lists, or
+    /// listed before, is placed on its best registration across nodes.
     fn set_replicas(&mut self, now: Time, node: NodeId, rs: Replicas) {
-        let mut seen: HashSet<ReplicaName> = HashSet::new();
-        for st in rs.replicas {
-            let name = st.spec.name.clone();
-            seen.insert(name.clone());
-            let schema = self.schemas.iter().position(|s| s.schema.fingerprint == st.spec.schema_fp);
-            match self.view.by_name(&name) {
-                Some(r) => {
-                    let (rnode, rgen) = {
-                        let rep = self.view.rep(r);
-                        (rep.node, rep.generation)
-                    };
-                    if rnode != node {
-                        // Registered on another node: the newer generation wins.
-                        if st.generation <= rgen {
-                            continue;
-                        }
-                        self.remove_replica(r);
-                        self.insert_replica(now, node, st.spec, st.generation, st.attached, schema);
-                        self.counters.reregistrations += 1;
-                    } else if st.generation != rgen {
-                        self.retire_bookings(r);
-                        self.view.clear_gpu(r);
-                        let inc = self.view.next_inc();
-                        let rep = self.view.rep_mut(r);
-                        let cap = if st.spec.gpu_capacity_blocks > 0 { st.spec.gpu_capacity_blocks } else { self.cfg.default_gpu_capacity_blocks };
-                        rep.gpu = crate::gpu::GpuView::new(cap);
-                        rep.gpu_timer = None;
-                        rep.generation = st.generation;
-                        rep.spec = st.spec;
-                        rep.schema = schema;
-                        rep.inc = inc;
-                        rep.report = None;
-                        rep.last_seq = None;
-                        rep.est_ttft_s = 0.0;
-                        rep.calib.reset_counters();
-                        self.view.suspect.remove(r);
-                        self.view.set_attached(r, st.attached);
-                        self.counters.reregistrations += 1;
-                        self.gpu_gaps.remove(&name);
-                    } else {
-                        self.view.set_attached(r, st.attached);
-                        self.view.rep_mut(r).spec.attrs = st.spec.attrs;
-                    }
-                }
-                None => self.insert_replica(now, node, st.spec, st.generation, st.attached, schema),
-            }
+        let claims: HashMap<ReplicaName, ReplicaState> = rs.replicas.into_iter().map(|st| (st.spec.name.clone(), st)).collect();
+        let old = std::mem::replace(&mut self.view.nodes[node as usize].claims, claims);
+        let mut names: Vec<ReplicaName> = old.into_keys().chain(self.view.nodes[node as usize].claims.keys().cloned()).collect();
+        names.extend(self.view.nodes[node as usize].replicas.iter().map(|&r| self.view.rep(r).name.clone()));
+        names.sort();
+        names.dedup();
+        for name in names {
+            self.place_replica(now, &name);
         }
-        let gone: Vec<ReplicaId> = self.view.nodes[node as usize].replicas.iter().copied().filter(|&r| !seen.contains(&self.view.rep(r).name)).collect();
-        for r in gone {
+    }
+
+    /// Makes the replica named `name` follow its best registration
+    /// (`view::claim_order`): unchanged, updated in place (same node), moved
+    /// to another node, or removed when no node lists it.
+    fn place_replica(&mut self, now: Time, name: &ReplicaName) {
+        let best = self.view.best_claim(name).map(|(n, st)| (n, st.clone()));
+        let cur = self.view.by_name(name);
+        let Some((node, st)) = best else {
+            if let Some(r) = cur {
+                self.remove_replica(r);
+            }
+            return;
+        };
+        let schema = self.schemas.iter().position(|s| s.schema.fingerprint == st.spec.schema_fp);
+        let Some(r) = cur else {
+            self.insert_replica(now, node, st.spec, st.generation, st.attached, schema);
+            return;
+        };
+        let (rnode, rgen) = {
+            let rep = self.view.rep(r);
+            (rep.node, rep.generation)
+        };
+        if rnode != node {
             self.remove_replica(r);
+            self.insert_replica(now, node, st.spec, st.generation, st.attached, schema);
+            self.counters.reregistrations += 1;
+        } else if st.generation != rgen {
+            self.retire_bookings(r);
+            self.view.clear_gpu(r);
+            let inc = self.view.next_inc();
+            let rep = self.view.rep_mut(r);
+            let cap = if st.spec.gpu_capacity_blocks > 0 { st.spec.gpu_capacity_blocks } else { self.cfg.default_gpu_capacity_blocks };
+            rep.gpu = crate::gpu::GpuView::new(cap);
+            rep.gpu_timer = None;
+            rep.generation = st.generation;
+            rep.spec = st.spec;
+            rep.schema = schema;
+            rep.inc = inc;
+            rep.report = None;
+            rep.last_seq = None;
+            rep.est_ttft_s = 0.0;
+            rep.calib.reset_counters();
+            self.view.suspect.remove(r);
+            self.view.set_attached(r, st.attached);
+            self.counters.reregistrations += 1;
+            self.gpu_gaps.remove(name);
+        } else {
+            self.view.set_attached(r, st.attached);
+            self.view.rep_mut(r).spec.attrs = st.spec.attrs;
         }
     }
 

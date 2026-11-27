@@ -1,5 +1,5 @@
-use kvpool_core::{GpuEvent, QueuedRequest, TransferCounters};
-use kvpool_proto::stream::ResetReason;
+use kvpool_core::{GpuEvent, QueuedRequest, ReplicaSpec, TransferCounters};
+use kvpool_proto::stream::{DirDelta, DirSnapshot, ResetReason};
 
 use super::*;
 use crate::sim::{self, chain, daemon_reqs, errors_of, gathers_of, held_of, one_routed, routed_of, Harness};
@@ -230,6 +230,98 @@ fn reregistration_replaces_the_old_generation() {
         h.reregister(&rn(0, 1), true);
     }
     assert_eq!(h.router.view.replica_slots(), 2);
+}
+
+/// `name` as registered on `node` in the harness, with its daemon-local
+/// generation, attachment and registration time.
+fn claim(h: &Harness, node: usize, name: &ReplicaName, generation: u64, attached: bool, since_ms: u64) -> ReplicaState {
+    let spec = ReplicaSpec { name: name.clone(), node: sim::node_name(node), schema_fp: h.schema.fingerprint, gpu_capacity_blocks: 10_000, attrs: Default::default() };
+    ReplicaState { spec, generation: ReplicaGeneration(generation), attached, since_ms }
+}
+
+fn placed(h: &Harness, name: &ReplicaName) -> Option<(NodeId, u64, bool)> {
+    let r = h.router.view.by_name(name)?;
+    let rep = h.router.view.rep(r);
+    Some((rep.node, rep.generation.0, rep.attached))
+}
+
+#[test]
+fn a_replica_moving_to_another_node_follows_its_attached_registration() {
+    let mut h = Harness::new(Config::default(), 3, 1);
+    let m = rn(0, 0);
+    // Registered five times on n0; its engine restarts on n1, whose daemon
+    // starts the name at generation 1.
+    h.replicas[0][0] = claim(&h, 0, &m, 5, true, 1_000);
+    h.send_replicas(0);
+    assert_eq!(placed(&h, &m), Some((0, 5, true)));
+    h.replicas[0][0] = claim(&h, 0, &m, 5, false, 2_000);
+    h.send_replicas(0);
+    let rereg = h.router.counters.reregistrations;
+    let c = claim(&h, 1, &m, 1, true, 2_100);
+    h.replicas[1].push(c);
+    h.send_replicas(1);
+    assert_eq!(placed(&h, &m), Some((1, 1, true)), "the attached registration replaces the old node's detached one");
+    assert_eq!(h.router.counters.reregistrations, rereg + 1);
+    // The old node's later frames do not take it back.
+    h.send_replicas(0);
+    assert_eq!(placed(&h, &m), Some((1, 1, true)));
+    // A load report is taken from the node the replica is placed on only.
+    let d = one_routed(&h.route("a", chain(30, 8))).unwrap();
+    assert!(d.replica.name != m || d.replica.node == "n1", "{d:?}");
+
+    // Both attached (n1's daemon has not seen the session close yet when
+    // the engine registers on n2): the newer registration wins.
+    let c = claim(&h, 2, &m, 1, true, 3_000);
+    h.replicas[2].push(c);
+    h.send_replicas(2);
+    assert_eq!(placed(&h, &m), Some((2, 1, true)));
+    // An older attached registration does not displace it.
+    h.replicas[1].last_mut().unwrap().since_ms = 2_500;
+    h.send_replicas(1);
+    assert_eq!(placed(&h, &m), Some((2, 1, true)));
+    // n2 detaches it while n1 is still attached: n1 is current again.
+    h.replicas[2].last_mut().unwrap().attached = false;
+    h.send_replicas(2);
+    assert_eq!(placed(&h, &m), Some((1, 1, true)));
+    // The current node drops it, or goes down: the best remaining
+    // registration takes over, and none left removes it.
+    h.replicas[1].pop();
+    h.send_replicas(1);
+    assert_eq!(placed(&h, &m), Some((2, 1, false)), "n2 detached later than n0");
+    h.down(2);
+    assert_eq!(placed(&h, &m), Some((0, 5, false)));
+    h.replicas[0].remove(0);
+    h.send_replicas(0);
+    assert_eq!(placed(&h, &m), None);
+
+    // Equal registrations pick the same node in any arrival order.
+    let mut first = Vec::new();
+    for order in [[0usize, 1], [1, 0]] {
+        let mut h = Harness::new(Config::default(), 2, 0);
+        let x = rn(5, 0);
+        for n in order {
+            h.replicas[n] = vec![claim(&h, n, &x, 3, true, 7)];
+            h.send_replicas(n);
+        }
+        first.push(placed(&h, &x).unwrap().0);
+    }
+    assert_eq!(first, vec![0, 0], "the smaller node name");
+}
+
+#[test]
+fn a_gap_in_deltas_buffered_during_a_snapshot_resyncs_at_once() {
+    let mut h = Harness::new(Config::default(), 1, 1);
+    let k = chain(31, 1);
+    let shard = k[0].shard();
+    let seq = h.shard_seq(0, shard as usize);
+    let part = DirSnapshot { shard, seq, keys: KeyList::default(), last: false };
+    assert!(h.feed(0, DaemonResponse::DirSnapshot(part)).is_empty());
+    let d = |base: u64| DirDelta { shard, base_seq: base, seq: base + 1, present: KeyList(k.clone()), absent: KeyList::default() };
+    assert!(h.feed(0, DaemonResponse::DirDelta(d(seq + 1))).is_empty(), "buffered");
+    let last = DirSnapshot { shard, seq, keys: KeyList::default(), last: true };
+    let reqs = daemon_reqs(&h.feed(0, DaemonResponse::DirSnapshot(last)));
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert!(matches!(&reqs[0], (0, DaemonRequest::Resync(r)) if r.shard == shard));
 }
 
 #[test]

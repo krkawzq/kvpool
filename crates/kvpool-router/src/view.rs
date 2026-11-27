@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 
 use kvpool_core::{BlockKey, PoolEpoch, ReplicaGeneration, ReplicaName, ReplicaSpec, SHARDS};
-use kvpool_proto::stream::{DirDelta, DirSnapshot, Heartbeat, ResetReason};
+use kvpool_proto::stream::{DirDelta, DirSnapshot, Heartbeat, ReplicaState, ResetReason};
 
 use crate::bitset::IdSet;
 use crate::calib::{NodeCalib, ReplicaCalib};
@@ -32,12 +32,26 @@ pub type ReplicaId = u32;
 /// Deltas buffered for a shard whose snapshot is still arriving.
 const MAX_BUFFERED_DELTAS: usize = 4096;
 
+/// What one `dir_snapshot` chunk did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotProgress {
+    /// More chunks of the snapshot follow.
+    Partial,
+    /// The shard is synchronised.
+    Done,
+    /// The snapshot is applied but the deltas buffered meanwhile have a
+    /// gap: send `resync` for the shard.
+    Resync,
+}
+
 #[derive(Default, Debug)]
 pub struct ShardSync {
     /// Sequence the shard's state is at; `None` before its first snapshot.
     pub seq: Option<u64>,
     assembling: Option<(u64, Vec<u64>)>,
     buffered: Vec<DirDelta>,
+    /// Highest `seq` of a delta not buffered because the buffer was full.
+    dropped_seq: Option<u64>,
     /// Sequence the last heartbeat announced and the shard had not reached.
     expect: Option<u64>,
     /// A snapshot was asked for (or announced) at this time.
@@ -59,7 +73,13 @@ pub struct Node {
     pub shards: Vec<ShardSync>,
     pub blocks: u64,
     pub calib: NodeCalib,
+    /// Replicas placed on this node (the current registration of each name).
     pub replicas: Vec<ReplicaId>,
+    /// Every registration the node's latest `replicas` frame lists, current
+    /// or not: a name registered on several nodes is placed on the best of
+    /// them ([`claim_order`]), and another node's registration takes over
+    /// when the current one goes away.
+    pub claims: HashMap<ReplicaName, ReplicaState>,
     pub dir_resyncs: u64,
     /// By reason: backlog, requested, overflow.
     pub dir_resets: [u64; 3],
@@ -78,6 +98,7 @@ impl Node {
             blocks: 0,
             calib: NodeCalib::new(cfg),
             replicas: Vec::new(),
+            claims: HashMap::new(),
             dir_resyncs: 0,
             dir_resets: [0; 3],
         }
@@ -164,6 +185,23 @@ impl Replica {
     pub fn fresh_report(&self, now: Time, cfg: &Config) -> Option<&Report> {
         self.report.as_ref().filter(|p| diff_s(now, p.at) <= cfg.report_stale_s)
     }
+}
+
+/// Orders two nodes' registrations `(node, node name, state)` of one
+/// replica name; the greater one is current. Generations count per daemon,
+/// so they only order registrations on one node and play no part here.
+///
+/// 1. An attached registration beats a detached one: the replica moved to
+///    the node it is attached on, and the old node keeps the detached
+///    record of its previous session.
+/// 2. Otherwise the later `since_ms` wins. Both attached means the old
+///    node has not yet seen its session close (the engine restarted
+///    elsewhere first), so the newer registration is the live process;
+///    both detached, the one that was attached more recently.
+/// 3. Equal times: the smaller node name, then the smaller node id, so
+///    that every router (whatever its `--daemons` order) picks the same.
+pub fn claim_order(a: (NodeId, &str, &ReplicaState), b: (NodeId, &str, &ReplicaState)) -> std::cmp::Ordering {
+    a.2.attached.cmp(&b.2.attached).then(a.2.since_ms.cmp(&b.2.since_ms)).then_with(|| b.1.cmp(a.1)).then(b.0.cmp(&a.0))
 }
 
 #[derive(Clone, Debug, Default)]
@@ -290,6 +328,20 @@ impl ClusterView {
         }
     }
 
+    /// The node whose registration of `name` is current, with that
+    /// registration.
+    pub fn best_claim(&self, name: &ReplicaName) -> Option<(NodeId, &ReplicaState)> {
+        let mut best: Option<(NodeId, &ReplicaState)> = None;
+        for (i, n) in self.nodes.iter().enumerate() {
+            let Some(st) = n.claims.get(name) else { continue };
+            let wins = best.is_none_or(|(b, bst)| claim_order((i as NodeId, n.name.as_str(), st), (b, self.nodes[b as usize].name.as_str(), bst)).is_gt());
+            if wins {
+                best = Some((i as NodeId, st));
+            }
+        }
+        best
+    }
+
     // ----- GPU view -----
 
     pub fn gpu_holders(&self, short: u64) -> Option<&GpuHolders> {
@@ -400,8 +452,10 @@ impl ClusterView {
         }
     }
 
-    /// One `dir_snapshot` chunk; returns whether the shard's snapshot completed.
-    pub fn dir_snapshot(&mut self, node: NodeId, s: DirSnapshot) -> bool {
+    /// One `dir_snapshot` chunk. A completed snapshot applies the deltas
+    /// buffered while it arrived; a gap among them, or a delta lost because
+    /// the buffer was full, asks for a resync at once.
+    pub fn dir_snapshot(&mut self, now: Time, node: NodeId, s: DirSnapshot) -> SnapshotProgress {
         let shard = s.shard as usize % SHARDS as usize;
         let st = &mut self.nodes[node as usize].shards[shard];
         match &mut st.assembling {
@@ -409,19 +463,30 @@ impl ClusterView {
             _ => st.assembling = Some((s.seq, s.keys.iter().map(|k| k.short()).collect())),
         }
         if !s.last {
-            return false;
+            return SnapshotProgress::Partial;
         }
         let (seq, keys) = st.assembling.take().expect("assembling");
         let buffered = std::mem::take(&mut st.buffered);
+        let dropped = st.dropped_seq.take();
         st.seq = Some(seq);
         st.resync_at = None;
         st.expect = None;
         self.replace_shard(node, shard, keys);
+        let mut resync = false;
         for d in buffered {
-            // A gap inside the buffer resolves at the next heartbeat or delta.
-            self.dir_delta(0, node, d);
+            resync |= self.dir_delta(now, node, d);
         }
-        true
+        let st = &mut self.nodes[node as usize].shards[shard];
+        if !resync && st.resync_at.is_none() && dropped.is_some_and(|d| st.seq.is_some_and(|cur| d > cur)) {
+            st.resync_at = Some(now);
+            self.nodes[node as usize].dir_resyncs += 1;
+            resync = true;
+        }
+        if resync {
+            SnapshotProgress::Resync
+        } else {
+            SnapshotProgress::Done
+        }
     }
 
     /// One `dir_delta`; returns true when the shard must be resynchronised.
@@ -431,6 +496,8 @@ impl ClusterView {
         let Some(cur) = st.seq.filter(|_| st.assembling.is_none()) else {
             if st.buffered.len() < MAX_BUFFERED_DELTAS {
                 st.buffered.push(d);
+            } else {
+                st.dropped_seq = st.dropped_seq.max(Some(d.seq));
             }
             return false;
         };
@@ -487,6 +554,7 @@ impl ClusterView {
                 st.seq = None;
                 st.assembling = None;
                 st.buffered.clear();
+                st.dropped_seq = None;
                 st.expect = None;
                 st.resync_at = Some(now);
             }
@@ -606,10 +674,10 @@ mod tests {
     #[test]
     fn snapshots_deltas_stale_frames_and_gaps() {
         let mut v = view(2);
-        assert!(!v.dir_snapshot(0, snap(3, 10, &[1, 2], false)));
+        assert_eq!(v.dir_snapshot(0, 0, snap(3, 10, &[1, 2], false)), SnapshotProgress::Partial);
         // A delta during the snapshot waits for it.
         assert!(!v.dir_delta(0, 0, delta(3, 10, 11, &[4], &[1])));
-        assert!(v.dir_snapshot(0, snap(3, 10, &[3], true)));
+        assert_eq!(v.dir_snapshot(0, 0, snap(3, 10, &[3], true)), SnapshotProgress::Done);
         assert_eq!((holders(&v, 3, 1), holders(&v, 3, 2), holders(&v, 3, 3), holders(&v, 3, 4)), (vec![], vec![0], vec![0], vec![0]));
         assert_eq!(v.nodes[0].shards[3].seq, Some(11));
         assert!(!v.dir_delta(0, 0, delta(3, 10, 11, &[9], &[])), "stale");
@@ -618,8 +686,8 @@ mod tests {
         assert!(!v.dir_delta(6, 0, delta(3, 13, 14, &[9], &[])), "one resync per gap");
         assert_eq!(v.nodes[0].dir_resyncs, 1);
         // The resync snapshot replaces only this node's holdings.
-        v.dir_snapshot(1, snap(3, 1, &[2, 7], true));
-        v.dir_snapshot(0, snap(3, 20, &[7, 8], true));
+        v.dir_snapshot(0, 1, snap(3, 1, &[2, 7], true));
+        v.dir_snapshot(0, 0, snap(3, 20, &[7, 8], true));
         assert_eq!(holders(&v, 3, 2), vec![1]);
         assert_eq!(holders(&v, 3, 7), vec![0, 1]);
         assert_eq!((v.nodes[0].blocks, v.nodes[1].blocks), (2, 2));
@@ -630,11 +698,45 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_among_buffered_deltas_resyncs_when_the_snapshot_completes() {
+        let mut v = view(1);
+        v.dir_snapshot(0, 0, snap(3, 10, &[1], false));
+        assert!(!v.dir_delta(1, 0, delta(3, 9, 10, &[5], &[])), "stale once the snapshot is in");
+        assert!(!v.dir_delta(1, 0, delta(3, 10, 11, &[2], &[])));
+        assert!(!v.dir_delta(1, 0, delta(3, 12, 13, &[3], &[])), "11..12 is lost");
+        assert_eq!(v.dir_snapshot(7, 0, snap(3, 10, &[], true)), SnapshotProgress::Resync);
+        assert_eq!((holders(&v, 3, 1), holders(&v, 3, 2), holders(&v, 3, 3), holders(&v, 3, 5)), (vec![0], vec![0], vec![], vec![]));
+        assert_eq!(v.nodes[0].shards[3].seq, Some(11));
+        assert_eq!(v.nodes[0].shards[3].resync_at, Some(7));
+        assert_eq!(v.nodes[0].dir_resyncs, 1);
+        // The resync snapshot brings the shard up to date.
+        assert_eq!(v.dir_snapshot(8, 0, snap(3, 13, &[1, 2, 3], true)), SnapshotProgress::Done);
+        assert!(v.nodes[0].shards[3].resync_at.is_none());
+    }
+
+    #[test]
+    fn deltas_beyond_the_buffer_resync_when_the_snapshot_completes() {
+        let mut v = view(1);
+        v.dir_snapshot(0, 0, snap(4, 0, &[], false));
+        for i in 0..MAX_BUFFERED_DELTAS as u64 + 3 {
+            assert!(!v.dir_delta(1, 0, delta(4, i, i + 1, &[i], &[])));
+        }
+        assert_eq!(v.dir_snapshot(2, 0, snap(4, 0, &[], true)), SnapshotProgress::Resync);
+        assert_eq!(v.nodes[0].shards[4].seq, Some(MAX_BUFFERED_DELTAS as u64));
+        // Dropped deltas the snapshot already covers need nothing.
+        v.dir_snapshot(3, 0, snap(5, 0, &[], false));
+        for i in 0..MAX_BUFFERED_DELTAS as u64 + 3 {
+            v.dir_delta(3, 0, delta(5, i, i + 1, &[], &[]));
+        }
+        assert_eq!(v.dir_snapshot(4, 0, snap(5, MAX_BUFFERED_DELTAS as u64 + 3, &[], true)), SnapshotProgress::Done);
+    }
+
+    #[test]
     fn heartbeats_find_silent_gaps_and_epoch_changes() {
         let cfg = Config::default();
         let mut v = view(1);
         for s in 0..SHARDS {
-            v.dir_snapshot(0, snap(s, 5, &[], true));
+            v.dir_snapshot(0, 0, snap(s, 5, &[], true));
         }
         let mut seqs = vec![5u64; SHARDS as usize];
         seqs[2] = 6;
@@ -644,7 +746,7 @@ mod tests {
         assert_eq!(v.heartbeat(2, 0, &hb(&seqs, 1), &cfg), (vec![], false), "the resync is outstanding");
         let later = crate::timers::secs(cfg.dir_resync_retry_s) + 2;
         assert_eq!(v.heartbeat(later, 0, &hb(&seqs, 1), &cfg), (vec![2], false), "and retried");
-        v.dir_snapshot(0, snap(2, 6, &[1], true));
+        v.dir_snapshot(0, 0, snap(2, 6, &[1], true));
         assert_eq!(v.heartbeat(later + 1, 0, &hb(&seqs, 1), &cfg), (vec![], false));
         let (all, changed) = v.heartbeat(later + 2, 0, &hb(&seqs, 2), &cfg);
         assert!(changed && all.len() == SHARDS as usize);
