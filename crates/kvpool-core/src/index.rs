@@ -443,13 +443,16 @@ pub trait BlockIndex: Send + Sync {
     /// never published; its slot is freed.
     fn finish_fill(&self, key: BlockKey, slot: SlotRef, parent: BlockKey, ok: bool, now: NowMs) -> FillOutcome;
 
-    /// Ends a remote fill whose host slot may still be written behind the
-    /// index's back (an RDMA request whose release failed). Readers see a
-    /// failed fill: the block is not published and the returned waiters'
-    /// leases are cut at it. The slot is retired instead of freed: it stays
-    /// allocated (and counted in `host_used`) for the rest of the process
-    /// and is never handed out again. Only the remote fill of `key` into
-    /// `slot` is retired; anything else is left alone (empty outcome).
+    /// Ends a daemon fill whose host slot may still be written behind the
+    /// index's back: a remote fill whose RDMA release failed, or a promotion
+    /// whose disk ring failed with the read outstanding. Readers see a failed
+    /// fill: the block is not published and the returned waiters' leases are
+    /// cut at it (a promotion also loses its disk copy, as when it fails).
+    /// The slot is retired instead of freed: it stays allocated (and counted
+    /// in `host_used`) for the rest of the process and is never handed out
+    /// again. Only the fill of `key` into `slot` (as `begin_fills` or
+    /// `begin_promotions` handed it out) is retired; anything else is left
+    /// alone (empty outcome).
     fn retire_fill(&self, key: BlockKey, slot: SlotRef, now: NowMs) -> FillOutcome;
 
     // ---- read leases ---------------------------------------------------

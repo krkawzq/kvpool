@@ -63,6 +63,11 @@ pub enum IoError {
     Offline(u8),
     #[error("device {dev}: {message}")]
     Failed { dev: u8, message: String },
+    /// The device's ring failed with transfers of the job outstanding: the
+    /// kernel may still read or write the job's buffers. The device is
+    /// offline; memory the job read into must never be reused.
+    #[error("device {dev}: {message} (transfers outstanding)")]
+    Stuck { dev: u8, message: String },
     /// A malformed request (a caller bug); the device stays up.
     #[error("invalid slot I/O: {0}")]
     Invalid(String),
@@ -112,6 +117,7 @@ struct Core {
     write_errors: AtomicU64,
     /// Test hook: the next `n` jobs fail as if the device returned EIO.
     inject: AtomicU32,
+    inject_stuck: AtomicU32,
     queue_depth: usize,
 }
 
@@ -163,6 +169,7 @@ impl DiskSet {
                 read_errors: AtomicU64::new(0),
                 write_errors: AtomicU64::new(0),
                 inject: AtomicU32::new(0),
+                inject_stuck: AtomicU32::new(0),
                 queue_depth: io.queue_depth,
             }));
         }
@@ -273,6 +280,12 @@ impl Device {
         self.core.inject.store(n, Ordering::Release);
     }
 
+    /// Makes the next `n` jobs fail like a ring that broke with them in
+    /// flight (fault injection; no I/O is issued).
+    pub fn inject_stuck(&self, n: u32) {
+        self.core.inject_stuck.store(n, Ordering::Release);
+    }
+
     /// Queues one job; `done` runs exactly once, on an I/O thread (or here
     /// when the device is offline).
     ///
@@ -353,10 +366,12 @@ fn serve(core: Arc<Core>, mut reads: Receiver<Job>, mut writes: Receiver<Job>, r
             Err(IoError::Offline(core.dev))
         } else if core.inject.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
             Err(IoError::Failed { dev: core.dev, message: "injected I/O error".into() })
+        } else if core.inject_stuck.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+            Err(IoError::Stuck { dev: core.dev, message: "injected ring failure".into() })
         } else {
             run_job(&core, ring.as_mut(), registered.as_deref(), &job, write)
         };
-        if let Err(IoError::Failed { message, .. }) = &res {
+        if let Err(IoError::Failed { message, .. } | IoError::Stuck { message, .. }) = &res {
             let counter = if write { &core.write_errors } else { &core.read_errors };
             counter.fetch_add(1, Ordering::Relaxed);
             if core.up.swap(false, Ordering::AcqRel) {
@@ -377,13 +392,23 @@ fn run_job(core: &Core, ring: Option<&mut IoUring>, fixed: Option<&[(usize, usiz
     }
     let r = match ring {
         Some(ring) => ring_io(ring, f, fixed, &job.ios, write, core.queue_depth),
-        None => sync_io(f, &job.ios, write),
+        None => sync_io(f, &job.ios, write).map_err(RingError::Io),
     };
-    r.map_err(|e| IoError::Failed { dev: core.dev, message: format!("{}: {e}", f.path.display()) })
+    r.map_err(|e| match e {
+        RingError::Io(e) => IoError::Failed { dev: core.dev, message: format!("{}: {e}", f.path.display()) },
+        RingError::Broken(e) => IoError::Stuck { dev: core.dev, message: format!("{}: {e}", f.path.display()) },
+    })
+}
+
+enum RingError {
+    /// Every operation completed; one of them failed.
+    Io(std::io::Error),
+    /// The ring itself failed with operations in flight.
+    Broken(std::io::Error),
 }
 
 /// Keeps up to `depth` operations in flight until all of `ios` completed.
-fn ring_io(ring: &mut IoUring, f: &SlotFile, fixed: Option<&[(usize, usize)]>, ios: &[SlotIo], write: bool, depth: usize) -> std::io::Result<()> {
+fn ring_io(ring: &mut IoUring, f: &SlotFile, fixed: Option<&[(usize, usize)]>, ios: &[SlotIo], write: bool, depth: usize) -> Result<(), RingError> {
     let fd = types::Fd(f.file.as_raw_fd());
     let (mut next, mut inflight) = (0, 0);
     let mut first_err = None;
@@ -407,10 +432,9 @@ fn ring_io(ring: &mut IoUring, f: &SlotFile, fixed: Option<&[(usize, usize)]>, i
         }
         if let Err(e) = ring.submit_and_wait(1) {
             if e.kind() != std::io::ErrorKind::Interrupted && e.raw_os_error() != Some(libc::EBUSY) {
-                // Returning would let callers reuse buffers the kernel may still
-                // write; a broken ring cannot prove it is quiescent.
-                eprintln!("fatal io_uring error on {} with I/O outstanding: {e}", f.path.display());
-                std::process::abort();
+                // A broken ring cannot prove it is quiescent: the caller
+                // must not reuse what the kernel may still write.
+                return Err(RingError::Broken(e));
             }
         }
         for cqe in ring.completion() {
@@ -425,7 +449,7 @@ fn ring_io(ring: &mut IoUring, f: &SlotFile, fixed: Option<&[(usize, usize)]>, i
             }
         }
     }
-    first_err.map_or(Ok(()), Err)
+    first_err.map_or(Ok(()), |e| Err(RingError::Io(e)))
 }
 
 fn sync_io(f: &SlotFile, ios: &[SlotIo], write: bool) -> std::io::Result<()> {
@@ -527,11 +551,20 @@ fn scan(f: &SlotFile, fingerprint: u64, data_bytes: usize, threads: usize, depth
                         let end = (start + BATCH).min(range.end);
                         // SAFETY: disjoint pages of a buffer this thread owns.
                         let ios: Vec<SlotIo> = (start..end).map(|s| SlotIo { slot: s as u32, offset: tail, buf: unsafe { buf.as_ptr().add((s - start) * PAGE) }, len: PAGE }).collect();
-                        match ring.as_mut() {
+                        let r = match ring.as_mut() {
                             Some(r) => ring_io(r, f, None, &ios, false, depth),
-                            None => sync_io(f, &ios, false),
+                            None => sync_io(f, &ios, false).map_err(RingError::Io),
+                        };
+                        match r {
+                            Ok(()) => {}
+                            Err(RingError::Io(e)) => return Err(anyhow::Error::from(e).context(format!("scan {}", f.path.display()))),
+                            Err(RingError::Broken(e)) => {
+                                // The kernel may still write the buffer, so it
+                                // is never freed.
+                                std::mem::forget(buf);
+                                anyhow::bail!("scan {}: {e} (reads outstanding)", f.path.display());
+                            }
                         }
-                        .with_context(|| format!("scan {}", f.path.display()))?;
                         for io in &ios {
                             // SAFETY: the read completed into this page.
                             let page = unsafe { std::slice::from_raw_parts(io.buf, PAGE) };
@@ -669,6 +702,7 @@ pub(crate) mod tests {
             read_errors: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
             inject: AtomicU32::new(0),
+            inject_stuck: AtomicU32::new(0),
             queue_depth: 4,
         });
         let (reads, read_rx) = unbounded();

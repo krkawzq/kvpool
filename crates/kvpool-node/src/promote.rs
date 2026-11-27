@@ -172,7 +172,7 @@ impl Node {
         }
         for ((dev, class), items) in by_dev {
             let Some(c) = self.host.class(class) else {
-                self.finish_promotions(&items, &[], Instant::now());
+                self.finish_promotions(&items, &[], false, Instant::now());
                 continue;
             };
             let slot_bytes = c.slot_bytes as usize;
@@ -190,7 +190,10 @@ impl Node {
                         debug!(dev, error = %e, "promotion read failed");
                     }
                     let ok: Vec<bool> = part.iter().map(|p| res.is_ok() && node.promoted_slot_holds(p)).collect();
-                    node.finish_promotions(&part, &ok, started);
+                    // The kernel may still write the host slots of a job its
+                    // ring lost track of: they are retired, not freed.
+                    let stuck = matches!(res, Err(crate::disk::IoError::Stuck { .. }));
+                    node.finish_promotions(&part, &ok, stuck, started);
                     if res.is_err() {
                         node.sync_devices();
                     }
@@ -239,15 +242,16 @@ impl Node {
     }
 
     /// Reports promotions to the index; `ok` shorter than `items` counts the
-    /// rest as failed.
-    fn finish_promotions(&self, items: &[Promotion], ok: &[bool], started: Instant) {
+    /// rest as failed. `retire` ends them all as failed with their host slots
+    /// retired (`BlockIndex::retire_fill`).
+    fn finish_promotions(&self, items: &[Promotion], ok: &[bool], retire: bool, started: Instant) {
         let now = self.now_ms();
         let mut keys = Vec::with_capacity(items.len());
         let mut waiters = Vec::new();
         let (mut good, mut bytes) = (0u64, 0u64);
         for (i, p) in items.iter().enumerate() {
-            let success = ok.get(i).copied().unwrap_or(false);
-            let out = self.index.finish_promotion(p, success, now);
+            let success = !retire && ok.get(i).copied().unwrap_or(false);
+            let out = if retire { self.index.retire_fill(p.key, p.host, now) } else { self.index.finish_promotion(p, success, now) };
             waiters.extend(out.waiters);
             if success {
                 good += 1;

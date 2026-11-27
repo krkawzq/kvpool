@@ -775,6 +775,30 @@ impl BlockIndex for ReferenceIndex {
                 g.maybe_remove(key);
                 return FillOutcome::default();
             }
+            if e.take_stale(|x| *x == Stale::Promotion(slot)).is_some() {
+                // Its host slot waits among the deferred ones.
+                if let Some(i) = e.deferred.iter().position(|d| d.0.is_none() && d.1 == slot) {
+                    e.deferred.remove(i);
+                    g.classes.get_mut(&slot.class).expect("class").retired += 1;
+                }
+                g.unpin(key);
+                return FillOutcome::default();
+            }
+            if e.promoting && e.host.is_some_and(|h| h.slot == slot) {
+                let waiters = g.waiters(key);
+                g.cut_leases(key);
+                let e = g.entries.get_mut(&key).unwrap();
+                e.filler = None;
+                e.promoting = false;
+                e.host = None;
+                if let Some(d) = e.disk.take() {
+                    e.deferred.push((Some(d.dev), d.slot, 0));
+                }
+                g.classes.get_mut(&slot.class).expect("class").retired += 1;
+                g.doom(key);
+                g.unpin(key);
+                return FillOutcome { published: false, waiters };
+            }
             let fill = e.filler == Some(Filler::Daemon(slot)) && !e.promoting && e.host.is_some_and(|h| !h.ready);
             if !fill {
                 return FillOutcome::default();

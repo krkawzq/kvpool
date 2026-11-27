@@ -11,7 +11,7 @@
 //! allocator; workers receive the descriptors in the hello reply.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Once;
 use std::time::Instant;
 
@@ -244,13 +244,18 @@ impl HostPool {
                         while let Some(&(base, map_len, numa)) = segs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             bind_thread_to_node(numa);
                             for off in (0..map_len).step_by(step) {
-                                // Writing allocates the page; reading first keeps
-                                // whatever a worker may already have written.
-                                // SAFETY: the address lies inside the mapping.
-                                unsafe {
-                                    let p = (base + off) as *mut u8;
-                                    std::ptr::write_volatile(p, std::ptr::read_volatile(p));
-                                }
+                                // A write access allocates the page. Workers may
+                                // already be storing into the pool (a worker hello
+                                // asks for this while the daemon serves), so the
+                                // access is one atomic compare-exchange of the byte
+                                // with itself: it writes, and a concurrent store is
+                                // either kept or makes it fail, never undone.
+                                // SAFETY: the address lies inside the mapping, and
+                                // every access the daemon makes to pool bytes here
+                                // is atomic.
+                                let a = unsafe { &*((base + off) as *const AtomicU8) };
+                                let v = a.load(Ordering::Relaxed);
+                                let _ = a.compare_exchange(v, v, Ordering::Relaxed, Ordering::Relaxed);
                             }
                         }
                     });
@@ -460,6 +465,26 @@ mod tests {
         assert!(pool.is_populated());
         // SAFETY: test-only read.
         assert_eq!(unsafe { pool.slot(ClassId(0), 699).unwrap()[8191] }, 9, "populate keeps data");
+    }
+
+    #[test]
+    fn populating_while_workers_store_keeps_their_bytes() {
+        let pool = HostPool::create(&[plan(&[(0, 4096)], 4096)], &cfg(false)).unwrap();
+        let seg = &pool.classes()[0].segments[0];
+        let (base, len) = (seg.base as usize, seg.len);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for off in (0..len).step_by(PAGE) {
+                    // SAFETY: inside the segment; every access to these bytes is atomic.
+                    unsafe { &*((base + off) as *const AtomicU8) }.store(0xa5, Ordering::Relaxed);
+                }
+            });
+            s.spawn(|| pool.populate());
+        });
+        for off in (0..len).step_by(PAGE) {
+            // SAFETY: as above.
+            assert_eq!(unsafe { &*((base + off) as *const AtomicU8) }.load(Ordering::Relaxed), 0xa5, "store at {off} lost");
+        }
     }
 
     #[test]

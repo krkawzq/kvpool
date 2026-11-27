@@ -91,6 +91,7 @@ pub fn run_all(make: Factory<'_>) {
     write_backs_overtaken_by_a_new_life_settle_only_themselves(make);
     promotions_overtaken_by_a_new_life_settle_only_themselves(make);
     abandoned_reservations_are_quarantined(make);
+    stuck_promotions_retire_their_host_slots(make);
 }
 
 pub fn leases_pin_ready_and_pending_blocks(make: Factory<'_>) {
@@ -622,4 +623,38 @@ pub fn abandoned_reservations_are_quarantined(make: Factory<'_>) {
     idx.tick(2200);
     let c = &idx.stats().classes[0];
     assert_eq!((c.host_used, c.quarantined_slots), (1, 0));
+}
+
+/// A promotion whose read may still land in its host slot (the disk ring
+/// failed) is retired like a remote fill: readers see a failure, and the
+/// slot is never reused, also when the block was stored again meanwhile.
+pub fn stuck_promotions_retire_their_host_slots(make: Factory<'_>) {
+    let idx = make(config(8, 8));
+    let found = vec![
+        RecoveredBlock { slot: 0, generation: 1, key: BlockKey(1), parent: BlockKey::NONE },
+        RecoveredBlock { slot: 1, generation: 1, key: BlockKey(2), parent: BlockKey(1) },
+    ];
+    let mut gens = vec![0; 8];
+    gens[0] = 1;
+    gens[1] = 1;
+    idx.recover(C, 0, found, gens).unwrap();
+    let p = idx.begin_promotions(&[BlockKey(1), BlockKey(2)], None, 8, 0);
+    assert_eq!(p.len(), 2);
+    assert_eq!(idx.acquire(S2, LeaseId(1), &[BlockKey(1), BlockKey(2)], 1000, 0).unwrap().pending, 2);
+    let out = idx.retire_fill(BlockKey(1), p[0].host, 1);
+    assert!(!out.published);
+    assert_eq!(out.waiters, vec![(S2, LeaseId(1))]);
+    assert_eq!(idx.held_prefix(&[BlockKey(1), BlockKey(2)]), 0, "the block and its subtree are gone");
+    assert_eq!(store(&*idx, S1, 1, &[(BlockKey(2), BlockKey::NONE)], 2), vec![BlockKey(2)]);
+    assert_eq!(idx.retire_fill(BlockKey(2), p[1].host, 3), FillOutcome::default(), "a promotion of an earlier life retires quietly");
+    assert_eq!(idx.held_prefix(&[BlockKey(2)]), 1, "the new life is untouched");
+    idx.release(S2, LeaseId(1), 0, 4).unwrap();
+    let c = &idx.stats().classes[0];
+    assert_eq!((c.retired_slots, c.host_used, c.host_pinned, c.disk_used), (2, 3, 0, 0));
+    for i in 0..6u64 {
+        let r = idx.reserve(S1, ReservationId(10 + i), C, &[(BlockKey(100 + i as u128), BlockKey::NONE)], None, 1000, 5).unwrap();
+        if let ReserveSlot::Reserved(s) = r[0] {
+            assert!(s.slot != p[0].host.slot && s.slot != p[1].host.slot, "a retired slot was handed out");
+        }
+    }
 }

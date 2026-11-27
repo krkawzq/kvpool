@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, warn};
 
@@ -80,6 +80,19 @@ enum Block {
     /// told at once and the slot is never reused.
     Quarantined,
 }
+
+/// How far a job got: the next fill to acquire, every fill's fate so far,
+/// and the acquire, RDMA and release durations in ms (summed over rounds).
+struct Progress {
+    started: Instant,
+    deadline: Instant,
+    from: usize,
+    blocks: Vec<Block>,
+    trace: (f64, f64, f64),
+}
+
+/// Longest an idle worker waits before looking at the delayed jobs again.
+const IDLE_POLL: Duration = Duration::from_millis(50);
 
 /// What the source said about the keys after a round's grant.
 struct NextRound {
@@ -256,6 +269,9 @@ pub(crate) struct Puller {
     jobs_done: AtomicU64,
     stop: AtomicBool,
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Jobs waiting for keys their source is promoting, with the time their
+    /// next round starts; any idle worker resumes them.
+    delayed: Mutex<Vec<(Instant, PullJob, Progress)>>,
 }
 
 impl Puller {
@@ -277,24 +293,59 @@ impl Puller {
             jobs_done: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
+            delayed: Mutex::new(Vec::new()),
         });
         for i in 0..workers {
             let (me, rx): (Arc<Puller>, Receiver<PullJob>) = (p.clone(), rx.clone());
-            let h = std::thread::Builder::new().name(format!("kvpool-pull-{i}")).spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    me.queued.fetch_sub(1, Ordering::AcqRel);
-                    me.queued_bytes.fetch_sub(job.bytes, Ordering::AcqRel);
-                    if me.stop.load(Ordering::Acquire) {
-                        let n = job.fills.len();
-                        me.finish(job, vec![Block::Failed(Scope::Run); n]);
-                    } else {
-                        me.run(job);
-                    }
-                }
-            })?;
+            let h = std::thread::Builder::new().name(format!("kvpool-pull-{i}")).spawn(move || me.work(rx))?;
             p.workers.lock().push(h);
         }
         Ok(p)
+    }
+
+    /// A worker: runs new jobs and resumes delayed ones when they are due
+    /// (all of them at once when shutting down); exits once the queue is
+    /// closed and nothing is delayed.
+    fn work(&self, rx: Receiver<PullJob>) {
+        loop {
+            let stopping = self.stop.load(Ordering::Acquire);
+            if let Some((job, progress)) = self.take_delayed(stopping) {
+                self.counters.reacquires.fetch_add(1, Ordering::Relaxed);
+                self.run(job, Some(progress));
+                continue;
+            }
+            let wait = self.delayed.lock().iter().map(|d| d.0).min().map_or(IDLE_POLL, |w| w.saturating_duration_since(Instant::now()).min(IDLE_POLL));
+            match rx.recv_timeout(wait) {
+                Ok(job) => {
+                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    self.queued_bytes.fetch_sub(job.bytes, Ordering::AcqRel);
+                    if self.stop.load(Ordering::Acquire) {
+                        let n = job.fills.len();
+                        self.finish(job, vec![Block::Failed(Scope::Run); n]);
+                    } else {
+                        self.run(job, None);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    if self.delayed.lock().is_empty() {
+                        return;
+                    }
+                    if !self.stop.load(Ordering::Acquire) {
+                        std::thread::sleep(wait);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A delayed job whose time has come (or any, with `all`).
+    fn take_delayed(&self, all: bool) -> Option<(PullJob, Progress)> {
+        let mut d = self.delayed.lock();
+        let now = Instant::now();
+        let i = d.iter().position(|x| all || x.0 <= now)?;
+        let (_, job, progress) = d.swap_remove(i);
+        Some((job, progress))
     }
 
     pub fn shutdown(&self) {
@@ -395,15 +446,28 @@ impl Puller {
         self.local.fills_done(outcomes);
     }
 
-    fn run(&self, job: PullJob) {
-        let t0 = Instant::now();
-        self.counters.pull_busy.enter();
+    /// Runs rounds of `job` (from `progress` when resumed) until it is done
+    /// or has to wait for its source's promotions, in which case it is
+    /// delayed instead of holding the worker.
+    fn run(&self, job: PullJob, progress: Option<Progress>) {
+        let n = job.fills.len();
+        let mut p = progress.unwrap_or_else(|| {
+            let now = Instant::now();
+            Progress { started: now, deadline: now + Duration::from_millis(self.cfg.fill_deadline_ms as u64), from: 0, blocks: vec![Block::Failed(Scope::Run); n], trace: (0.0, 0.0, 0.0) }
+        });
         let link = self.link(&job.addr);
-        let (blocks, trace) = self.execute(&link, &job);
-        self.counters.pull_busy.exit();
-        link.pull_seconds.observe(t0.elapsed());
-        let n = self.jobs_done.fetch_add(1, Ordering::Relaxed);
-        if self.cfg.trace_every > 0 && n % self.cfg.trace_every == 0 {
+        if !self.stop.load(Ordering::Acquire) {
+            self.counters.pull_busy.enter();
+            let wake = self.execute(&link, &job, &mut p);
+            self.counters.pull_busy.exit();
+            if let Some(wake) = wake {
+                self.delayed.lock().push((wake, job, p));
+                return;
+            }
+        }
+        link.pull_seconds.observe(p.started.elapsed());
+        let done = self.jobs_done.fetch_add(1, Ordering::Relaxed);
+        if self.cfg.trace_every > 0 && done % self.cfg.trace_every == 0 {
             self.counters.pulls_sampled.fetch_add(1, Ordering::Relaxed);
             let rec = serde_json::json!({
                 "event": "pull",
@@ -411,15 +475,15 @@ impl Puller {
                 "peer": job.addr,
                 "origin": match job.origin { PullOrigin::Query => "query", PullOrigin::Gather => "gather" },
                 "blocks": job.fills.len(),
-                "ok": blocks.iter().filter(|b| matches!(b, Block::Done(_))).count(),
+                "ok": p.blocks.iter().filter(|b| matches!(b, Block::Done(_))).count(),
                 "rdma_bytes": job.bytes,
-                "acquire_ms": trace.0,
-                "rdma_ms": trace.1,
-                "release_ms": trace.2,
+                "acquire_ms": p.trace.0,
+                "rdma_ms": p.trace.1,
+                "release_ms": p.trace.2,
             });
             info!(target: "kvpool::trace", "{rec}");
         }
-        self.finish(job, blocks);
+        self.finish(job, p.blocks);
     }
 
     /// Finishes every fill of the job and tells C1.
@@ -541,52 +605,41 @@ impl Puller {
         Ok(PeerInfo { epoch: reply.epoch, classes: reply.classes.into_iter().map(|c| (c.class, c)).collect(), remote, rails: self.rails.clone() })
     }
 
-    /// Runs the job's transfer; returns each block's fate and the acquire,
-    /// RDMA and release durations in ms (summed over rounds).
-    ///
-    /// A round acquires the fills from the first one not yet granted, reads
-    /// and releases what was granted. When the source reports the keys
-    /// after its grant as promoting (disk-only blocks it is bringing to its
-    /// host pool), the next round starts after `retry_after_ms`, as long as
-    /// the job's fill deadline allows; keys never granted fail on their own.
-    fn execute(&self, link: &PeerLink, job: &PullJob) -> (Vec<Block>, (f64, f64, f64)) {
+    /// Runs one round of the job's transfer, recording each block's fate and
+    /// the durations in `p`. A round acquires the fills from the first one
+    /// not yet granted, reads and releases what was granted. When the source
+    /// reports the keys after its grant as promoting (disk-only blocks it is
+    /// bringing to its host pool), returns when the next round may start
+    /// (after `retry_after_ms`), as long as the job's fill deadline allows;
+    /// `None` when the job is over (keys never granted fail on their own).
+    fn execute(&self, link: &PeerLink, job: &PullJob, p: &mut Progress) -> Option<Instant> {
         let n = job.fills.len();
-        let mut trace = (0.0, 0.0, 0.0);
-        let mut blocks = vec![Block::Failed(Scope::Run); n];
-        let deadline = Instant::now() + Duration::from_millis(self.cfg.fill_deadline_ms as u64);
-        let mut from = 0;
-        loop {
-            if !self.health.usable(&link.addr) {
-                blocks[from..].fill(Block::Failed(Scope::Peer));
-                break;
-            }
-            let (conn, info) = match self.checkout(link) {
-                Ok(x) => x,
-                Err(e) => {
-                    self.peer_failed(link, "connect", &e);
-                    blocks[from..].fill(Block::Failed(Scope::Peer));
-                    break;
-                }
-            };
-            let rails = link.usable_rails(&info, &self.rails);
-            if rails.is_empty() {
-                link.checkin(conn);
-                blocks[from..].fill(Block::Failed(Scope::Rail));
-                break;
-            }
-            let Some(next) = self.round(link, conn, &info, rails, job, from, &mut blocks, &mut trace) else { break };
-            from += next.granted;
-            if from >= n || next.promoting == 0 {
-                break;
-            }
-            let wake = Instant::now() + Duration::from_millis(next.retry_after_ms.max(1) as u64);
-            if wake >= deadline || self.stop.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(wake.saturating_duration_since(Instant::now()));
-            self.counters.reacquires.fetch_add(1, Ordering::Relaxed);
+        let from = p.from;
+        if !self.health.usable(&link.addr) {
+            p.blocks[from..].fill(Block::Failed(Scope::Peer));
+            return None;
         }
-        (blocks, trace)
+        let (conn, info) = match self.checkout(link) {
+            Ok(x) => x,
+            Err(e) => {
+                self.peer_failed(link, "connect", &e);
+                p.blocks[from..].fill(Block::Failed(Scope::Peer));
+                return None;
+            }
+        };
+        let rails = link.usable_rails(&info, &self.rails);
+        if rails.is_empty() {
+            link.checkin(conn);
+            p.blocks[from..].fill(Block::Failed(Scope::Rail));
+            return None;
+        }
+        let next = self.round(link, conn, &info, rails, job, from, &mut p.blocks, &mut p.trace)?;
+        p.from += next.granted;
+        if p.from >= n || next.promoting == 0 {
+            return None;
+        }
+        let wake = Instant::now() + Duration::from_millis(next.retry_after_ms.max(1) as u64);
+        (wake < p.deadline && !self.stop.load(Ordering::Acquire)).then_some(wake)
     }
 
     /// One acquire, read and release of `job.fills[from..]` on `conn`

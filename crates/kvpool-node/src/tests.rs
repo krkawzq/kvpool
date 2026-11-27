@@ -1029,6 +1029,29 @@ fn a_failed_device_goes_offline_alone() {
 }
 
 #[test]
+fn promotions_a_broken_ring_lost_retire_their_slots() {
+    let dir = tmp();
+    let disks = vec![dir.path().join("d0")];
+    let d = Daemon::start(dir.path(), disk_cfg(&disks));
+    let mut c = session(&d, Role::Scheduler);
+    let keys = chain(4, 7100);
+    d.store(&mut c, 1, &keys);
+    wait_written_back(&d, keys.len());
+    make_disk_only(&d, &keys);
+    d.node.disks().device(0).unwrap().inject_stuck(1000);
+    let p = query(&mut c, &keys, true, 3);
+    assert!(p.pending > 0, "{p:?}");
+    let SessionEvent::QueryReady { prefix, .. } = c.event(Duration::from_secs(5)).unwrap() else { panic!() };
+    assert_eq!(prefix.ready, 0, "a lost promotion is a failed one");
+    wait_until("device 0 offline", Duration::from_secs(10), || !d.node.disks().device(0).unwrap().is_up());
+    let st = d.node.index().stats();
+    assert_eq!(st.classes[0].retired_slots, p.pending, "the host slots the kernel may still write are retired");
+    assert_eq!(st.classes[0].host_pinned, 0);
+    assert!(d.node.index().scan(&keys).is_empty());
+    d.stop();
+}
+
+#[test]
 fn write_back_admits_only_hit_or_deep_blocks_until_pressure() {
     let dir = tmp();
     let disks = vec![dir.path().join("d0")];

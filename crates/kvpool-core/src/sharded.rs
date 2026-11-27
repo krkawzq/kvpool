@@ -1160,6 +1160,59 @@ impl ShardedIndex {
         self.maybe_remove(st, s, key, ctx);
     }
 
+    /// `retire_fill` of a promotion: like a failed one, except that its host
+    /// slot is retired.
+    fn retire_promotion(&self, mut st: MutexGuard<'_, ShardState>, s: usize, key: BlockKey, slot: SlotRef, mut ctx: Ctx) -> FillOutcome {
+        let host = (slot.slot, slot.generation);
+        let cls = self.class_index(slot.class);
+        let stale = st
+            .entries
+            .get_mut(&key)
+            .and_then(|e| e.take_stale(|x| matches!(*x, Stale::Promotion { slot, generation } if (slot, generation) == host)))
+            .is_some();
+        let mut kids = None;
+        let out = if stale {
+            // Its host slot waits among the deferred ones.
+            let e = st.entries.get_mut(&key).expect("entry with a stale promotion");
+            if let Some(x) = e.extra.as_mut() {
+                if let Some(i) = x.deferred.iter().position(|d| d.disk.is_none() && Some(d.class) == cls && d.slot == slot.slot) {
+                    x.deferred.swap_remove(i);
+                    self.classes[cls.expect("class of a handed-out slot") as usize].retired.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            e.tidy();
+            self.unpin(&mut st, s, key, None, &mut ctx);
+            FillOutcome::default()
+        } else if st.entries.get(&key).is_some_and(|e| e.promoting && e.host.is_some_and(|h| (h.slot, h.generation) == host)) {
+            let waiters = waiters(&st.entries[&key]);
+            let class = self.modify(&mut st, s, key, &mut ctx, |e| {
+                e.fill = NO_FILL;
+                e.promoting = false;
+                e.host_inc = e.host_inc.wrapping_add(1);
+                // The slot leaves the entry without being released.
+                e.host = None;
+                if let Some(d) = e.disk.take() {
+                    e.defer(Some(d.dev_idx), d.slot);
+                }
+                e.class
+            });
+            if let Some(c) = class {
+                self.classes[c as usize].retired.fetch_add(1, Ordering::Relaxed);
+            }
+            kids = self.doom_local(&mut st, s, key, &mut ctx);
+            self.unpin(&mut st, s, key, None, &mut ctx);
+            FillOutcome { published: false, waiters }
+        } else {
+            FillOutcome::default()
+        };
+        drop(st);
+        if let Some(k) = kids {
+            self.doom_subtrees(k, &mut ctx);
+        }
+        self.finish(ctx);
+        out
+    }
+
     /// The remote fill of `key` into `slot` if it is the key's current
     /// fill: its recorded parent and token.
     fn current_fill(&self, st: &ShardState, key: BlockKey, slot: SlotRef) -> Option<(BlockKey, u64)> {
@@ -1724,7 +1777,7 @@ impl BlockIndex for ShardedIndex {
             self.maybe_remove(&mut st, s, key, &mut ctx);
             FillOutcome { published: false, waiters }
         } else {
-            FillOutcome::default()
+            return self.retire_promotion(st, s, key, slot, ctx);
         };
         drop(st);
         self.finish(ctx);
