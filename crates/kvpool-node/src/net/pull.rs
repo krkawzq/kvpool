@@ -348,25 +348,17 @@ impl Puller {
         let now = self.local.now_ms();
         let slots = index.begin_fills(req.class, &req.blocks[..admitted], req.numa, now)?;
         let lead = slots.iter().take_while(|s| s.is_some()).count();
-        // Fills after a gap are not part of the leading run; give them back.
-        let mut undone = Vec::new();
-        for (i, s) in slots.iter().enumerate().skip(lead) {
-            if s.is_some() {
-                let (key, parent) = req.blocks[i];
-                undone.push((key, index.finish_fill(key, parent, false, now)));
-            }
-        }
-        if !undone.is_empty() {
-            self.local.fills_done(undone);
-        }
-        self.counters.fill(req.origin, FillResult::Rejected, n - lead);
+        // Fills after a gap (a key another pull or promotion is filling)
+        // are pulled too: giving them back would fail the fill another
+        // query may already count as pending.
+        let fills: Vec<Fill> = slots.iter().enumerate().filter_map(|(i, s)| s.map(|slot| Fill { key: req.blocks[i].0, parent: req.blocks[i].1, slot })).collect();
+        self.counters.fill(req.origin, FillResult::Rejected, n - fills.len());
         let busy_retry_ms = if lead == admitted && admitted < n { self.busy_retry_ms() } else { 0 };
-        if lead == 0 {
+        if fills.is_empty() {
             return Ok(PullStarted { busy_retry_ms, ..Default::default() });
         }
-        permit.shrink(permit.blocks() - lead);
-        let fills: Vec<Fill> = (0..lead).map(|i| Fill { key: req.blocks[i].0, parent: req.blocks[i].1, slot: slots[i].unwrap() }).collect();
-        let bytes = lead as u64 * slot_bytes;
+        permit.shrink(permit.blocks() - fills.len());
+        let bytes = fills.len() as u64 * slot_bytes;
         let job = PullJob { addr: req.addr, origin: req.origin, fills, permit, bytes, slot_bytes };
         let ahead = self.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
         self.queued.fetch_add(1, Ordering::AcqRel);

@@ -1149,3 +1149,38 @@ fn bench_throughput() {
         );
     }
 }
+
+#[test]
+fn a_fill_lost_to_a_concurrent_caller_scans_as_filling() {
+    // Two callers race to begin fills of the same chains. Whatever one of
+    // them did not get the other has taken, so right after its own call
+    // returns every key of the chain scans as filling, never as absent,
+    // even while the other caller is still between its passes.
+    let idx = Arc::new(ShardedIndex::new(cfg(1 << 14, &[])));
+    for round in 0..400u128 {
+        let blocks = spread_chain(12, 1_000_000 + round * 100);
+        let keys = keys_of(&blocks);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let (idx, blocks, keys, barrier) = (idx.clone(), blocks.clone(), keys.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let got = idx.begin_fills(C, &blocks, None, 1).unwrap();
+                    let seen = idx.scan(&keys);
+                    (got, seen)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (got, seen) in &results {
+            assert_eq!(seen.len(), keys.len(), "round {round}: a key scanned absent: {seen:?} after {got:?}");
+            assert!(seen.iter().all(|p| matches!(p, Presence::HostFilling)), "round {round}: {seen:?}");
+        }
+        let owned: usize = results.iter().map(|(got, _)| got.iter().filter(|s| s.is_some()).count()).sum();
+        assert_eq!(owned, keys.len(), "round {round}: every key is filled by exactly one caller");
+        for (i, k) in keys.iter().enumerate() {
+            idx.finish_fill(*k, blocks[i].1, false, 2);
+        }
+    }
+}

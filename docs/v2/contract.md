@@ -145,7 +145,7 @@ SDK 本地码（不上线）：`Timeout = 100`、`Detached = 101`、`Closed = 10
 
 | 组 | 方法 | 语义要点 |
 |---|---|---|
-| 查询 | `scan` | 前导 key 的 `HostReady(slot)`/`HostFilling`/`Disk{dev}`，第一个不存在即停；纯读 |
+| 查询 | `scan` | 前导 key 的 `HostReady(slot)`/`HostFilling`/`Disk{dev}`，第一个不存在即停；纯读。另一调用方的 `begin_fills`/`reserve` 已占下但尚未分到槽位的 key 也报 `HostFilling`（它已被占，不是不存在） |
 | | `held_prefix` | 前导被持有的 key 数 |
 | 提升 | `begin_promotions` / `finish_promotion` | 为前导仅磁盘的 key 分配 host 槽（优先 `numa`），最多 `max` 个；失败丢弃两份副本并回收子树 |
 | 远端填充 | `begin_fills` / `finish_fill` / `retire_fill` | `DAEMON` 拥有的填充槽；`finish_fill` 带槽位头里的规范 parent；`retire_fill` 用于“传输可能仍在写该槽位”（RDMA release 失败）：对读者等同失败的填充（不发布、返回 waiters 且其 lease 在此截断），但槽位**退役**：保持已分配、永不再分配，计入 `ClassStats.retired_slots` |
@@ -449,7 +449,7 @@ C2 拉取流程：`admit_fill` → `index.begin_fills` →（每轮）`peer_acqu
 ### 集成决定（R3）
 
 27. **远端填充预算按块部分接纳**：`LocalPool::admit_fill(n)` 返回覆盖前导 `min(n, 剩余预算)` 块的 permit（预算为 0 时 `None`），`start_pull` 只拉这部分，其余计 `rejected`；长于预算的 run 由后续 query/gather 分段拉完。`PullStarted.busy_retry_ms` 报告预算截断。替代“整段获得或整段拒绝”。
-28. **query 与并发填充**：`Node::query` 在 `begin_fills`/`begin_promotions` 因对方已开始填充而落空时，对剩余 key 重新 scan，把 `HostFilling` 计入 pending 并登记 `query_ready` 通知（至多 8 次重扫）。
+28. **query 与并发填充**：`Node::query` 在 `begin_fills`/`begin_promotions` 因对方已开始填充而落空时，对剩余 key 重新 scan，把 `HostFilling` 计入 pending 并登记 `query_ready` 通知（至多 8 次重扫）。为此分片索引的 `scan` 把已被另一调用方占下、尚在分配槽位的 key 报为 `HostFilling`；`start_pull` 也拉取断点之后自己占到的块（不再放弃它们——放弃会让另一个 query 已计为 pending 的填充失败），`started` 仍只计前导部分。
 29. **带 notify 的 lease 过期一律推送 `lease_lost{expired}`**，不再只限仍有 pending 的 lease。
 30. **Busy 语义**：会话 batch 中 `query(prefetch)` 的填充准入因预算满被拒时不回 `WireError::Busy`，而在 `PrefixState.busy_retry_ms`（`serde(default)`）中报告，`ready/pending` 语义不变；SDK 记下被拒 key，在 `busy_retry_ms` 内把该 group 的 prefetch query 截断在它之前（`kvpool_sdk_query_cuts_total`），引擎可等待或重算。`acquire` 不变。C：`kvpool_prefix_t.busy_retry_ms`；Python：`Prefix.busy_retry_ms`。
 31. **router GPU 可见性窗口**：`finished{completed}`（以及首 token `started`）时把该请求 route group 的 key 作为推测 GPU 条目登记到所选副本（events 模式副本 TTL 为 `--gpu-visibility-ms`，默认 2000；首 token 仍为 3 s；推测模式副本照旧长 TTL LRU），真实 `stored` 事件将其确认、`removed/cleared` 删除，snapshot 只替换已确认条目。`failed/cancelled` 与 hold 中结束的请求不登记。新指标 `kvpool_router_gpu_visibility_blocks_total`。同理负载上报可能晚于 `started`/`finished` 到达：已开始或已结束（30 s 内）的请求的条目不再计入该副本排队中的 prefill，否则会话的下一轮会被排在自己的前一轮之后而换副本。

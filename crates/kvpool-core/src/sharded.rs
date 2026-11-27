@@ -1362,6 +1362,10 @@ impl BlockIndex for ShardedIndex {
                 (Some(h), _) if h.ready => Some(Presence::HostReady(self.host_ref(e.class, h))),
                 (Some(_), _) => Some(Presence::HostFilling),
                 (None, Some(d)) if d.ready => Some(Presence::Disk { dev: d.dev }),
+                // A fill whose slot is being allocated (another caller's
+                // `begin_fills` between its passes over the shards): the
+                // key is taken, so it is filling, not absent.
+                (None, _) if e.fill != NO_FILL => Some(Presence::HostFilling),
                 _ => None,
             });
         });
