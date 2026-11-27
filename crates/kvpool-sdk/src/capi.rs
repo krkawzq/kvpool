@@ -1,12 +1,24 @@
-//! C ABI, mirroring `include/kvpool.h` declaration for declaration. The key
-//! and helper functions are complete; session, router and engine functions
-//! are implemented by package E on top of the Rust API.
+//! C ABI, mirroring `include/kvpool.h` declaration for declaration, on top
+//! of the Rust API. Handles are boxed Rust objects; every entry point checks
+//! its pointers, reports failures through the status and a thread-local
+//! message (`kvpool_last_error`), and never unwinds into C.
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
-use std::ffi::{c_char, c_int};
+use std::cell::RefCell;
+use std::ffi::{c_char, c_int, CStr, CString};
+use std::time::Duration;
 
 use kvpool_core::key::{self, BlockExtra, BlockKey, Namespace};
+use kvpool_core::{GpuEvent, GroupKind, GroupSpec, LeaseId, LoadReport, ReplicaName, ReplicaSpec, Replication, ReservationId, Schema};
+use kvpool_proto::frame::{decode_body, encode_body};
+use kvpool_proto::front::Outcome;
+use kvpool_proto::hello::Role;
+use kvpool_proto::ErrorCode;
+
+use crate::router::{DecisionSource, RouteInput};
+use crate::session::{AcquireOptions, QueryOptions};
+use crate::{CacheSession, CallStatus, Endpoint, Fallback, LeastInflight, Random, RouteRequest, RouterClient, RouterConfig, SdkError, SessionConfig, SessionState, Wakeup};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +107,7 @@ pub extern "C" fn kvpool_status_str(status: kvpool_status_t) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn kvpool_last_error() -> *const c_char {
-    todo!("package E: thread-local last error message")
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
 }
 
 #[no_mangle]
@@ -161,6 +173,93 @@ pub unsafe extern "C" fn kvpool_combine_extra(parts: *const *const u8, lens: *co
     }
 }
 
+// ---- errors ------------------------------------------------------------
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_error(msg: impl Into<String>) {
+    let msg = msg.into().replace('\0', " ");
+    LAST_ERROR.with(|e| *e.borrow_mut() = CString::new(msg).unwrap_or_default());
+}
+
+fn fail(status: kvpool_status_t, msg: impl Into<String>) -> kvpool_status_t {
+    set_error(msg);
+    status
+}
+
+fn status_of_code(code: ErrorCode) -> kvpool_status_t {
+    match code {
+        ErrorCode::Ok => KVPOOL_OK,
+        ErrorCode::Busy => KVPOOL_BUSY,
+        ErrorCode::Overloaded => KVPOOL_OVERLOADED,
+        ErrorCode::Gone => KVPOOL_GONE,
+        ErrorCode::Expired => KVPOOL_EXPIRED,
+        ErrorCode::EpochChanged => KVPOOL_EPOCH_CHANGED,
+        ErrorCode::SchemaMismatch => KVPOOL_SCHEMA_MISMATCH,
+        ErrorCode::VersionMismatch => KVPOOL_VERSION_MISMATCH,
+        ErrorCode::BadRequest => KVPOOL_BAD_REQUEST,
+        ErrorCode::Unsupported => KVPOOL_UNSUPPORTED,
+        ErrorCode::Internal => KVPOOL_INTERNAL,
+        ErrorCode::Timeout => KVPOOL_TIMEOUT,
+        ErrorCode::Detached => KVPOOL_DETACHED,
+        ErrorCode::Closed => KVPOOL_CLOSED,
+    }
+}
+
+fn sdk_fail(e: &SdkError) -> kvpool_status_t {
+    let status = match e {
+        SdkError::Config(_) => KVPOOL_INVALID_ARGUMENT,
+        e => status_of_code(e.code()),
+    };
+    fail(status, e.to_string())
+}
+
+fn call_status(st: &CallStatus) -> kvpool_status_t {
+    match st {
+        CallStatus::Ok => KVPOOL_OK,
+        CallStatus::Skipped => KVPOOL_SKIPPED,
+        CallStatus::Busy { .. } => KVPOOL_BUSY,
+        CallStatus::Overloaded { .. } => KVPOOL_OVERLOADED,
+        CallStatus::Timeout => KVPOOL_TIMEOUT,
+        CallStatus::Detached => KVPOOL_DETACHED,
+        CallStatus::Closed => KVPOOL_CLOSED,
+        CallStatus::Error(e) => status_of_code(e.code()),
+    }
+}
+
+unsafe fn cstr<'a>(p: *const c_char, what: &str) -> Result<&'a str, String> {
+    if p.is_null() {
+        return Err(format!("{what} is NULL"));
+    }
+    CStr::from_ptr(p).to_str().map_err(|_| format!("{what} is not UTF-8"))
+}
+
+unsafe fn opt_cstr<'a>(p: *const c_char, what: &str) -> Result<&'a str, String> {
+    if p.is_null() {
+        Ok("")
+    } else {
+        cstr(p, what)
+    }
+}
+
+unsafe fn keys_of(p: *const kvpool_key_t, n: usize) -> Vec<BlockKey> {
+    slice(p, n).iter().map(|&k| k.into()).collect()
+}
+
+unsafe fn extras_of(p: *const kvpool_block_extra_t, n: usize) -> Vec<BlockExtra> {
+    slice(p, n).iter().map(|e| BlockExtra { block: e.block, hash: u128::from_le_bytes(e.hash.bytes) }).collect()
+}
+
+fn deadline(us: u32) -> Option<Duration> {
+    (us != 0).then(|| Duration::from_micros(us as u64))
+}
+
+fn ttl(ms: u32) -> Option<Duration> {
+    (ms != 0).then(|| Duration::from_millis(ms as u64))
+}
+
 // ---- schema ------------------------------------------------------------
 
 #[repr(C)]
@@ -185,11 +284,56 @@ pub struct kvpool_schema_t {
     pub n_groups: usize,
 }
 
+unsafe fn schema_of(p: *const kvpool_schema_t) -> Result<Schema, String> {
+    if p.is_null() {
+        return Err("schema is NULL".into());
+    }
+    let s = &*p;
+    let mut groups = Vec::with_capacity(s.n_groups);
+    for g in slice(s.groups, s.n_groups) {
+        let kind = match g.kind {
+            0 => GroupKind::Full,
+            1 => GroupKind::Sliding { window_tokens: g.window_tokens },
+            2 => GroupKind::State,
+            k => return Err(format!("group {}: unknown kind {k}", g.id)),
+        };
+        let replication = match g.replication {
+            0 => Replication::Replicated { ranks: g.ranks },
+            1 => Replication::PerRank { ranks: g.ranks },
+            r => return Err(format!("group {}: unknown replication {r}", g.id)),
+        };
+        groups.push(GroupSpec {
+            id: g.id,
+            kind,
+            bytes_per_block: g.bytes_per_block,
+            replication,
+            cacheable: g.cacheable != 0,
+            block_tokens: (g.block_tokens != 0).then_some(g.block_tokens),
+        });
+    }
+    let schema = Schema {
+        name: cstr(s.name, "schema name")?.to_string(),
+        fingerprint: s.fingerprint,
+        block_tokens: s.block_tokens,
+        min_useful_hit_tokens: s.min_useful_hit_tokens,
+        groups,
+    };
+    schema.validate().map_err(|e| e.to_string())?;
+    Ok(schema)
+}
+
 // ---- session -----------------------------------------------------------
 
 /// Opaque.
 pub struct kvpool_session_t {
-    _private: (),
+    session: CacheSession,
+}
+
+impl kvpool_session_t {
+    /// The Rust session behind a C handle.
+    pub fn session(&self) -> &CacheSession {
+        &self.session
+    }
 }
 
 #[repr(C)]
@@ -254,28 +398,104 @@ pub struct kvpool_wakeup_t {
     pub reason: kvpool_status_t,
 }
 
+pub const KVPOOL_WAKEUP_LEASE_UPDATED: u32 = 0;
+pub const KVPOOL_WAKEUP_LEASE_LOST: u32 = 1;
+pub const KVPOOL_WAKEUP_QUERY_READY: u32 = 2;
+pub const KVPOOL_WAKEUP_RESERVATION_LOST: u32 = 3;
+pub const KVPOOL_WAKEUP_STATE_CHANGED: u32 = 4;
+/// Not declared in `kvpool.h` yet: the router asked for a GPU snapshot
+/// (`Wakeup::GpuResyncRequested`).
+pub const KVPOOL_WAKEUP_GPU_RESYNC_REQUESTED: u32 = 5;
+
+unsafe fn session_config(c: &kvpool_session_config_t) -> Result<SessionConfig, String> {
+    let socket = cstr(c.socket_path, "socket_path")?;
+    let schema = schema_of(c.schema)?;
+    let role = match c.role {
+        0 => Role::Scheduler,
+        1 => Role::Worker,
+        r => return Err(format!("unknown role {r}")),
+    };
+    let mut cfg = SessionConfig::new(socket, schema, role, opt_cstr(c.client_name, "client_name")?);
+    cfg.numa = match c.numa {
+        n if n < 0 => None,
+        n => Some(u16::try_from(n).map_err(|_| format!("numa {n} out of range"))?),
+    };
+    if c.default_deadline_us != 0 {
+        cfg.default_deadline = Duration::from_micros(c.default_deadline_us as u64);
+    }
+    if c.connect_timeout_ms != 0 {
+        cfg.connect_timeout = Duration::from_millis(c.connect_timeout_ms as u64);
+    }
+    if c.reconnect_backoff_max_ms != 0 {
+        cfg.reconnect_backoff_max = Duration::from_millis(c.reconnect_backoff_max_ms as u64);
+    }
+    if c.lease_ttl_ms != 0 {
+        cfg.lease_ttl = Duration::from_millis(c.lease_ttl_ms as u64);
+    }
+    if c.reservation_ttl_ms != 0 {
+        cfg.reservation_ttl = Duration::from_millis(c.reservation_ttl_ms as u64);
+    }
+    if !c.replica_msgpack.is_null() && c.replica_len > 0 {
+        let spec: ReplicaSpec = decode_body(slice(c.replica_msgpack, c.replica_len)).map_err(|e| format!("replica spec: {e}"))?;
+        cfg.replica = Some(spec);
+    }
+    cfg.want_pool = c.want_pool != 0;
+    cfg.populate = c.populate != 0;
+    Ok(cfg)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_connect(cfg: *const kvpool_session_config_t, out: *mut *mut kvpool_session_t) -> kvpool_status_t {
-    let _ = (cfg, out);
-    todo!("package E")
+    if cfg.is_null() || out.is_null() {
+        return fail(KVPOOL_INVALID_ARGUMENT, "cfg and out must not be NULL");
+    }
+    *out = std::ptr::null_mut();
+    let cfg = match session_config(&*cfg) {
+        Ok(c) => c,
+        Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, e),
+    };
+    match CacheSession::connect(cfg) {
+        Ok(session) => {
+            *out = Box::into_raw(Box::new(kvpool_session_t { session }));
+            KVPOOL_OK
+        }
+        Err(e) => sdk_fail(&e),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_close(s: *mut kvpool_session_t) {
-    let _ = s;
-    todo!("package E")
+    if s.is_null() {
+        return;
+    }
+    let s = Box::from_raw(s);
+    s.session.close();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_state(s: *const kvpool_session_t, epoch: *mut u64) -> u32 {
-    let _ = (s, epoch);
-    todo!("package E")
+    if s.is_null() {
+        return 3;
+    }
+    let s = &(*s).session;
+    let state = s.state();
+    if !epoch.is_null() {
+        *epoch = s.epoch().map_or(0, |e| e.0);
+    }
+    match state {
+        SessionState::Connecting => 0,
+        SessionState::Connected { .. } => 1,
+        SessionState::Detached => 2,
+        SessionState::Closed => 3,
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_wakeup_fd(s: *const kvpool_session_t) -> c_int {
-    let _ = s;
-    todo!("package E")
+    if s.is_null() {
+        return -1;
+    }
+    (*s).session.wakeup_fd()
 }
 
 #[no_mangle]
@@ -289,8 +509,34 @@ pub unsafe extern "C" fn kvpool_session_query(
     deadline_us: u32,
     out: *mut kvpool_prefix_t,
 ) -> kvpool_status_t {
-    let _ = (s, group, keys, n_keys, prefetch, notify, deadline_us, out);
-    todo!("package E")
+    if s.is_null() || out.is_null() || (keys.is_null() && n_keys > 0) {
+        return fail(KVPOOL_INVALID_ARGUMENT, "session, keys and out must not be NULL");
+    }
+    let opts = QueryOptions { prefetch: prefetch != 0, notify, deadline: deadline(deadline_us) };
+    let p = (*s).session.query(group, &keys_of(keys, n_keys), &opts);
+    *out = kvpool_prefix_t {
+        status: call_status(&p.status),
+        ready: p.ready,
+        pending: p.pending,
+        eta_ms: p.eta_ms,
+        tiers: kvpool_tiers_t { gpu: p.tiers.gpu, host: p.tiers.host, disk: p.tiers.disk, remote: p.tiers.remote },
+    };
+    KVPOOL_OK
+}
+
+unsafe fn write_lease(out: &mut kvpool_lease_t, status: kvpool_status_t, id: u64, epoch: u64, ready: u32, pending: u32, slots: &[u32]) -> kvpool_status_t {
+    out.status = status;
+    out.id = id;
+    out.epoch = epoch;
+    out.ready = ready;
+    out.pending = pending;
+    if slots.len() > out.slots_cap || (!slots.is_empty() && out.slots.is_null()) {
+        return fail(KVPOOL_BUFFER_TOO_SMALL, format!("lease has {} slots, buffer holds {}", slots.len(), out.slots_cap));
+    }
+    if !slots.is_empty() {
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), out.slots, slots.len());
+    }
+    KVPOOL_OK
 }
 
 #[no_mangle]
@@ -304,26 +550,50 @@ pub unsafe extern "C" fn kvpool_session_acquire(
     deadline_us: u32,
     inout: *mut kvpool_lease_t,
 ) -> kvpool_status_t {
-    let _ = (s, group, keys, n_keys, ttl_ms, notify, deadline_us, inout);
-    todo!("package E")
+    if s.is_null() || inout.is_null() || (keys.is_null() && n_keys > 0) {
+        return fail(KVPOOL_INVALID_ARGUMENT, "session, keys and inout must not be NULL");
+    }
+    let out = &mut *inout;
+    // Checked up front: a grant that does not fit would have to be undone.
+    if n_keys > out.slots_cap || (n_keys > 0 && out.slots.is_null()) {
+        return fail(KVPOOL_BUFFER_TOO_SMALL, format!("{n_keys} keys need a slot buffer of {n_keys}, have {}", out.slots_cap));
+    }
+    let opts = AcquireOptions { ttl: ttl(ttl_ms), notify: notify != 0, deadline: deadline(deadline_us) };
+    let l = (*s).session.acquire(group, &keys_of(keys, n_keys), &opts);
+    write_lease(out, call_status(&l.status), l.id.0, l.epoch.map_or(0, |e| e.0), l.ready, l.pending, &l.slots)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_lease_state(s: *mut kvpool_session_t, lease: u64, inout: *mut kvpool_lease_t) -> kvpool_status_t {
-    let _ = (s, lease, inout);
-    todo!("package E")
+    if s.is_null() || inout.is_null() {
+        return fail(KVPOOL_INVALID_ARGUMENT, "session and inout must not be NULL");
+    }
+    let out = &mut *inout;
+    match (*s).session.lease_state(LeaseId(lease)) {
+        None => {
+            out.status = KVPOOL_GONE;
+            out.id = lease;
+            fail(KVPOOL_GONE, format!("lease {lease} is not known"))
+        }
+        Some(snap) => {
+            let status = snap.lost.as_ref().map_or(KVPOOL_OK, |e| status_of_code(e.code()));
+            write_lease(out, status, lease, snap.epoch.0, snap.ready, snap.pending, &snap.slots)
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_extend(s: *mut kvpool_session_t, lease: u64, ttl_ms: u32) {
-    let _ = (s, lease, ttl_ms);
-    todo!("package E")
+    if let Some(s) = s.as_ref() {
+        s.session.extend(LeaseId(lease), Duration::from_millis(ttl_ms as u64));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_release(s: *mut kvpool_session_t, lease: u64, from: u32) {
-    let _ = (s, lease, from);
-    todo!("package E")
+    if let Some(s) = s.as_ref() {
+        s.session.release(LeaseId(lease), from);
+    }
 }
 
 #[no_mangle]
@@ -337,26 +607,39 @@ pub unsafe extern "C" fn kvpool_session_reserve(
     deadline_us: u32,
     inout: *mut kvpool_reservation_t,
 ) -> kvpool_status_t {
-    let _ = (s, group, keys, parents, n_keys, ttl_ms, deadline_us, inout);
-    todo!("package E")
+    if s.is_null() || inout.is_null() || (n_keys > 0 && (keys.is_null() || parents.is_null() || (*inout).slots.is_null())) {
+        return fail(KVPOOL_INVALID_ARGUMENT, "session, keys, parents, inout and inout->slots must not be NULL");
+    }
+    let r = (*s).session.reserve(group, &keys_of(keys, n_keys), &keys_of(parents, n_keys), ttl(ttl_ms), deadline(deadline_us));
+    let out = &mut *inout;
+    out.status = call_status(&r.status);
+    out.id = r.id.0;
+    out.epoch = r.epoch.map_or(0, |e| e.0);
+    for i in 0..n_keys {
+        *out.slots.add(i) = r.slots.get(i).copied().flatten().map_or(-1, i64::from);
+    }
+    KVPOOL_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_commit(s: *mut kvpool_session_t, reservation: u64, ok: c_int, failed: *const u32, n_failed: usize) {
-    let _ = (s, reservation, ok, failed, n_failed);
-    todo!("package E")
+    if let Some(s) = s.as_ref() {
+        s.session.commit(ReservationId(reservation), ok != 0, slice(failed, n_failed));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_touch(s: *mut kvpool_session_t, group: u32, keys: *const kvpool_key_t, n_keys: usize) {
-    let _ = (s, group, keys, n_keys);
-    todo!("package E")
+    if let Some(s) = s.as_ref() {
+        s.session.touch(group, &keys_of(keys, n_keys));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_pin_prefix(s: *mut kvpool_session_t, group: u32, keys: *const kvpool_key_t, n_keys: usize, ttl_ms: u32) {
-    let _ = (s, group, keys, n_keys, ttl_ms);
-    todo!("package E")
+    if let Some(s) = s.as_ref() {
+        s.session.pin_prefix(group, &keys_of(keys, n_keys), Duration::from_millis(ttl_ms as u64));
+    }
 }
 
 #[no_mangle]
@@ -367,27 +650,63 @@ pub unsafe extern "C" fn kvpool_session_report(
     gpu_events_msgpack: *const u8,
     events_len: usize,
 ) -> kvpool_status_t {
-    let _ = (s, load_msgpack, load_len, gpu_events_msgpack, events_len);
-    todo!("package E")
+    let Some(s) = s.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "session is NULL") };
+    let load = if load_msgpack.is_null() || load_len == 0 {
+        None
+    } else {
+        match decode_body::<LoadReport>(slice(load_msgpack, load_len)) {
+            Ok(l) => Some(l),
+            Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, format!("load report: {e}")),
+        }
+    };
+    let events = if gpu_events_msgpack.is_null() || events_len == 0 {
+        Vec::new()
+    } else {
+        match decode_body::<Vec<GpuEvent>>(slice(gpu_events_msgpack, events_len)) {
+            Ok(e) => e,
+            Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, format!("gpu events: {e}")),
+        }
+    };
+    s.session.report(load, events);
+    KVPOOL_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_flush(s: *mut kvpool_session_t) -> kvpool_status_t {
-    let _ = s;
-    todo!("package E")
+    let Some(s) = s.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "session is NULL") };
+    match s.session.flush() {
+        Ok(()) => KVPOOL_OK,
+        Err(e) => sdk_fail(&e),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_session_drain_wakeups(s: *mut kvpool_session_t, out: *mut kvpool_wakeup_t, cap: usize, n: *mut usize) -> kvpool_status_t {
-    let _ = (s, out, cap, n);
-    todo!("package E")
+    let Some(s) = s.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "session is NULL") };
+    if n.is_null() || (cap > 0 && out.is_null()) {
+        return fail(KVPOOL_INVALID_ARGUMENT, "out and n must not be NULL");
+    }
+    let ws = s.session.drain_wakeups_upto(cap);
+    for (i, w) in ws.iter().enumerate() {
+        let (kind, id, reason) = match w {
+            Wakeup::LeaseUpdated(l) => (KVPOOL_WAKEUP_LEASE_UPDATED, l.0, KVPOOL_OK),
+            Wakeup::LeaseLost(l, e) => (KVPOOL_WAKEUP_LEASE_LOST, l.0, status_of_code(e.code())),
+            Wakeup::QueryReady(tag) => (KVPOOL_WAKEUP_QUERY_READY, *tag, KVPOOL_OK),
+            Wakeup::ReservationLost(r, e) => (KVPOOL_WAKEUP_RESERVATION_LOST, r.0, status_of_code(e.code())),
+            Wakeup::StateChanged => (KVPOOL_WAKEUP_STATE_CHANGED, 0, KVPOOL_OK),
+            Wakeup::GpuResyncRequested => (KVPOOL_WAKEUP_GPU_RESYNC_REQUESTED, 0, KVPOOL_OK),
+        };
+        *out.add(i) = kvpool_wakeup_t { kind, id, reason };
+    }
+    *n = ws.len();
+    KVPOOL_OK
 }
 
 // ---- router ------------------------------------------------------------
 
 /// Opaque.
 pub struct kvpool_router_t {
-    _private: (),
+    client: RouterClient,
 }
 
 #[repr(C)]
@@ -440,40 +759,181 @@ pub struct kvpool_route_decision_t {
     pub n_keys: usize,
 }
 
+unsafe fn router_config(c: &kvpool_router_config_t) -> Result<(RouterConfig, Box<dyn Fallback>), String> {
+    let mut endpoints = Vec::with_capacity(c.n_endpoints);
+    for &p in slice(c.endpoints, c.n_endpoints) {
+        endpoints.push(cstr(p, "endpoint")?.parse::<Endpoint>().map_err(|e| e.to_string())?);
+    }
+    let mut cfg = RouterConfig::new(endpoints, opt_cstr(c.client_name, "client_name")?);
+    if c.timeout_ms != 0 {
+        cfg.timeout = Duration::from_millis(c.timeout_ms as u64);
+    }
+    if c.failover_after != 0 {
+        cfg.failover_after = c.failover_after;
+    }
+    for i in 0..c.n_schemas {
+        if c.schemas.is_null() {
+            return Err("schemas is NULL".into());
+        }
+        cfg.schemas.push(schema_of(c.schemas.add(i))?);
+    }
+    let fallback: Box<dyn Fallback> = match c.fallback {
+        0 => Box::new(LeastInflight::new()),
+        1 => Box::new(Random::new(seed_from_clock())),
+        f => return Err(format!("unknown fallback {f}")),
+    };
+    Ok((cfg, fallback))
+}
+
+pub(crate) fn seed_from_clock() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (t.as_nanos() as u64) ^ ((std::process::id() as u64) << 32)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_router_new(cfg: *const kvpool_router_config_t, out: *mut *mut kvpool_router_t) -> kvpool_status_t {
-    let _ = (cfg, out);
-    todo!("package E")
+    if cfg.is_null() || out.is_null() {
+        return fail(KVPOOL_INVALID_ARGUMENT, "cfg and out must not be NULL");
+    }
+    *out = std::ptr::null_mut();
+    let (cfg, fallback) = match router_config(&*cfg) {
+        Ok(c) => c,
+        Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, e),
+    };
+    match RouterClient::new(cfg, fallback) {
+        Ok(client) => {
+            *out = Box::into_raw(Box::new(kvpool_router_t { client }));
+            KVPOOL_OK
+        }
+        Err(e) => sdk_fail(&e),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_router_free(r: *mut kvpool_router_t) {
-    let _ = r;
-    todo!("package E")
+    if !r.is_null() {
+        let r = Box::from_raw(r);
+        r.client.close();
+    }
+}
+
+unsafe fn route_request(r: &kvpool_route_request_t) -> Result<RouteRequest, String> {
+    let input = if r.n_keys > 0 {
+        if r.keys.is_null() {
+            return Err("keys is NULL".into());
+        }
+        RouteInput::Keys { group: r.keys_group, keys: keys_of(r.keys, r.n_keys) }
+    } else {
+        if r.tokens.is_null() && r.n_tokens > 0 {
+            return Err("tokens is NULL".into());
+        }
+        RouteInput::Tokens(slice(r.tokens, r.n_tokens).to_vec())
+    };
+    let mut candidates = Vec::with_capacity(r.n_candidates);
+    for &c in slice(r.candidates, r.n_candidates) {
+        candidates.push(ReplicaName::new(cstr(c, "candidate")?).map_err(|e| e.to_string())?);
+    }
+    Ok(RouteRequest {
+        id: cstr(r.id, "id")?.to_string(),
+        schema: cstr(r.schema, "schema")?.to_string(),
+        tenant: slice(r.tenant, r.tenant_len).to_vec(),
+        adapter: (!r.adapter.is_null()).then(|| slice(r.adapter, r.adapter_len).to_vec()),
+        input,
+        prompt_tokens: r.prompt_tokens,
+        extra_block_hashes: extras_of(r.extras, r.n_extras),
+        cacheable: r.cacheable != 0,
+        candidates,
+        session: None,
+    })
+}
+
+fn fill_name(dst: &mut [c_char; 65], s: &str) {
+    let b = s.as_bytes();
+    let n = b.len().min(64);
+    for (d, &c) in dst.iter_mut().zip(&b[..n]) {
+        *d = c as c_char;
+    }
+    dst[n] = 0;
+}
+
+fn boxed<T>(v: Vec<T>) -> (*mut T, usize) {
+    if v.is_empty() {
+        return (std::ptr::null_mut(), 0);
+    }
+    let n = v.len();
+    (Box::into_raw(v.into_boxed_slice()).cast::<T>(), n)
+}
+
+unsafe fn unbox<T>(p: *mut T, n: usize) {
+    if !p.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, n)));
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_router_route(r: *mut kvpool_router_t, req: *const kvpool_route_request_t, out: *mut kvpool_route_decision_t) -> kvpool_status_t {
-    let _ = (r, req, out);
-    todo!("package E")
+    if r.is_null() || req.is_null() || out.is_null() {
+        return fail(KVPOOL_INVALID_ARGUMENT, "router, req and out must not be NULL");
+    }
+    let o = &mut *out;
+    o.replica[0] = 0;
+    o.node[0] = 0;
+    o.attrs_msgpack = std::ptr::null_mut();
+    o.attrs_len = 0;
+    o.keys = std::ptr::null_mut();
+    o.n_keys = 0;
+    let request = match route_request(&*req) {
+        Ok(r) => r,
+        Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, e),
+    };
+    let d = match (*r).client.route(request) {
+        Ok(d) => d,
+        Err(e) => return sdk_fail(&e),
+    };
+    fill_name(&mut o.replica, d.replica.as_str());
+    fill_name(&mut o.node, d.node.as_deref().unwrap_or(""));
+    o.cached_gpu = d.cached.gpu;
+    o.cached_host = d.cached.host;
+    o.cached_disk = d.cached.disk;
+    o.cached_remote = d.cached.remote;
+    o.held_ms = d.held_ms;
+    o.est_ttft_ms = d.est_ttft_ms.unwrap_or(-1.0);
+    o.from_fallback = c_int::from(matches!(d.source, DecisionSource::Fallback(_)));
+    let attrs = encode_body(&d.attrs).unwrap_or_default();
+    (o.attrs_msgpack, o.attrs_len) = boxed(attrs);
+    let keys: Vec<kvpool_key_t> = d.keys.unwrap_or_default().into_iter().map(Into::into).collect();
+    (o.keys, o.n_keys) = boxed(keys);
+    KVPOOL_OK
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_route_decision_free(d: *mut kvpool_route_decision_t) {
-    let _ = d;
-    todo!("package E")
+    let Some(d) = d.as_mut() else { return };
+    unbox(d.attrs_msgpack, d.attrs_len);
+    unbox(d.keys, d.n_keys);
+    d.attrs_msgpack = std::ptr::null_mut();
+    d.attrs_len = 0;
+    d.keys = std::ptr::null_mut();
+    d.n_keys = 0;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_router_started(r: *mut kvpool_router_t, id: *const c_char) {
-    let _ = (r, id);
-    todo!("package E")
+    if let (Some(r), Ok(id)) = (r.as_ref(), cstr(id, "id")) {
+        r.client.started(id);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn kvpool_router_finished(r: *mut kvpool_router_t, id: *const c_char, outcome: c_int) {
-    let _ = (r, id, outcome);
-    todo!("package E")
+    let outcome = match outcome {
+        1 => Outcome::Failed,
+        2 => Outcome::Cancelled,
+        _ => Outcome::Completed,
+    };
+    if let (Some(r), Ok(id)) = (r.as_ref(), cstr(id, "id")) {
+        r.client.finished(id, outcome);
+    }
 }
 
 // ---- helpers -----------------------------------------------------------
@@ -494,11 +954,22 @@ pub unsafe extern "C" fn kvpool_shard_range(total: u32, ranks: u32, rank: u32, s
 /// Engine part of the C ABI.
 #[cfg(feature = "cuda")]
 pub mod engine {
+    use std::collections::VecDeque;
+
+    use kvpool_cuda::{
+        CudaError, EngineConfig, GroupLayout, JobId, JobResult, KvLayout, LoadRequest, Priority, ScatterRequest, StageRequest, StagingId, StoreRequest,
+        TensorLayout, TpRank, TransferEngine, ZeroCopy,
+    };
+    use kvpool_core::PoolEpoch;
+    use parking_lot::Mutex;
+
     use super::*;
 
     /// Opaque.
     pub struct kvpool_engine_t {
-        _private: (),
+        engine: TransferEngine,
+        /// Results polled from the engine that did not fit the caller's buffer.
+        backlog: Mutex<VecDeque<JobResult>>,
     }
 
     #[repr(C)]
@@ -558,6 +1029,83 @@ pub mod engine {
         pub elapsed_us: u64,
     }
 
+    pub(crate) fn cuda_status(e: &CudaError) -> kvpool_status_t {
+        match e {
+            CudaError::InvalidArgument(_) => KVPOOL_INVALID_ARGUMENT,
+            CudaError::EpochChanged { .. } => KVPOOL_EPOCH_CHANGED,
+            CudaError::StagingExhausted => KVPOOL_STAGING_EXHAUSTED,
+            CudaError::Cuda { .. } => KVPOOL_CUDA_ERROR,
+            CudaError::Unsupported(_) => KVPOOL_UNSUPPORTED,
+            CudaError::ShutDown => KVPOOL_CLOSED,
+        }
+    }
+
+    fn cuda_fail(e: &CudaError) -> kvpool_status_t {
+        fail(cuda_status(e), e.to_string())
+    }
+
+    unsafe fn layout_of(p: *const kvpool_kv_layout_t) -> Result<KvLayout, String> {
+        let l = p.as_ref().ok_or("layout is NULL")?;
+        let mut groups = Vec::with_capacity(l.n_groups);
+        for g in slice(l.groups, l.n_groups) {
+            let replication = match g.replication {
+                0 => Replication::Replicated { ranks: g.ranks },
+                1 => Replication::PerRank { ranks: g.ranks },
+                r => return Err(format!("group {}: unknown replication {r}", g.group_id)),
+            };
+            let tensors = slice(g.tensors, g.n_tensors)
+                .iter()
+                .map(|t| TensorLayout {
+                    base_ptr: t.base_ptr,
+                    num_blocks: t.num_blocks,
+                    block_stride_bytes: t.block_stride_bytes,
+                    page_bytes: t.page_bytes,
+                    page_offset: t.page_offset,
+                })
+                .collect();
+            groups.push(GroupLayout { group_id: g.group_id, blocks_per_slot: g.blocks_per_slot, replication, tensors });
+        }
+        Ok(KvLayout { device: l.device, groups })
+    }
+
+    unsafe fn engine_config(device: i32, c: *const kvpool_engine_config_t) -> Result<EngineConfig, String> {
+        let mut cfg = EngineConfig { device, ..EngineConfig::default() };
+        let Some(c) = c.as_ref() else { return Ok(cfg) };
+        cfg.tp = TpRank { rank: c.rank, ranks: c.ranks.max(1) };
+        if c.staging_bytes != 0 {
+            cfg.staging_bytes = c.staging_bytes;
+        }
+        if c.chunk_bytes != 0 {
+            cfg.chunk_bytes = c.chunk_bytes;
+        }
+        if c.copy_threads != 0 {
+            cfg.copy_threads = c.copy_threads;
+        }
+        cfg.numa = match c.numa {
+            n if n < 0 => None,
+            n => Some(u16::try_from(n).map_err(|_| format!("numa {n} out of range"))?),
+        };
+        if c.gpu_staging_bytes != 0 {
+            cfg.gpu_staging_bytes = c.gpu_staging_bytes;
+        }
+        cfg.zero_copy = match c.zero_copy {
+            0 => ZeroCopy::Auto,
+            1 => ZeroCopy::Off,
+            2 => ZeroCopy::Force,
+            z => return Err(format!("unknown zero_copy mode {z}")),
+        };
+        Ok(cfg)
+    }
+
+    fn result_of(r: &JobResult) -> kvpool_job_result_t {
+        kvpool_job_result_t {
+            job: r.job.0,
+            status: r.status.as_ref().map_or_else(cuda_status, |_| KVPOOL_OK),
+            bytes: r.bytes,
+            elapsed_us: r.elapsed_us,
+        }
+    }
+
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_new(
         worker: *const kvpool_session_t,
@@ -565,26 +1113,67 @@ pub mod engine {
         cfg: *const kvpool_engine_config_t,
         out: *mut *mut kvpool_engine_t,
     ) -> kvpool_status_t {
-        let _ = (worker, layout, cfg, out);
-        todo!("package E")
+        let (Some(worker), false) = (worker.as_ref(), out.is_null()) else {
+            return fail(KVPOOL_INVALID_ARGUMENT, "worker and out must not be NULL");
+        };
+        *out = std::ptr::null_mut();
+        let Some(pool) = worker.session.pool() else {
+            return fail(KVPOOL_DETACHED, "the worker session has no pool (not connected yet, or not a worker)");
+        };
+        let layout = match layout_of(layout) {
+            Ok(l) => l,
+            Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, e),
+        };
+        let cfg = match engine_config(layout.device, cfg) {
+            Ok(c) => c,
+            Err(e) => return fail(KVPOOL_INVALID_ARGUMENT, e),
+        };
+        match TransferEngine::new(pool.view(), layout, cfg) {
+            Ok(engine) => {
+                *out = Box::into_raw(Box::new(kvpool_engine_t { engine, backlog: Mutex::new(VecDeque::new()) }));
+                KVPOOL_OK
+            }
+            Err(e) => cuda_fail(&e),
+        }
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_free(e: *mut kvpool_engine_t) {
-        let _ = e;
-        todo!("package E")
+        if !e.is_null() {
+            let e = Box::from_raw(e);
+            e.engine.shutdown();
+        }
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_epoch(e: *const kvpool_engine_t) -> u64 {
-        let _ = e;
-        todo!("package E")
+        e.as_ref().map_or(0, |e| e.engine.epoch().0)
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_remap(e: *mut kvpool_engine_t, worker: *const kvpool_session_t) -> kvpool_status_t {
-        let _ = (e, worker);
-        todo!("package E")
+        let (Some(e), Some(worker)) = (e.as_ref(), worker.as_ref()) else {
+            return fail(KVPOOL_INVALID_ARGUMENT, "engine and worker must not be NULL");
+        };
+        let Some(pool) = worker.session.pool() else {
+            return fail(KVPOOL_DETACHED, "the worker session has no pool");
+        };
+        match e.engine.remap(pool.view()) {
+            Ok(()) => KVPOOL_OK,
+            Err(err) => cuda_fail(&err),
+        }
+    }
+
+    unsafe fn submit(job: *mut u64, r: Result<JobId, CudaError>) -> kvpool_status_t {
+        match r {
+            Ok(id) => {
+                if !job.is_null() {
+                    *job = id.0;
+                }
+                KVPOOL_OK
+            }
+            Err(e) => cuda_fail(&e),
+        }
     }
 
     #[no_mangle]
@@ -600,8 +1189,16 @@ pub mod engine {
         expedited: c_int,
         job: *mut u64,
     ) -> kvpool_status_t {
-        let _ = (e, group, epoch, slots, n_slots, gpu_blocks, n_blocks, after_stream, expedited, job);
-        todo!("package E")
+        let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
+        let req = LoadRequest {
+            group,
+            epoch: PoolEpoch(epoch),
+            slots: slice(slots, n_slots),
+            gpu_blocks: slice(gpu_blocks, n_blocks),
+            after_stream,
+            priority: if expedited != 0 { Priority::Expedited } else { Priority::Normal },
+        };
+        submit(job, e.engine.load(&req))
     }
 
     #[no_mangle]
@@ -616,8 +1213,9 @@ pub mod engine {
         after_stream: u64,
         job: *mut u64,
     ) -> kvpool_status_t {
-        let _ = (e, group, epoch, gpu_blocks, n_blocks, slots, n_slots, after_stream, job);
-        todo!("package E")
+        let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
+        let req = StoreRequest { group, epoch: PoolEpoch(epoch), gpu_blocks: slice(gpu_blocks, n_blocks), slots: slice(slots, n_slots), after_stream };
+        submit(job, e.engine.store(&req))
     }
 
     #[no_mangle]
@@ -631,8 +1229,25 @@ pub mod engine {
         after_stream: u64,
         out: *mut kvpool_staged_t,
     ) -> kvpool_status_t {
-        let _ = (e, group, epoch, slots, n_slots, total_slots, after_stream, out);
-        todo!("package E")
+        let (Some(e), false) = (e.as_ref(), out.is_null()) else {
+            return fail(KVPOOL_INVALID_ARGUMENT, "engine and out must not be NULL");
+        };
+        let req = StageRequest { group, epoch: PoolEpoch(epoch), slots: slice(slots, n_slots), total_slots, after_stream };
+        match e.engine.stage(&req) {
+            Ok(s) => {
+                *out = kvpool_staged_t {
+                    id: s.id.0,
+                    job: s.job.0,
+                    gather_ptr: s.gather_ptr,
+                    gather_bytes: s.gather_bytes,
+                    shard_offset: s.shard_offset,
+                    shard_bytes: s.shard_bytes,
+                    shard_slots: s.shard_slots,
+                };
+                KVPOOL_OK
+            }
+            Err(err) => cuda_fail(&err),
+        }
     }
 
     #[no_mangle]
@@ -648,20 +1263,40 @@ pub mod engine {
         release_staging: u64,
         job: *mut u64,
     ) -> kvpool_status_t {
-        let _ = (e, group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, n_blocks, after_stream, release_staging, job);
-        todo!("package E")
+        let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
+        let req = ScatterRequest {
+            group,
+            gathered_ptr,
+            gathered_bytes,
+            total_slots,
+            gpu_blocks: slice(gpu_blocks, n_blocks),
+            after_stream,
+            release: (release_staging != 0).then_some(StagingId(release_staging)),
+        };
+        submit(job, e.engine.scatter(&req))
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_release_staging(e: *mut kvpool_engine_t, staging: u64) {
-        let _ = (e, staging);
-        todo!("package E")
+        if let Some(e) = e.as_ref() {
+            e.engine.release_staging(StagingId(staging));
+        }
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn kvpool_engine_poll(e: *mut kvpool_engine_t, out: *mut kvpool_job_result_t, cap: usize, n: *mut usize) -> kvpool_status_t {
-        let _ = (e, out, cap, n);
-        todo!("package E")
+        let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
+        if n.is_null() || (cap > 0 && out.is_null()) {
+            return fail(KVPOOL_INVALID_ARGUMENT, "out and n must not be NULL");
+        }
+        let mut backlog = e.backlog.lock();
+        backlog.extend(e.engine.poll());
+        let k = cap.min(backlog.len());
+        for (i, r) in backlog.drain(..k).enumerate() {
+            *out.add(i) = result_of(&r);
+        }
+        *n = k;
+        KVPOOL_OK
     }
 
     #[no_mangle]
@@ -674,11 +1309,40 @@ pub mod engine {
         cap: usize,
         n: *mut usize,
     ) -> kvpool_status_t {
-        let _ = (e, jobs, n_jobs, timeout_ms, out, cap, n);
-        todo!("package E")
+        let Some(e) = e.as_ref() else { return fail(KVPOOL_INVALID_ARGUMENT, "engine is NULL") };
+        if n.is_null() {
+            return fail(KVPOOL_INVALID_ARGUMENT, "n must not be NULL");
+        }
+        if n_jobs > cap || (n_jobs > 0 && out.is_null()) {
+            *n = n_jobs;
+            return fail(KVPOOL_BUFFER_TOO_SMALL, format!("{n_jobs} jobs need a result buffer of {n_jobs}, have {cap}"));
+        }
+        let ids: Vec<JobId> = slice(jobs, n_jobs).iter().map(|&j| JobId(j)).collect();
+        // Results a previous poll buffered here are not seen by the engine any more.
+        let mut found: Vec<JobResult> = Vec::new();
+        {
+            let mut backlog = e.backlog.lock();
+            backlog.retain(|r| {
+                if ids.contains(&r.job) {
+                    found.push(r.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let rest: Vec<JobId> = ids.iter().copied().filter(|j| !found.iter().any(|r| r.job == *j)).collect();
+        if !rest.is_empty() {
+            let timeout = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms as u64));
+            found.extend(e.engine.wait(&rest, timeout));
+        }
+        for (i, r) in found.iter().enumerate() {
+            *out.add(i) = result_of(r);
+        }
+        *n = found.len();
+        KVPOOL_OK
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,3 +1370,4 @@ mod tests {
         assert_eq!((a, b), (8, 10));
     }
 }
+

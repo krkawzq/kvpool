@@ -1,16 +1,28 @@
 //! Python module `kvpool._native`. The authoritative Python signatures are
 //! `python/kvpool/_native.pyi`; every class and function there has its
-//! counterpart here. Key functions are complete; the rest is package E.
+//! counterpart here, as a thin layer over `kvpool-sdk` and `kvpool-cuda`.
 //!
-//! Every method that may wait releases the GIL (`py.detach`).
+//! Every method that may wait releases the GIL (`py.detach`). Python
+//! fallbacks injected into `RouterClient` are called on the routing thread
+//! with the GIL re-acquired.
 
 #![allow(clippy::too_many_arguments)]
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::PyTypeInfo;
 
 use kvpool_core::key::{self, BlockExtra, BlockKey, Namespace};
+use kvpool_core::{GroupKind, LeaseId, PoolEpoch, QueuedRequest, ReplicaName, Replication, ReservationId, TransferCounters};
+use kvpool_proto::front::Outcome;
+use kvpool_proto::hello::Role;
+use kvpool_proto::WireError;
+use kvpool_sdk::session::{AcquireOptions, BatchItem, BatchResult, QueryOptions};
+use kvpool_sdk::{CallStatus, DecisionSource, PrefixKind, RouteInput, SdkError, SessionConfig, SessionState};
 
 pyo3::create_exception!(_native, KvpoolError, PyException);
 pyo3::create_exception!(_native, SchemaMismatch, KvpoolError);
@@ -19,8 +31,82 @@ pyo3::create_exception!(_native, BadRequest, KvpoolError);
 pyo3::create_exception!(_native, EpochChanged, KvpoolError);
 pyo3::create_exception!(_native, CudaError, KvpoolError);
 
-fn todo<T>() -> PyResult<T> {
-    todo!("package E")
+// Codes shared with the C ABI (`kvpool_status_t`).
+const CODE_EPOCH_CHANGED: u16 = 5;
+const CODE_SCHEMA_MISMATCH: u16 = 6;
+const CODE_VERSION_MISMATCH: u16 = 7;
+const CODE_BAD_REQUEST: u16 = 8;
+const CODE_UNSUPPORTED: u16 = 9;
+const CODE_INTERNAL: u16 = 10;
+const CODE_CLOSED: u16 = 102;
+const CODE_INVALID_ARGUMENT: u16 = 104;
+const CODE_CUDA_ERROR: u16 = 106;
+const CODE_STAGING_EXHAUSTED: u16 = 107;
+
+/// An exception of class `T` with its `code` attribute set.
+fn kv_err<T: PyTypeInfo>(code: u16, msg: impl Into<String>) -> PyErr {
+    let msg = msg.into();
+    Python::attach(|py| {
+        let e = PyErr::new::<T, _>(msg);
+        let _ = e.value(py).setattr("code", code);
+        e
+    })
+}
+
+fn sdk_err(e: SdkError) -> PyErr {
+    let msg = e.to_string();
+    match e {
+        SdkError::Wire(WireError::SchemaMismatch { .. }) => kv_err::<SchemaMismatch>(CODE_SCHEMA_MISMATCH, msg),
+        SdkError::Wire(WireError::VersionMismatch { .. }) => kv_err::<VersionMismatch>(CODE_VERSION_MISMATCH, msg),
+        SdkError::Wire(WireError::EpochChanged { .. }) => kv_err::<EpochChanged>(CODE_EPOCH_CHANGED, msg),
+        SdkError::Wire(WireError::BadRequest { .. }) | SdkError::Config(_) | SdkError::NoCandidates => kv_err::<BadRequest>(CODE_BAD_REQUEST, msg),
+        other => kv_err::<KvpoolError>(other.code() as u16, msg),
+    }
+}
+
+fn bad_request(msg: impl Into<String>) -> PyErr {
+    kv_err::<BadRequest>(CODE_BAD_REQUEST, msg)
+}
+
+fn wire_status(e: &WireError) -> &'static str {
+    match e {
+        WireError::Busy { .. } => "busy",
+        WireError::Overloaded { .. } => "overloaded",
+        WireError::Gone => "gone",
+        WireError::Expired => "expired",
+        WireError::EpochChanged { .. } => "epoch_changed",
+        WireError::SchemaMismatch { .. } | WireError::VersionMismatch { .. } | WireError::BadRequest { .. } => "bad_request",
+        WireError::Unsupported { .. } => "unsupported",
+        WireError::Internal { .. } => "internal",
+    }
+}
+
+fn status_str(s: &CallStatus) -> &'static str {
+    match s {
+        CallStatus::Ok => "ok",
+        CallStatus::Skipped => "skipped",
+        CallStatus::Busy { .. } => "busy",
+        CallStatus::Overloaded { .. } => "overloaded",
+        CallStatus::Timeout => "timeout",
+        CallStatus::Detached => "detached",
+        CallStatus::Closed => "closed",
+        CallStatus::Error(e) => wire_status(e),
+    }
+}
+
+fn duration_ms(ms: f64, what: &str) -> PyResult<Duration> {
+    if !ms.is_finite() || ms < 0.0 {
+        return Err(PyValueError::new_err(format!("{what} must be a non-negative number of milliseconds")));
+    }
+    Ok(Duration::from_secs_f64(ms / 1000.0))
+}
+
+fn opt_duration_ms(ms: Option<f64>, what: &str) -> PyResult<Option<Duration>> {
+    ms.map(|m| duration_ms(m, what)).transpose()
+}
+
+fn parse_keys(b: &[u8]) -> PyResult<Vec<BlockKey>> {
+    key::decode_keys(b).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 fn key_bytes<'py>(py: Python<'py>, keys: &[BlockKey]) -> Bound<'py, PyBytes> {
@@ -47,6 +133,18 @@ fn parse_extras(extras: Vec<(u32, Vec<u8>)>) -> PyResult<Vec<BlockExtra>> {
 
 fn key_err(e: key::KeyError) -> PyErr {
     PyValueError::new_err(e.to_string())
+}
+
+fn replica_name(s: &str) -> PyResult<ReplicaName> {
+    ReplicaName::new(s).map_err(|e| bad_request(e.to_string()))
+}
+
+fn metrics_dict<'py>(py: Python<'py>, m: BTreeMap<String, f64>) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    for (k, v) in m {
+        d.set_item(k, v)?;
+    }
+    Ok(d)
 }
 
 // ---- keys ------------------------------------------------------------------
@@ -131,9 +229,24 @@ fn padded_shard_slots(total: u32, ranks: u32) -> PyResult<u32> {
 
 // ---- schema and records --------------------------------------------------
 
+fn replication_of(name: &str, ranks: u32) -> PyResult<Replication> {
+    match name {
+        "replicated" => Ok(Replication::Replicated { ranks }),
+        "per_rank" => Ok(Replication::PerRank { ranks }),
+        other => Err(PyValueError::new_err(format!("replication must be 'replicated' or 'per_rank', not {other:?}"))),
+    }
+}
+
+fn replication_name(r: Replication) -> &'static str {
+    match r {
+        Replication::Replicated { .. } => "replicated",
+        Replication::PerRank { .. } => "per_rank",
+    }
+}
+
 #[pyclass(module = "kvpool._native", frozen)]
 struct GroupSpec {
-    _inner: kvpool_core::GroupSpec,
+    inner: kvpool_core::GroupSpec,
 }
 
 #[pymethods]
@@ -150,22 +263,144 @@ impl GroupSpec {
         window_tokens: Option<u32>,
         block_tokens: Option<u32>,
     ) -> PyResult<Self> {
-        let _ = (id, kind, bytes_per_block, replication, ranks, cacheable, window_tokens, block_tokens);
-        todo()
+        let kind = match (kind, window_tokens) {
+            ("full", None) => GroupKind::Full,
+            ("state", None) => GroupKind::State,
+            ("sliding", Some(w)) => GroupKind::Sliding { window_tokens: w },
+            ("sliding", None) => return Err(PyValueError::new_err("sliding groups need window_tokens")),
+            ("full" | "state", Some(_)) => return Err(PyValueError::new_err("window_tokens applies to sliding groups only")),
+            (other, _) => return Err(PyValueError::new_err(format!("kind must be 'full', 'sliding' or 'state', not {other:?}"))),
+        };
+        let replication = replication_of(replication, ranks)?;
+        Ok(GroupSpec { inner: kvpool_core::GroupSpec { id, kind, bytes_per_block, replication, cacheable, block_tokens } })
+    }
+
+    #[getter]
+    fn id(&self) -> u32 {
+        self.inner.id
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        match self.inner.kind {
+            GroupKind::Full => "full",
+            GroupKind::Sliding { .. } => "sliding",
+            GroupKind::State => "state",
+        }
+    }
+
+    #[getter]
+    fn window_tokens(&self) -> Option<u32> {
+        match self.inner.kind {
+            GroupKind::Sliding { window_tokens } => Some(window_tokens),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn bytes_per_block(&self) -> u64 {
+        self.inner.bytes_per_block
+    }
+
+    #[getter]
+    fn replication(&self) -> &'static str {
+        replication_name(self.inner.replication)
+    }
+
+    #[getter]
+    fn ranks(&self) -> u32 {
+        self.inner.replication.ranks()
+    }
+
+    #[getter]
+    fn cacheable(&self) -> bool {
+        self.inner.cacheable
+    }
+
+    #[getter]
+    fn block_tokens(&self) -> Option<u32> {
+        self.inner.block_tokens
+    }
+
+    fn __repr__(&self) -> String {
+        format!("GroupSpec({:?})", self.inner)
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<GroupSpec>().is_ok_and(|o| o.get().inner == self.inner)
     }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct Schema {
-    _inner: kvpool_core::Schema,
+    inner: kvpool_core::Schema,
+}
+
+fn schema_err(e: kvpool_core::SchemaError) -> PyErr {
+    match e {
+        kvpool_core::SchemaError::Mismatch(m) => kv_err::<SchemaMismatch>(CODE_SCHEMA_MISMATCH, m),
+        other => bad_request(other.to_string()),
+    }
 }
 
 #[pymethods]
 impl Schema {
     #[new]
     fn new(name: String, fingerprint: u64, block_tokens: u32, min_useful_hit_tokens: u32, groups: Vec<Py<GroupSpec>>) -> PyResult<Self> {
-        let _ = (name, fingerprint, block_tokens, min_useful_hit_tokens, groups);
-        todo()
+        let groups = groups.iter().map(|g| g.get().inner.clone()).collect();
+        let inner = kvpool_core::Schema { name, fingerprint, block_tokens, min_useful_hit_tokens, groups };
+        inner.validate().map_err(schema_err)?;
+        Ok(Schema { inner })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    #[getter]
+    fn fingerprint(&self) -> u64 {
+        self.inner.fingerprint
+    }
+
+    #[getter]
+    fn block_tokens(&self) -> u32 {
+        self.inner.block_tokens
+    }
+
+    #[getter]
+    fn min_useful_hit_tokens(&self) -> u32 {
+        self.inner.min_useful_hit_tokens
+    }
+
+    #[getter]
+    fn groups(&self) -> Vec<GroupSpec> {
+        self.inner.groups.iter().map(|g| GroupSpec { inner: g.clone() }).collect()
+    }
+
+    fn group(&self, id: u32) -> PyResult<GroupSpec> {
+        self.inner.group(id).map(|g| GroupSpec { inner: g.clone() }).ok_or_else(|| bad_request(format!("schema has no group {id}")))
+    }
+
+    fn route_group(&self) -> Option<GroupSpec> {
+        self.inner.route_group().map(|g| GroupSpec { inner: g.clone() })
+    }
+
+    fn group_block_tokens(&self, id: u32) -> PyResult<u32> {
+        self.inner.group_block_tokens(id).map_err(schema_err)
+    }
+
+    fn min_useful_blocks(&self, group: u32) -> PyResult<u32> {
+        self.inner.min_useful_blocks(group).map_err(schema_err)
+    }
+
+    fn check_compatible(&self, other: PyRef<'_, Schema>) -> PyResult<()> {
+        self.inner.check_compatible(&other.inner).map_err(schema_err)
+    }
+
+    #[pyo3(signature = (group, tenant = b"".to_vec(), adapter = None))]
+    fn namespace(&self, group: u32, tenant: Vec<u8>, adapter: Option<Vec<u8>>) -> PyResult<u64> {
+        Ok(self.inner.namespace(group, &tenant, adapter.as_deref()).map_err(schema_err)?.0)
     }
 
     #[pyo3(signature = (group, tokens, tenant = b"".to_vec(), adapter = None, extras = Vec::new()))]
@@ -178,67 +413,489 @@ impl Schema {
         adapter: Option<Vec<u8>>,
         extras: Vec<(u32, Vec<u8>)>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let _ = (py, group, tokens, tenant, adapter, extras);
-        todo()
+        let extras = parse_extras(extras)?;
+        let schema = &self.inner;
+        let keys = py.detach(|| kvpool_sdk::keys::request_keys(schema, group, &tenant, adapter.as_deref(), &tokens, &extras)).map_err(schema_err)?;
+        Ok(key_bytes(py, &keys))
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[staticmethod]
+    fn from_json(s: &str) -> PyResult<Schema> {
+        let inner: kvpool_core::Schema = serde_json::from_str(s).map_err(|e| bad_request(format!("schema JSON: {e}")))?;
+        inner.validate().map_err(schema_err)?;
+        Ok(Schema { inner })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Schema(name={:?}, fingerprint={:#x}, groups={})", self.inner.name, self.inner.fingerprint, self.inner.groups.len())
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other.cast::<Schema>().is_ok_and(|o| o.get().inner == self.inner)
     }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct ReplicaSpec {
-    _inner: kvpool_core::ReplicaSpec,
+    inner: kvpool_core::ReplicaSpec,
+}
+
+#[pymethods]
+impl ReplicaSpec {
+    #[new]
+    #[pyo3(signature = (name, node, schema_fp, gpu_capacity_blocks, attrs = None))]
+    fn new(name: &str, node: String, schema_fp: u64, gpu_capacity_blocks: u64, attrs: Option<BTreeMap<String, String>>) -> PyResult<Self> {
+        Ok(ReplicaSpec { inner: kvpool_core::ReplicaSpec { name: replica_name(name)?, node, schema_fp, gpu_capacity_blocks, attrs: attrs.unwrap_or_default() } })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        self.inner.name.as_str()
+    }
+
+    #[getter]
+    fn node(&self) -> &str {
+        &self.inner.node
+    }
+
+    #[getter]
+    fn attrs(&self) -> BTreeMap<String, String> {
+        self.inner.attrs.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ReplicaSpec(name={:?}, node={:?})", self.inner.name.as_str(), self.inner.node)
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct LoadReport {
-    _inner: kvpool_core::LoadReport,
+    inner: kvpool_core::LoadReport,
+}
+
+#[pymethods]
+impl LoadReport {
+    #[new]
+    #[pyo3(signature = (
+        replica, seq, *, waiting = Vec::new(), prefilling = Vec::new(), decoding = 0, decoding_kv_tokens = 0, kv_usage = 0.0,
+        step_tokens = 0, step_ms = 0.0, step_prefill_tokens = 0, h2d_bytes = 0, h2d_busy_us = 0, d2h_bytes = 0, d2h_busy_us = 0
+    ))]
+    fn new(
+        replica: &str,
+        seq: u64,
+        waiting: Vec<(String, u32, u32)>,
+        prefilling: Vec<(String, u32, u32)>,
+        decoding: u32,
+        decoding_kv_tokens: u64,
+        kv_usage: f32,
+        step_tokens: u32,
+        step_ms: f32,
+        step_prefill_tokens: u32,
+        h2d_bytes: u64,
+        h2d_busy_us: u64,
+        d2h_bytes: u64,
+        d2h_busy_us: u64,
+    ) -> PyResult<Self> {
+        let queue = |v: Vec<(String, u32, u32)>| v.into_iter().map(|(id, p, c)| QueuedRequest(id, p, c)).collect();
+        Ok(LoadReport {
+            inner: kvpool_core::LoadReport {
+                replica: replica_name(replica)?,
+                seq,
+                at_ms: 0,
+                waiting: queue(waiting),
+                prefilling: queue(prefilling),
+                decoding,
+                decoding_kv_tokens,
+                kv_usage,
+                step_tokens,
+                step_ms,
+                step_prefill_tokens,
+                transfer: TransferCounters { h2d_bytes, h2d_busy_us, d2h_bytes, d2h_busy_us, ..TransferCounters::default() },
+            },
+        })
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct GpuEvent {
-    _inner: kvpool_core::GpuEvent,
+    inner: kvpool_core::GpuEvent,
+}
+
+#[pymethods]
+impl GpuEvent {
+    #[staticmethod]
+    fn stored(group: u32, parent: Vec<u8>, keys: Vec<u8>) -> PyResult<GpuEvent> {
+        Ok(GpuEvent { inner: kvpool_core::GpuEvent::Stored { group, parent: parse_parent(&parent)?, keys: parse_keys(&keys)?.into() } })
+    }
+
+    #[staticmethod]
+    fn removed(group: u32, keys: Vec<u8>) -> PyResult<GpuEvent> {
+        Ok(GpuEvent { inner: kvpool_core::GpuEvent::Removed { group, keys: parse_keys(&keys)?.into() } })
+    }
+
+    #[staticmethod]
+    fn cleared() -> GpuEvent {
+        GpuEvent { inner: kvpool_core::GpuEvent::Cleared }
+    }
+
+    /// The complete resident key set of `group` (answer to
+    /// `gpu_resync_requested` and after registration).
+    #[staticmethod]
+    fn snapshot(group: u32, keys: Vec<u8>) -> PyResult<GpuEvent> {
+        Ok(GpuEvent { inner: kvpool_core::GpuEvent::Snapshot { group, keys: parse_keys(&keys)?.into() } })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("GpuEvent({:?})", self.inner)
+    }
 }
 
 // ---- cache session ---------------------------------------------------------
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct Prefix {
-    _inner: kvpool_sdk::Prefix,
+    inner: kvpool_sdk::Prefix,
+}
+
+#[pymethods]
+impl Prefix {
+    #[getter]
+    fn ready(&self) -> u32 {
+        self.inner.ready
+    }
+
+    #[getter]
+    fn pending(&self) -> u32 {
+        self.inner.pending
+    }
+
+    #[getter]
+    fn eta_ms(&self) -> u32 {
+        self.inner.eta_ms
+    }
+
+    #[getter]
+    fn tiers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let t = self.inner.tiers;
+        let d = PyDict::new(py);
+        d.set_item("gpu", t.gpu)?;
+        d.set_item("host", t.host)?;
+        d.set_item("disk", t.disk)?;
+        d.set_item("remote", t.remote)?;
+        Ok(d)
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        status_str(&self.inner.status)
+    }
+
+    #[getter]
+    fn state(&self) -> &'static str {
+        match self.inner.kind() {
+            PrefixKind::Ready => "ready",
+            PrefixKind::Pending => "pending",
+            PrefixKind::Absent => "absent",
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Prefix(ready={}, pending={}, eta_ms={}, status={:?})", self.inner.ready, self.inner.pending, self.inner.eta_ms, self.status())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct LeaseState {
-    _inner: kvpool_sdk::LeaseSnapshot,
+    inner: kvpool_sdk::LeaseSnapshot,
+}
+
+#[pymethods]
+impl LeaseState {
+    #[getter]
+    fn ready(&self) -> u32 {
+        self.inner.ready
+    }
+
+    #[getter]
+    fn pending(&self) -> u32 {
+        self.inner.pending
+    }
+
+    #[getter]
+    fn slots(&self) -> Vec<u32> {
+        self.inner.slots.clone()
+    }
+
+    #[getter]
+    fn expires_in_ms(&self) -> u32 {
+        self.inner.expires_in_ms
+    }
+
+    #[getter]
+    fn lost(&self) -> Option<&'static str> {
+        self.inner.lost.as_ref().map(wire_status)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("LeaseState(ready={}, pending={}, lost={:?})", self.inner.ready, self.inner.pending, self.lost())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct Lease {
-    _inner: kvpool_sdk::Lease,
-    _session: kvpool_sdk::CacheSession,
+    inner: kvpool_sdk::Lease,
+    session: kvpool_sdk::CacheSession,
+}
+
+#[pymethods]
+impl Lease {
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id.0
+    }
+
+    #[getter]
+    fn group(&self) -> u32 {
+        self.inner.group
+    }
+
+    #[getter]
+    fn epoch(&self) -> Option<u64> {
+        self.inner.epoch.map(|e| e.0)
+    }
+
+    #[getter]
+    fn ready(&self) -> u32 {
+        self.inner.ready
+    }
+
+    #[getter]
+    fn pending(&self) -> u32 {
+        self.inner.pending
+    }
+
+    #[getter]
+    fn slots(&self) -> Vec<u32> {
+        self.inner.slots.clone()
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        status_str(&self.inner.status)
+    }
+
+    #[getter]
+    fn state(&self) -> Option<LeaseState> {
+        self.session.lease_state(self.inner.id).map(|inner| LeaseState { inner })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Lease(id={}, ready={}, pending={}, status={:?})", self.inner.id.0, self.inner.ready, self.inner.pending, self.status())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct Reservation {
-    _inner: kvpool_sdk::Reservation,
+    inner: kvpool_sdk::Reservation,
+}
+
+#[pymethods]
+impl Reservation {
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id.0
+    }
+
+    #[getter]
+    fn group(&self) -> u32 {
+        self.inner.group
+    }
+
+    #[getter]
+    fn epoch(&self) -> Option<u64> {
+        self.inner.epoch.map(|e| e.0)
+    }
+
+    #[getter]
+    fn slots(&self) -> Vec<Option<u32>> {
+        self.inner.slots.clone()
+    }
+
+    #[getter]
+    fn status(&self) -> &'static str {
+        status_str(&self.inner.status)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Reservation(id={}, slots={:?}, status={:?})", self.inner.id.0, self.inner.slots, self.status())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct Wakeup {
-    _inner: kvpool_sdk::Wakeup,
+    inner: kvpool_sdk::Wakeup,
+}
+
+#[pymethods]
+impl Wakeup {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        use kvpool_sdk::Wakeup as W;
+        match self.inner {
+            W::LeaseUpdated(_) => "lease_updated",
+            W::LeaseLost(..) => "lease_lost",
+            W::QueryReady(_) => "query_ready",
+            W::ReservationLost(..) => "reservation_lost",
+            W::StateChanged => "state_changed",
+            W::GpuResyncRequested => "gpu_resync_requested",
+        }
+    }
+
+    #[getter]
+    fn id(&self) -> u64 {
+        use kvpool_sdk::Wakeup as W;
+        match &self.inner {
+            W::LeaseUpdated(l) | W::LeaseLost(l, _) => l.0,
+            W::QueryReady(tag) => *tag,
+            W::ReservationLost(r, _) => r.0,
+            W::StateChanged | W::GpuResyncRequested => 0,
+        }
+    }
+
+    #[getter]
+    fn reason(&self) -> Option<&'static str> {
+        use kvpool_sdk::Wakeup as W;
+        match &self.inner {
+            W::LeaseLost(_, e) | W::ReservationLost(_, e) => Some(wire_status(e)),
+            _ => None,
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Wakeup(kind={:?}, id={})", self.kind(), self.id())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct PoolHandle {
-    _inner: kvpool_sdk::PoolHandle,
+    inner: kvpool_sdk::PoolHandle,
+}
+
+#[pymethods]
+impl PoolHandle {
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch().0
+    }
+
+    fn slot_addr(&self, group: u32, slot: u32) -> PyResult<u64> {
+        self.inner.slot_addr(group, slot).ok_or_else(|| bad_request(format!("no slot {slot} for group {group} in this pool")))
+    }
+
+    fn classes<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let view = self.inner.view();
+        let mut out = Vec::with_capacity(view.classes.len());
+        for c in &view.classes {
+            let d = PyDict::new(py);
+            d.set_item("id", c.id.0)?;
+            d.set_item("slot_bytes", c.slot_bytes)?;
+            d.set_item("data_bytes", c.data_bytes)?;
+            d.set_item("nslots", c.nslots)?;
+            d.set_item("groups", c.groups.clone())?;
+            let mut segs = Vec::with_capacity(c.segments.len());
+            for s in &c.segments {
+                let sd = PyDict::new(py);
+                sd.set_item("numa", s.numa)?;
+                sd.set_item("first_slot", s.first_slot)?;
+                sd.set_item("nslots", s.nslots)?;
+                sd.set_item("base_ptr", s.base_ptr)?;
+                sd.set_item("len", s.len)?;
+                segs.push(sd);
+            }
+            d.set_item("segments", segs)?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PoolHandle(epoch={})", self.inner.epoch().0)
+    }
+}
+
+fn batch_result(py: Python<'_>, session: &kvpool_sdk::CacheSession, r: BatchResult) -> PyResult<Py<PyAny>> {
+    Ok(match r {
+        BatchResult::Prefix(inner) => Py::new(py, Prefix { inner })?.into_any(),
+        BatchResult::Lease(inner) => Py::new(py, Lease { inner, session: session.clone() })?.into_any(),
+        BatchResult::Reservation(inner) => Py::new(py, Reservation { inner })?.into_any(),
+    })
 }
 
 #[pyclass(module = "kvpool._native")]
 struct SessionBatch {
-    _session: kvpool_sdk::CacheSession,
+    session: kvpool_sdk::CacheSession,
+    items: Vec<BatchItem>,
+}
+
+#[pymethods]
+impl SessionBatch {
+    #[pyo3(signature = (group, keys, *, prefetch = true, notify = 0))]
+    fn query(&mut self, group: u32, keys: Vec<u8>, prefetch: bool, notify: u64) -> PyResult<usize> {
+        self.items.push(BatchItem::Query { group, keys: parse_keys(&keys)?, opts: QueryOptions { prefetch, notify, deadline: None } });
+        Ok(self.items.len() - 1)
+    }
+
+    #[pyo3(signature = (group, keys, ttl_ms = None, *, notify = true))]
+    fn acquire(&mut self, group: u32, keys: Vec<u8>, ttl_ms: Option<u32>, notify: bool) -> PyResult<usize> {
+        let ttl = ttl_ms.map(|t| Duration::from_millis(t as u64));
+        self.items.push(BatchItem::Acquire { group, keys: parse_keys(&keys)?, opts: AcquireOptions { ttl, notify, deadline: None } });
+        Ok(self.items.len() - 1)
+    }
+
+    #[pyo3(signature = (group, keys, parents, ttl_ms = None))]
+    fn reserve(&mut self, group: u32, keys: Vec<u8>, parents: Vec<u8>, ttl_ms: Option<u32>) -> PyResult<usize> {
+        let ttl = ttl_ms.map(|t| Duration::from_millis(t as u64));
+        self.items.push(BatchItem::Reserve { group, keys: parse_keys(&keys)?, parents: parse_keys(&parents)?, ttl });
+        Ok(self.items.len() - 1)
+    }
+
+    #[pyo3(signature = (deadline_ms = None))]
+    fn send(&mut self, py: Python<'_>, deadline_ms: Option<f64>) -> PyResult<Vec<Py<PyAny>>> {
+        let deadline = opt_duration_ms(deadline_ms, "deadline_ms")?;
+        let items = std::mem::take(&mut self.items);
+        let session = self.session.clone();
+        let results = py.detach(|| {
+            let mut b = session.batch();
+            for it in items {
+                b.push(it);
+            }
+            b.send(deadline)
+        });
+        results.into_iter().map(|r| batch_result(py, &self.session, r)).collect()
+    }
+}
+
+fn lease_id(obj: &Bound<'_, PyAny>) -> PyResult<LeaseId> {
+    if let Ok(l) = obj.cast::<Lease>() {
+        return Ok(l.get().inner.id);
+    }
+    obj.extract::<u64>().map(LeaseId).map_err(|_| PyValueError::new_err("expected a Lease or a lease id"))
+}
+
+fn reservation_id(obj: &Bound<'_, PyAny>) -> PyResult<ReservationId> {
+    if let Ok(r) = obj.cast::<Reservation>() {
+        return Ok(r.get().inner.id);
+    }
+    obj.extract::<u64>().map(ReservationId).map_err(|_| PyValueError::new_err("expected a Reservation or a reservation id"))
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct CacheSession {
-    _inner: kvpool_sdk::CacheSession,
+    inner: kvpool_sdk::CacheSession,
 }
 
 #[pymethods]
@@ -265,74 +922,150 @@ impl CacheSession {
         want_pool: Option<bool>,
         populate: bool,
     ) -> PyResult<Self> {
-        let _ = (
-            py,
-            socket,
-            schema,
-            role,
-            client_name,
-            numa,
-            default_deadline_ms,
-            connect_timeout_ms,
-            reconnect_max_ms,
-            lease_ttl_ms,
-            reservation_ttl_ms,
-            replica,
-            want_pool,
-            populate,
-        );
-        todo()
+        let role = match role {
+            "scheduler" => Role::Scheduler,
+            "worker" => Role::Worker,
+            other => return Err(PyValueError::new_err(format!("role must be 'scheduler' or 'worker', not {other:?}"))),
+        };
+        let mut cfg = SessionConfig::new(socket, schema.get().inner.clone(), role, client_name);
+        cfg.numa = numa;
+        cfg.default_deadline = duration_ms(default_deadline_ms, "default_deadline_ms")?;
+        cfg.connect_timeout = duration_ms(connect_timeout_ms, "connect_timeout_ms")?;
+        cfg.reconnect_backoff_max = duration_ms(reconnect_max_ms, "reconnect_max_ms")?;
+        cfg.lease_ttl = Duration::from_millis(lease_ttl_ms as u64);
+        cfg.reservation_ttl = Duration::from_millis(reservation_ttl_ms as u64);
+        cfg.replica = replica.map(|r| r.get().inner.clone());
+        cfg.want_pool = want_pool.unwrap_or(role == Role::Worker);
+        cfg.populate = populate;
+        let inner = py.detach(|| kvpool_sdk::CacheSession::connect(cfg)).map_err(sdk_err)?;
+        Ok(CacheSession { inner })
+    }
+
+    #[getter]
+    fn state(&self) -> &'static str {
+        match self.inner.state() {
+            SessionState::Connecting => "connecting",
+            SessionState::Connected { .. } => "connected",
+            SessionState::Detached => "detached",
+            SessionState::Closed => "closed",
+        }
+    }
+
+    #[getter]
+    fn epoch(&self) -> Option<u64> {
+        self.inner.epoch().map(|e| e.0)
+    }
+
+    #[getter]
+    fn schema(&self) -> Schema {
+        Schema { inner: self.inner.schema().clone() }
+    }
+
+    #[getter]
+    fn wakeup_fd(&self) -> i32 {
+        self.inner.wakeup_fd()
     }
 
     #[pyo3(signature = (group, keys, *, prefetch = true, notify = 0, deadline_ms = None))]
     fn query(&self, py: Python<'_>, group: u32, keys: Vec<u8>, prefetch: bool, notify: u64, deadline_ms: Option<f64>) -> PyResult<Prefix> {
-        let _ = (py, group, keys, prefetch, notify, deadline_ms);
-        todo()
+        let keys = parse_keys(&keys)?;
+        let opts = QueryOptions { prefetch, notify, deadline: opt_duration_ms(deadline_ms, "deadline_ms")? };
+        let inner = py.detach(|| self.inner.query(group, &keys, &opts));
+        Ok(Prefix { inner })
     }
 
     #[pyo3(signature = (group, keys, ttl_ms = None, *, notify = true, deadline_ms = None))]
     fn acquire(&self, py: Python<'_>, group: u32, keys: Vec<u8>, ttl_ms: Option<u32>, notify: bool, deadline_ms: Option<f64>) -> PyResult<Lease> {
-        let _ = (py, group, keys, ttl_ms, notify, deadline_ms);
-        todo()
+        let keys = parse_keys(&keys)?;
+        let opts = AcquireOptions { ttl: ttl_ms.map(|t| Duration::from_millis(t as u64)), notify, deadline: opt_duration_ms(deadline_ms, "deadline_ms")? };
+        let inner = py.detach(|| self.inner.acquire(group, &keys, &opts));
+        Ok(Lease { inner, session: self.inner.clone() })
+    }
+
+    fn lease_state(&self, lease: &Bound<'_, PyAny>) -> PyResult<Option<LeaseState>> {
+        Ok(self.inner.lease_state(lease_id(lease)?).map(|inner| LeaseState { inner }))
+    }
+
+    fn extend(&self, lease: &Bound<'_, PyAny>, ttl_ms: u32) -> PyResult<()> {
+        self.inner.extend(lease_id(lease)?, Duration::from_millis(ttl_ms as u64));
+        Ok(())
     }
 
     #[pyo3(signature = (lease, start = 0))]
     fn release(&self, lease: &Bound<'_, PyAny>, start: u32) -> PyResult<()> {
-        let _ = (lease, start);
-        todo()
+        self.inner.release(lease_id(lease)?, start);
+        Ok(())
     }
 
     #[pyo3(signature = (group, keys, parents, ttl_ms = None, *, deadline_ms = None))]
     fn reserve(&self, py: Python<'_>, group: u32, keys: Vec<u8>, parents: Vec<u8>, ttl_ms: Option<u32>, deadline_ms: Option<f64>) -> PyResult<Reservation> {
-        let _ = (py, group, keys, parents, ttl_ms, deadline_ms);
-        todo()
+        let keys = parse_keys(&keys)?;
+        let parents = parse_keys(&parents)?;
+        let ttl = ttl_ms.map(|t| Duration::from_millis(t as u64));
+        let deadline = opt_duration_ms(deadline_ms, "deadline_ms")?;
+        let inner = py.detach(|| self.inner.reserve(group, &keys, &parents, ttl, deadline));
+        Ok(Reservation { inner })
     }
 
     #[pyo3(signature = (reservation, ok = true, failed = Vec::new()))]
     fn commit(&self, reservation: &Bound<'_, PyAny>, ok: bool, failed: Vec<u32>) -> PyResult<()> {
-        let _ = (reservation, ok, failed);
-        todo()
+        self.inner.commit(reservation_id(reservation)?, ok, &failed);
+        Ok(())
+    }
+
+    fn touch(&self, group: u32, keys: Vec<u8>) -> PyResult<()> {
+        self.inner.touch(group, &parse_keys(&keys)?);
+        Ok(())
+    }
+
+    fn pin_prefix(&self, group: u32, keys: Vec<u8>, ttl_ms: u32) -> PyResult<()> {
+        self.inner.pin_prefix(group, &parse_keys(&keys)?, Duration::from_millis(ttl_ms as u64));
+        Ok(())
+    }
+
+    #[pyo3(signature = (load = None, gpu_events = Vec::new()))]
+    fn report(&self, load: Option<Py<LoadReport>>, gpu_events: Vec<Py<GpuEvent>>) -> PyResult<()> {
+        let load = load.map(|l| l.get().inner.clone());
+        let events = gpu_events.iter().map(|e| e.get().inner.clone()).collect();
+        self.inner.report(load, events);
+        Ok(())
     }
 
     fn flush(&self) -> PyResult<()> {
-        todo()
+        self.inner.flush().map_err(sdk_err)
     }
 
-    #[getter]
-    fn wakeup_fd(&self) -> PyResult<i32> {
-        todo()
+    fn batch(&self) -> SessionBatch {
+        SessionBatch { session: self.inner.clone(), items: Vec::new() }
     }
 
-    fn drain_wakeups(&self) -> PyResult<Vec<Wakeup>> {
-        todo()
+    fn drain_wakeups(&self) -> Vec<Wakeup> {
+        self.inner.drain_wakeups().into_iter().map(|inner| Wakeup { inner }).collect()
     }
 
-    fn pool(&self) -> PyResult<Option<PoolHandle>> {
-        todo()
+    fn pool(&self) -> Option<PoolHandle> {
+        self.inner.pool().map(|inner| PoolHandle { inner })
     }
 
-    fn close(&self) -> PyResult<()> {
-        todo()
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        metrics_dict(py, self.inner.metrics())
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.close());
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exc))]
+    fn __exit__(&self, py: Python<'_>, _exc: &Bound<'_, PyTuple>) {
+        self.close(py);
+    }
+
+    fn __repr__(&self) -> String {
+        format!("CacheSession(state={:?}, epoch={:?})", self.state(), self.epoch())
     }
 }
 
@@ -340,25 +1073,229 @@ impl CacheSession {
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct RouteRequest {
-    _inner: kvpool_sdk::RouteRequest,
+    inner: kvpool_sdk::RouteRequest,
+}
+
+#[pymethods]
+impl RouteRequest {
+    #[new]
+    #[pyo3(signature = (
+        id, schema, *, tokens = None, keys = None, group = None, tenant = b"".to_vec(), adapter = None, extra_block_hashes = Vec::new(),
+        cacheable = true, candidates = Vec::new(), prompt_tokens = None, session = None
+    ))]
+    fn new(
+        id: String,
+        schema: String,
+        tokens: Option<Vec<u32>>,
+        keys: Option<Vec<u8>>,
+        group: Option<u32>,
+        tenant: Vec<u8>,
+        adapter: Option<Vec<u8>>,
+        extra_block_hashes: Vec<(u32, Vec<u8>)>,
+        cacheable: bool,
+        candidates: Vec<String>,
+        prompt_tokens: Option<u32>,
+        session: Option<String>,
+    ) -> PyResult<Self> {
+        let (input, default_prompt) = match (tokens, keys, group) {
+            (Some(t), None, None) => {
+                let n = t.len() as u32;
+                (RouteInput::Tokens(t), n)
+            }
+            (None, Some(k), Some(group)) => (RouteInput::Keys { group, keys: parse_keys(&k)? }, 0),
+            (None, Some(_), None) => return Err(PyValueError::new_err("keys need their group")),
+            (Some(_), None, Some(_)) => return Err(PyValueError::new_err("group applies to keys input only")),
+            _ => return Err(PyValueError::new_err("give exactly one of tokens and keys")),
+        };
+        let candidates = candidates.iter().map(|c| replica_name(c)).collect::<PyResult<Vec<_>>>()?;
+        Ok(RouteRequest {
+            inner: kvpool_sdk::RouteRequest {
+                id,
+                schema,
+                tenant,
+                adapter,
+                input,
+                prompt_tokens: prompt_tokens.unwrap_or(default_prompt),
+                extra_block_hashes: parse_extras(extra_block_hashes)?,
+                cacheable,
+                candidates,
+                session,
+            },
+        })
+    }
+
+    #[getter]
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    #[getter]
+    fn candidates(&self) -> Vec<String> {
+        self.inner.candidates.iter().map(|c| c.to_string()).collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RouteRequest(id={:?}, schema={:?})", self.inner.id, self.inner.schema)
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct RouteDecision {
-    _inner: kvpool_sdk::RouteDecision,
+    inner: kvpool_sdk::RouteDecision,
+}
+
+#[pymethods]
+impl RouteDecision {
+    #[getter]
+    fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    #[getter]
+    fn replica(&self) -> &str {
+        self.inner.replica.as_str()
+    }
+
+    #[getter]
+    fn node(&self) -> Option<&str> {
+        self.inner.node.as_deref()
+    }
+
+    #[getter]
+    fn attrs(&self) -> BTreeMap<String, String> {
+        self.inner.attrs.clone()
+    }
+
+    #[getter]
+    fn cached<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let c = self.inner.cached;
+        let d = PyDict::new(py);
+        d.set_item("gpu", c.gpu)?;
+        d.set_item("host", c.host)?;
+        d.set_item("disk", c.disk)?;
+        d.set_item("remote", c.remote)?;
+        Ok(d)
+    }
+
+    #[getter]
+    fn cached_tokens(&self) -> u32 {
+        self.inner.cached.total()
+    }
+
+    #[getter]
+    fn held_ms(&self) -> u32 {
+        self.inner.held_ms
+    }
+
+    #[getter]
+    fn est_ttft_ms(&self) -> Option<f32> {
+        self.inner.est_ttft_ms
+    }
+
+    #[getter]
+    fn keys<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyBytes>> {
+        self.inner.keys.as_deref().map(|k| key_bytes(py, k))
+    }
+
+    #[getter]
+    fn source(&self) -> &'static str {
+        match self.inner.source {
+            DecisionSource::Router { .. } => "router",
+            DecisionSource::Fallback(_) => "fallback",
+        }
+    }
+
+    #[getter]
+    fn fallback_reason(&self) -> Option<&'static str> {
+        match &self.inner.source {
+            DecisionSource::Router { .. } => None,
+            DecisionSource::Fallback(r) => Some(r.label()),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("RouteDecision(id={:?}, replica={:?}, source={:?})", self.inner.id, self.inner.replica.as_str(), self.source())
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct LeastInflight {}
 
+#[pymethods]
+impl LeastInflight {
+    #[new]
+    fn new() -> Self {
+        LeastInflight {}
+    }
+}
+
 #[pyclass(module = "kvpool._native", frozen)]
 struct Random {
-    _seed: Option<u64>,
+    seed: Option<u64>,
+}
+
+#[pymethods]
+impl Random {
+    #[new]
+    #[pyo3(signature = (seed = None))]
+    fn new(seed: Option<u64>) -> Self {
+        Random { seed }
+    }
+}
+
+fn clock_seed() -> u64 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (t.as_nanos() as u64) ^ ((std::process::id() as u64) << 32)
+}
+
+/// A Python object implementing `kvpool.Fallback`.
+struct PyFallback {
+    obj: Py<PyAny>,
+}
+
+impl kvpool_sdk::Fallback for PyFallback {
+    fn pick(&self, req: &kvpool_sdk::RouteRequest, candidates: &[ReplicaName]) -> Option<ReplicaName> {
+        Python::attach(|py| {
+            let names: Vec<&str> = candidates.iter().map(ReplicaName::as_str).collect();
+            let call = Py::new(py, RouteRequest { inner: req.clone() }).and_then(|r| self.obj.call_method1(py, "pick", (r, names)));
+            match call {
+                Ok(v) if v.is_none(py) => None,
+                Ok(v) => match v.extract::<String>(py).ok().and_then(|s| ReplicaName::new(s).ok()) {
+                    Some(name) => Some(name),
+                    None => {
+                        PyValueError::new_err("Fallback.pick returned neither None nor a replica name").write_unraisable(py, Some(self.obj.bind(py)));
+                        candidates.first().cloned()
+                    }
+                },
+                Err(e) => {
+                    // A failing policy must not fail the request.
+                    e.write_unraisable(py, Some(self.obj.bind(py)));
+                    candidates.first().cloned()
+                }
+            }
+        })
+    }
+
+    fn started(&self, id: &str, replica: &ReplicaName) {
+        Python::attach(|py| {
+            if let Err(e) = self.obj.call_method1(py, "started", (id, replica.as_str())) {
+                e.write_unraisable(py, Some(self.obj.bind(py)));
+            }
+        })
+    }
+
+    fn finished(&self, id: &str) {
+        Python::attach(|py| {
+            if let Err(e) = self.obj.call_method1(py, "finished", (id,)) {
+                e.write_unraisable(py, Some(self.obj.bind(py)));
+            }
+        })
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct RouterClient {
-    _inner: kvpool_sdk::RouterClient,
+    inner: kvpool_sdk::RouterClient,
 }
 
 #[pymethods]
@@ -366,6 +1303,7 @@ impl RouterClient {
     #[new]
     #[pyo3(signature = (endpoints, *, timeout_ms = 50.0, failover_after = 2, client_name = String::new(), schemas = Vec::new(), fallback = None))]
     fn new(
+        py: Python<'_>,
         endpoints: Vec<String>,
         timeout_ms: f64,
         failover_after: u32,
@@ -373,47 +1311,171 @@ impl RouterClient {
         schemas: Vec<Py<Schema>>,
         fallback: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
-        let _ = (endpoints, timeout_ms, failover_after, client_name, schemas, fallback);
-        todo()
+        let endpoints = endpoints.iter().map(|e| e.parse::<kvpool_sdk::Endpoint>()).collect::<Result<Vec<_>, _>>().map_err(sdk_err)?;
+        let mut cfg = kvpool_sdk::RouterConfig::new(endpoints, client_name);
+        cfg.timeout = duration_ms(timeout_ms, "timeout_ms")?;
+        cfg.failover_after = failover_after;
+        cfg.schemas = schemas.iter().map(|s| s.get().inner.clone()).collect();
+        let fallback: Box<dyn kvpool_sdk::Fallback> = match fallback {
+            None => Box::new(kvpool_sdk::LeastInflight::new()),
+            Some(obj) => {
+                let b = obj.bind(py);
+                if b.cast::<LeastInflight>().is_ok() {
+                    Box::new(kvpool_sdk::LeastInflight::new())
+                } else if let Ok(r) = b.cast::<Random>() {
+                    Box::new(kvpool_sdk::Random::new(r.get().seed.unwrap_or_else(clock_seed)))
+                } else if b.hasattr("pick")? {
+                    Box::new(PyFallback { obj })
+                } else {
+                    return Err(PyValueError::new_err("fallback must be LeastInflight(), Random() or implement kvpool.Fallback"));
+                }
+            }
+        };
+        let inner = kvpool_sdk::RouterClient::new(cfg, fallback).map_err(sdk_err)?;
+        Ok(RouterClient { inner })
     }
 
     fn route(&self, py: Python<'_>, request: Py<RouteRequest>) -> PyResult<RouteDecision> {
-        let _ = (py, request);
-        todo()
+        let req = request.get().inner.clone();
+        let inner = py.detach(|| self.inner.route(req)).map_err(sdk_err)?;
+        Ok(RouteDecision { inner })
     }
 
     fn started(&self, id: &str) -> PyResult<()> {
-        let _ = id;
-        todo()
+        self.inner.started(id);
+        Ok(())
     }
 
     #[pyo3(signature = (id, outcome = "completed"))]
     fn finished(&self, id: &str, outcome: &str) -> PyResult<()> {
-        let _ = (id, outcome);
-        todo()
+        let outcome = match outcome {
+            "completed" => Outcome::Completed,
+            "failed" => Outcome::Failed,
+            "cancelled" => Outcome::Cancelled,
+            other => return Err(PyValueError::new_err(format!("outcome must be 'completed', 'failed' or 'cancelled', not {other:?}"))),
+        };
+        self.inner.finished(id, outcome);
+        Ok(())
+    }
+
+    #[getter]
+    fn active_endpoint(&self) -> Option<usize> {
+        self.inner.active_endpoint()
+    }
+
+    /// SDK router-client metrics (`kvpool_sdk_route_*`, `kvpool_sdk_router_*`).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        metrics_dict(py, self.inner.metrics())
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| self.inner.close());
     }
 }
 
 // ---- transfer engine -------------------------------------------------------
 
+fn cuda_err(e: kvpool_cuda::CudaError) -> PyErr {
+    use kvpool_cuda::CudaError as E;
+    let msg = e.to_string();
+    match e {
+        E::InvalidArgument(_) => kv_err::<BadRequest>(CODE_INVALID_ARGUMENT, msg),
+        E::EpochChanged { .. } => kv_err::<EpochChanged>(CODE_EPOCH_CHANGED, msg),
+        E::StagingExhausted => kv_err::<CudaError>(CODE_STAGING_EXHAUSTED, msg),
+        E::Cuda { .. } => kv_err::<CudaError>(CODE_CUDA_ERROR, msg),
+        E::Unsupported(_) => kv_err::<KvpoolError>(CODE_UNSUPPORTED, msg),
+        E::ShutDown => kv_err::<KvpoolError>(CODE_CLOSED, msg),
+    }
+}
+
 #[pyclass(module = "kvpool._native", frozen)]
 struct TensorLayout {
-    _inner: kvpool_cuda::TensorLayout,
+    inner: kvpool_cuda::TensorLayout,
+}
+
+#[pymethods]
+impl TensorLayout {
+    #[new]
+    #[pyo3(signature = (base_ptr, num_blocks, block_stride_bytes, page_bytes, page_offset = 0))]
+    fn new(base_ptr: u64, num_blocks: u32, block_stride_bytes: u64, page_bytes: u64, page_offset: u64) -> Self {
+        TensorLayout { inner: kvpool_cuda::TensorLayout { base_ptr, num_blocks, block_stride_bytes, page_bytes, page_offset } }
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct GroupLayout {
-    _inner: kvpool_cuda::GroupLayout,
+    inner: kvpool_cuda::GroupLayout,
+}
+
+#[pymethods]
+impl GroupLayout {
+    #[new]
+    #[pyo3(signature = (group_id, blocks_per_slot, tensors, replication = "replicated", ranks = 1))]
+    fn new(group_id: u32, blocks_per_slot: u32, tensors: Vec<Py<TensorLayout>>, replication: &str, ranks: u32) -> PyResult<Self> {
+        Ok(GroupLayout {
+            inner: kvpool_cuda::GroupLayout {
+                group_id,
+                blocks_per_slot,
+                replication: replication_of(replication, ranks)?,
+                tensors: tensors.iter().map(|t| t.get().inner).collect(),
+            },
+        })
+    }
+
+    #[getter]
+    fn section_bytes(&self) -> u64 {
+        self.inner.section_bytes()
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct KvLayout {
-    _inner: kvpool_cuda::KvLayout,
+    inner: kvpool_cuda::KvLayout,
+}
+
+#[pymethods]
+impl KvLayout {
+    #[new]
+    fn new(device: i32, groups: Vec<Py<GroupLayout>>) -> Self {
+        KvLayout { inner: kvpool_cuda::KvLayout { device, groups: groups.iter().map(|g| g.get().inner.clone()).collect() } }
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct JobResult {
-    _inner: kvpool_cuda::JobResult,
+    inner: kvpool_cuda::JobResult,
+}
+
+#[pymethods]
+impl JobResult {
+    #[getter]
+    fn job(&self) -> u64 {
+        self.inner.job.0
+    }
+
+    #[getter]
+    fn ok(&self) -> bool {
+        self.inner.status.is_ok()
+    }
+
+    #[getter]
+    fn error(&self) -> Option<String> {
+        self.inner.status.as_ref().err().map(|e| e.to_string())
+    }
+
+    #[getter]
+    fn bytes(&self) -> u64 {
+        self.inner.bytes
+    }
+
+    #[getter]
+    fn elapsed_us(&self) -> u64 {
+        self.inner.elapsed_us
+    }
+
+    fn __repr__(&self) -> String {
+        format!("JobResult(job={}, ok={}, bytes={})", self.inner.job.0, self.ok(), self.inner.bytes)
+    }
 }
 
 #[pyclass(module = "kvpool._native", frozen)]
@@ -423,6 +1485,41 @@ struct Staged {
 
 #[pymethods]
 impl Staged {
+    #[getter]
+    fn id(&self) -> u64 {
+        self.inner.id.0
+    }
+
+    #[getter]
+    fn job(&self) -> u64 {
+        self.inner.job.0
+    }
+
+    #[getter]
+    fn gather_ptr(&self) -> u64 {
+        self.inner.gather_ptr
+    }
+
+    #[getter]
+    fn gather_bytes(&self) -> u64 {
+        self.inner.gather_bytes
+    }
+
+    #[getter]
+    fn shard_offset(&self) -> u64 {
+        self.inner.shard_offset
+    }
+
+    #[getter]
+    fn shard_bytes(&self) -> u64 {
+        self.inner.shard_bytes
+    }
+
+    #[getter]
+    fn shard_slots(&self) -> u32 {
+        self.inner.shard_slots
+    }
+
     /// Lets `torch.as_tensor(staged, device="cuda")` view the gather area.
     #[getter]
     fn __cuda_array_interface__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -438,7 +1535,7 @@ impl Staged {
 
 #[pyclass(module = "kvpool._native", frozen)]
 struct TransferEngine {
-    _inner: kvpool_cuda::TransferEngine,
+    inner: kvpool_cuda::TransferEngine,
 }
 
 #[pymethods]
@@ -449,6 +1546,7 @@ impl TransferEngine {
         cpus = None, gpu_staging_mib = 256, zero_copy = "auto"
     ))]
     fn new(
+        py: Python<'_>,
         pool: Py<PoolHandle>,
         layout: Py<KvLayout>,
         rank: u32,
@@ -461,26 +1559,56 @@ impl TransferEngine {
         gpu_staging_mib: u64,
         zero_copy: &str,
     ) -> PyResult<Self> {
-        let _ = (pool, layout, rank, ranks, staging_mib, chunk_mib, copy_threads, numa, cpus, gpu_staging_mib, zero_copy);
-        todo()
+        let zero_copy = match zero_copy {
+            "auto" => kvpool_cuda::ZeroCopy::Auto,
+            "off" => kvpool_cuda::ZeroCopy::Off,
+            "force" => kvpool_cuda::ZeroCopy::Force,
+            other => return Err(PyValueError::new_err(format!("zero_copy must be 'auto', 'off' or 'force', not {other:?}"))),
+        };
+        let layout = layout.get().inner.clone();
+        let cfg = kvpool_cuda::EngineConfig {
+            device: layout.device,
+            tp: kvpool_cuda::TpRank { rank, ranks },
+            staging_bytes: staging_mib << 20,
+            chunk_bytes: chunk_mib << 20,
+            copy_threads,
+            numa,
+            cpus: cpus.unwrap_or_default(),
+            gpu_staging_bytes: gpu_staging_mib << 20,
+            zero_copy,
+        };
+        let view = pool.get().inner.view();
+        let inner = py.detach(|| kvpool_cuda::TransferEngine::new(view, layout, cfg)).map_err(cuda_err)?;
+        Ok(TransferEngine { inner })
+    }
+
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch().0
+    }
+
+    fn remap(&self, py: Python<'_>, pool: Py<PoolHandle>) -> PyResult<()> {
+        let view = pool.get().inner.view();
+        py.detach(|| self.inner.remap(view)).map_err(cuda_err)
     }
 
     #[pyo3(signature = (group, epoch, slots, gpu_blocks, *, after_stream = 0, expedited = false))]
     fn load(&self, group: u32, epoch: u64, slots: Vec<u32>, gpu_blocks: Vec<u32>, after_stream: u64, expedited: bool) -> PyResult<u64> {
-        let _ = (group, epoch, slots, gpu_blocks, after_stream, expedited);
-        todo()
+        let priority = if expedited { kvpool_cuda::Priority::Expedited } else { kvpool_cuda::Priority::Normal };
+        let req = kvpool_cuda::LoadRequest { group, epoch: PoolEpoch(epoch), slots: &slots, gpu_blocks: &gpu_blocks, after_stream, priority };
+        self.inner.load(&req).map(|j| j.0).map_err(cuda_err)
     }
 
     #[pyo3(signature = (group, epoch, gpu_blocks, slots, *, after_stream = 0))]
     fn store(&self, group: u32, epoch: u64, gpu_blocks: Vec<u32>, slots: Vec<u32>, after_stream: u64) -> PyResult<u64> {
-        let _ = (group, epoch, gpu_blocks, slots, after_stream);
-        todo()
+        let req = kvpool_cuda::StoreRequest { group, epoch: PoolEpoch(epoch), gpu_blocks: &gpu_blocks, slots: &slots, after_stream };
+        self.inner.store(&req).map(|j| j.0).map_err(cuda_err)
     }
 
     #[pyo3(signature = (group, epoch, slots, total_slots, *, after_stream = 0))]
     fn stage(&self, group: u32, epoch: u64, slots: Vec<u32>, total_slots: u32, after_stream: u64) -> PyResult<Staged> {
-        let _ = (group, epoch, slots, total_slots, after_stream);
-        todo()
+        let req = kvpool_cuda::StageRequest { group, epoch: PoolEpoch(epoch), slots: &slots, total_slots, after_stream };
+        self.inner.stage(&req).map(|inner| Staged { inner }).map_err(cuda_err)
     }
 
     #[pyo3(signature = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, *, after_stream = 0, release = None))]
@@ -494,18 +1622,55 @@ impl TransferEngine {
         after_stream: u64,
         release: Option<u64>,
     ) -> PyResult<u64> {
-        let _ = (group, gathered_ptr, gathered_bytes, total_slots, gpu_blocks, after_stream, release);
-        todo()
+        let req = kvpool_cuda::ScatterRequest {
+            group,
+            gathered_ptr,
+            gathered_bytes,
+            total_slots,
+            gpu_blocks: &gpu_blocks,
+            after_stream,
+            release: release.map(kvpool_cuda::StagingId),
+        };
+        self.inner.scatter(&req).map(|j| j.0).map_err(cuda_err)
     }
 
-    fn poll(&self) -> PyResult<Vec<JobResult>> {
-        todo()
+    fn release_staging(&self, staging: u64) {
+        self.inner.release_staging(kvpool_cuda::StagingId(staging));
+    }
+
+    fn poll(&self) -> Vec<JobResult> {
+        self.inner.poll().into_iter().map(|inner| JobResult { inner }).collect()
     }
 
     #[pyo3(signature = (jobs, timeout_ms = None))]
     fn wait(&self, py: Python<'_>, jobs: Vec<u64>, timeout_ms: Option<f64>) -> PyResult<Vec<JobResult>> {
-        let _ = (py, jobs, timeout_ms);
-        todo()
+        let timeout = opt_duration_ms(timeout_ms, "timeout_ms")?;
+        let ids: Vec<kvpool_cuda::JobId> = jobs.into_iter().map(kvpool_cuda::JobId).collect();
+        let results = py.detach(|| self.inner.wait(&ids, timeout));
+        Ok(results.into_iter().map(|inner| JobResult { inner }).collect())
+    }
+
+    /// Transfer metrics (`kvpool_transfer_*` of `docs/v2/metrics.md`).
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.inner.stats();
+        let mut m = BTreeMap::new();
+        m.insert("kvpool_transfer_bytes_total{dir=\"h2d\"}".to_string(), s.h2d_bytes as f64);
+        m.insert("kvpool_transfer_bytes_total{dir=\"d2h\"}".to_string(), s.d2h_bytes as f64);
+        m.insert("kvpool_transfer_busy_seconds_total{dir=\"h2d\"}".to_string(), s.h2d_busy_us as f64 / 1e6);
+        m.insert("kvpool_transfer_busy_seconds_total{dir=\"d2h\"}".to_string(), s.d2h_busy_us as f64 / 1e6);
+        m.insert("kvpool_transfer_jobs_total{dir=\"h2d\"}".to_string(), s.h2d_jobs as f64);
+        m.insert("kvpool_transfer_jobs_total{dir=\"d2h\"}".to_string(), s.d2h_jobs as f64);
+        m.insert("kvpool_transfer_jobs_failed_total".to_string(), s.failed_jobs as f64);
+        m.insert("kvpool_transfer_staging_bytes".to_string(), s.staging_bytes as f64);
+        m.insert("kvpool_transfer_staging_in_use_bytes".to_string(), s.staging_in_use as f64);
+        m.insert("kvpool_transfer_gpu_staging_in_use_bytes".to_string(), s.gpu_staging_in_use as f64);
+        m.insert("kvpool_transfer_inflight_jobs".to_string(), s.inflight_jobs as f64);
+        m.insert("kvpool_transfer_zero_copy".to_string(), if s.zero_copy { 1.0 } else { 0.0 });
+        metrics_dict(py, m)
+    }
+
+    fn shutdown(&self, py: Python<'_>) {
+        py.detach(|| self.inner.shutdown());
     }
 }
 
@@ -515,6 +1680,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("PROTO_MAJOR", kvpool_proto::PROTO_MAJOR)?;
     m.add("SHARDS", key::SHARDS)?;
+    // Class-level defaults of `code`; raised instances carry their own.
+    py.get_type::<KvpoolError>().setattr("code", CODE_INTERNAL)?;
+    py.get_type::<SchemaMismatch>().setattr("code", CODE_SCHEMA_MISMATCH)?;
+    py.get_type::<VersionMismatch>().setattr("code", CODE_VERSION_MISMATCH)?;
+    py.get_type::<BadRequest>().setattr("code", CODE_BAD_REQUEST)?;
+    py.get_type::<EpochChanged>().setattr("code", CODE_EPOCH_CHANGED)?;
+    py.get_type::<CudaError>().setattr("code", CODE_CUDA_ERROR)?;
     m.add("KvpoolError", py.get_type::<KvpoolError>())?;
     m.add("SchemaMismatch", py.get_type::<SchemaMismatch>())?;
     m.add("VersionMismatch", py.get_type::<VersionMismatch>())?;
