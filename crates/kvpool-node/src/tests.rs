@@ -1156,10 +1156,7 @@ fn peer_reads_promote_the_disk_only_tail_within_admission() {
 #[test]
 fn metrics_endpoint_serves_the_registry() {
     let dir = tmp();
-    let d = Daemon::start(dir.path(), |cfg| {
-        cfg.metrics_listen = "127.0.0.1:0".into();
-        cfg.admission.mode = crate::config::AdmissionMode::Off;
-    });
+    let d = Daemon::start(dir.path(), |cfg| cfg.metrics_listen = "127.0.0.1:0".into());
     let addr = d.server.as_ref().unwrap().metrics_addr.unwrap();
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     use std::io::{Read, Write};
@@ -1176,7 +1173,7 @@ fn metrics_endpoint_serves_the_registry() {
     ] {
         assert!(body.contains(name), "missing {name}");
     }
-    assert!(body.lines().any(|line| line.starts_with("kvpool_daemon_admission_headroom_bytes{node=") && line.ends_with("} 0") && !line.contains("scope=")));
-    assert_eq!(d.node.stats_reply().counters["kvpool_daemon_admission_headroom_bytes"], 0.0);
+    assert!(!body.contains("kvpool_daemon_admission_headroom_bytes"));
+    assert!(!d.node.stats_reply().counters.keys().any(|key| key.starts_with("kvpool_daemon_admission_headroom_bytes")));
     d.stop();
 }

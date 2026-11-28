@@ -122,6 +122,7 @@ impl Daemon {
             .arg("--schema")
             .arg(&schema_file)
             .args(["--node-name", spec.name, "--host-gib", "0.03125", "--numa", "0", "--no-mbind", "--hugetlb", "off"])
+            .args(["--admission", "off"])
             .arg("--disk")
             .arg(format!("{}:0.0625", dir.join(format!("{}-d0", spec.name)).display()))
             .args(["--io-rings", "1", "--server-threads", "2", "--writeback-min-chain-blocks", "1", "--shutdown-timeout-ms", "5000"])
