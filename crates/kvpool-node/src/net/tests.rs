@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -20,6 +20,7 @@ use kvpool_proto::stream::{DirDelta, DirSnapshot, Heartbeat, NodeStats, Replicas
 use kvpool_proto::{DaemonRequest, DaemonResponse, Flags, HelloReply, WireError};
 
 use super::{loopback, start_plane, NetConfig, NetPlane};
+use super::rails::{RailBackend, ReadOp};
 use crate::dir::{Directory, PeerHealth};
 use crate::iface::{FillPermit, HostSegment, LocalPool, PeerPromotion, PullOrigin, PullRequest, RemotePlane, SinkClosed, StreamSink, TelemetrySource, TelemetryWatch};
 
@@ -528,6 +529,15 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+fn pull_spawn_failures() -> &'static Mutex<HashSet<String>> {
+    static FAILURES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FAILURES.get_or_init(Mutex::default)
+}
+
+pub(super) fn fail_pull_spawn(node: &str, index: usize) -> bool {
+    index == 1 && pull_spawn_failures().lock().remove(node)
+}
+
 fn cfg(rails: &[&str], peers: Vec<String>) -> NetConfig {
     NetConfig { rails: rails.iter().map(|s| s.to_string()).collect(), peers, peer_connections: 2, read_lease_ttl_ms: 2_000, peer_backoff_ms: (300, 2_000), ..Default::default() }
 }
@@ -745,6 +755,131 @@ fn a_release_failure_retires_its_slots_and_downs_the_rail() {
 }
 
 #[test]
+fn unproven_post_or_completion_retires_every_destination_on_the_rail() {
+    for partial_post in [true, false] {
+        let (a, b) = pair(&["loopback0", "loopback1"]);
+        let fault = loopback::faults(&b.pool.name, 1);
+        if partial_post {
+            fault.fail_after_reads.store(1, Ordering::Relaxed);
+        } else {
+            fault.unproven_completion.store(true, Ordering::Relaxed);
+        }
+        let blocks = chain(27, 4);
+        a.pool.store(&blocks);
+        assert_eq!(pull(&b, &a, &blocks).unwrap().started, 4);
+        wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 4);
+        assert_eq!(fault.reads.load(Ordering::Relaxed), if partial_post { 1 } else { 2 });
+        assert_eq!(fault.release_successes.load(Ordering::Relaxed), u64::from(!partial_post));
+        assert_eq!(b.pool.host_ready(&keys_of(&blocks)), 2);
+        assert_eq!(b.pool.index.stats().classes[0].retired_slots, 2);
+        assert!(!b.plane.rails.get(1).unwrap().up());
+
+        let followup = chain(28, 4);
+        a.pool.store(&followup);
+        assert_eq!(pull(&b, &a, &followup).unwrap().started, 4);
+        wait_until("follow-up fills", Duration::from_secs(5), || b.pool.fills() == 8);
+        assert_eq!(b.pool.host_ready(&keys_of(&followup)), 4);
+        b.plane.shutdown();
+        assert!(fault.deregistrations.lock().is_empty());
+    }
+}
+
+#[test]
+fn shutdown_waits_for_a_delayed_read_and_rejects_new_grants() {
+    let (a, b) = pair(&["loopback"]);
+    let blocks = chain(29, 4);
+    a.pool.store(&blocks);
+    let (entered, posted) = crossbeam_channel::bounded(1);
+    let (continue_read, resume) = crossbeam_channel::bounded(1);
+    *loopback::faults(&b.pool.name, 0).before_read.lock() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(3)).unwrap();
+    }));
+    let source = loopback::faults(&a.pool.name, 0);
+    assert_eq!(pull(&b, &a, &blocks).unwrap().started, 4);
+    posted.recv_timeout(Duration::from_secs(2)).unwrap();
+    std::thread::scope(|s| {
+        let shutdown = s.spawn(|| a.plane.shutdown());
+        wait_until("source drain", Duration::from_secs(1), || {
+            matches!(a.plane.handle_peer(SessionId(81), DaemonRequest::PeerAcquire(PeerAcquire {
+                lease: LeaseId(1), keys: KeyList::new(Vec::new()), ttl_ms: 100,
+            })), DaemonResponse::Error(WireError::Unsupported { .. }))
+        });
+        assert_eq!(a.plane.source.live_leases(), 1);
+        assert!(source.deregistrations.lock().is_empty());
+        assert!(!shutdown.is_finished());
+        continue_read.send(()).unwrap();
+        shutdown.join().unwrap();
+    });
+    wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 4);
+    assert_eq!(b.pool.host_ready(&keys_of(&blocks)), 4);
+    assert_eq!(a.plane.net_stats().read_bytes, 4 * SLOT);
+    assert_eq!(*source.deregistrations.lock(), *source.registrations.lock());
+}
+
+#[test]
+fn disconnected_source_grant_keeps_its_shutdown_deadline() {
+    let name = unique("read-drain-disconnect");
+    let pool = FakePool::new(&name);
+    let blocks = chain(30, 1);
+    pool.store(&blocks);
+    let cfg = NetConfig { read_lease_ttl_ms: 250, ..cfg(&["loopback"], vec![]) };
+    let plane = start_plane(pool.clone(), cfg).unwrap();
+    let session = SessionId(81);
+    let start = Instant::now();
+    let DaemonResponse::PeerGrant(grant) = plane.handle_peer(session, DaemonRequest::PeerAcquire(PeerAcquire {
+        lease: LeaseId(1), keys: KeyList::new(keys_of(&blocks)), ttl_ms: 10_000,
+    })) else { panic!("expected a read lease") };
+    assert_eq!(grant.ttl_ms, 250);
+    pool.index.close_session(session, pool.now_ms());
+    plane.close_session(session);
+    assert_eq!(plane.source.live_leases(), 0);
+    plane.shutdown();
+    assert!(start.elapsed() >= Duration::from_millis(grant.ttl_ms.into()));
+    assert!(!loopback::faults(&name, 0).deregistrations.lock().is_empty());
+}
+
+#[test]
+fn loopback_read_holds_the_source_mapping_through_teardown() {
+    let source = FakePool::new(&unique("loopback-source"));
+    let dest = FakePool::new(&unique("loopback-dest"));
+    let src = loopback::Loopback::with_pool(&source.name, 0, "loopback", Some(source.clone()));
+    let dst = loopback::Loopback::with_pool(&dest.name, 0, "loopback", Some(dest.clone()));
+    let src_seg = source.host_segments()[0];
+    let dst_seg = dest.host_segments()[0];
+    // SAFETY: each backend owns the mapping used by its registration.
+    unsafe {
+        src.register(src_seg.base, src_seg.len).unwrap();
+        dst.register(dst_seg.base, dst_seg.len).unwrap();
+    }
+    let remote = dst.connect(&src.metadata().unwrap()).unwrap();
+    let op = ReadOp { remote: src_seg.base as u64, local: dst_seg.base as u64, len: SLOT };
+    let (entered, posted) = crossbeam_channel::bounded(1);
+    let (continue_read, resume) = crossbeam_channel::bounded(1);
+    *loopback::faults(&dest.name, 0).before_read.lock() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(3)).unwrap();
+    }));
+    let mapped = Arc::downgrade(&source);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| {
+            // SAFETY: the fixture owns the destination, and the source
+            // agent checks registration while holding the mapping alive.
+            unsafe { dst.post(&remote, &[op]) }.err().expect("registration was withdrawn")
+        });
+        posted.recv_timeout(Duration::from_secs(2)).unwrap();
+        // SAFETY: the read is at the gate before checking the source region.
+        unsafe { src.deregister(src_seg.base, src_seg.len).unwrap() };
+        drop(src);
+        drop(source);
+        assert!(mapped.upgrade().is_some(), "the read holds the source mapping");
+        continue_read.send(()).unwrap();
+        assert!(read.join().unwrap().to_string().contains("is not registered"));
+    });
+    assert!(mapped.upgrade().is_none());
+}
+
+#[test]
 fn a_rail_that_does_not_come_up_is_down_and_the_others_serve() {
     let la = listener();
     let a = Node::start(&unique("a"), la, cfg(&["loopback0", "loopback1"], vec![]));
@@ -800,6 +935,48 @@ fn shutdown_deregisters_each_segment_and_skips_a_dead_rail() {
     assert_eq!(metric("registered_bytes", 0), 0.0);
     assert!(metric("deregistration_seconds", 0) > 0.0);
     assert_eq!(metric("deregistration_seconds", 1), 0.0);
+}
+
+#[test]
+fn failed_registration_or_metadata_rolls_back_registered_segments() {
+    let name = unique("partial-registration");
+    let (partial, metadata) = (loopback::faults(&name, 1), loopback::faults(&name, 2));
+    partial.fail_register_after.store(2, Ordering::Relaxed);
+    metadata.fail_metadata.store(true, Ordering::Relaxed);
+    let pool = FakePool::with_layout(&name, 1 << 16, NSLOTS / 4);
+    let plane = start_plane(pool, cfg(&["loopback", "loopback", "loopback"], vec![])).unwrap();
+    assert_eq!(plane.rails.up_count(), 1);
+    for (index, fault, count) in [(1, partial, 2), (2, metadata, 4)] {
+        assert_eq!(fault.registrations.lock().len(), count);
+        assert_eq!(*fault.deregistrations.lock(), *fault.registrations.lock());
+        let m: HashMap<_, _> = plane.metrics().into_iter().collect();
+        assert_eq!(m[&format!("kvpool_daemon_rail_registered_bytes{{index=\"{index}\",rail=\"loopback\"}}")], 0.0);
+        assert!(m[&format!("kvpool_daemon_rail_deregistration_seconds{{index=\"{index}\",rail=\"loopback\"}}") ] > 0.0);
+    }
+}
+
+#[test]
+fn worker_spawn_failure_joins_workers_and_unregisters_all_rails() {
+    for rail_spawn in [true, false] {
+        let name = unique("spawn-failure");
+        let faults: Vec<_> = (0..3).map(|i| loopback::faults(&name, i)).collect();
+        let failed_stage = if rail_spawn {
+            faults[1].fail_worker_start.store(true, Ordering::Relaxed);
+            "rail"
+        } else {
+            pull_spawn_failures().lock().insert(name.clone());
+            "pull"
+        };
+        let pool = FakePool::with_layout(&name, 1 << 16, NSLOTS / 4);
+        let mapped = Arc::downgrade(&pool);
+        let err = start_plane(pool, cfg(&["loopback", "loopback", "loopback"], vec![])).err().unwrap();
+        assert!(format!("{err:#}").contains(&format!("start {failed_stage} worker 1")));
+        for fault in faults {
+            assert_eq!(fault.registrations.lock().len(), 4);
+            assert_eq!(*fault.deregistrations.lock(), *fault.registrations.lock());
+        }
+        assert!(mapped.upgrade().is_none(), "all partially started workers released their pool references");
+    }
 }
 
 #[test]

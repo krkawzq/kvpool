@@ -2,10 +2,9 @@
 //! a Unix socket, peers, routers and tools on a TCP port, and Prometheus
 //! metrics on its own port.
 //!
-//! SIGTERM or SIGINT stops it gracefully: no new connections, every session
-//! closed (its pins and reservations released), in-flight write-backs,
-//! promotions and pulls given up to `--shutdown-timeout-ms`, then the
-//! network plane (RDMA rails) shut down. A second signal exits at once.
+//! SIGTERM or SIGINT stops it gracefully: close admission, wait for peer
+//! read leases, close the peer sessions, drain local work and then
+//! deregister the RDMA rails. A second signal exits at once.
 
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -35,9 +34,9 @@ fn main() -> Result<()> {
         std::process::exit(1);
     });
     let t = Instant::now();
-    info!(signal = sig, "stopping: closing connections");
+    info!(signal = sig, "stopping: draining connections");
     server.shutdown();
-    let timeout = Duration::from_millis(node.config().shutdown_timeout_ms as u64).saturating_sub(t.elapsed());
+    let timeout = Duration::from_millis(node.config().shutdown_timeout_ms as u64);
     if !node.drain(timeout) {
         warn!("in-flight transfers did not finish before the shutdown timeout");
     }

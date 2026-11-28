@@ -10,13 +10,15 @@
 //! a closed connection releases them with the session. A puller that stops
 //! talking is covered by the TTL: the maintenance sweep releases expired
 //! leases itself, and a late `peer_release` of such a lease answers
-//! `intact = false`.
+//! `intact = false`. The shutdown barrier remembers grants on disconnected
+//! sessions until their TTL because TCP closure cannot stop remote reads.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use kvpool_core::{ClassId, IndexError, LeaseId, NowMs, SessionId};
 use kvpool_proto::peer::{NetHello, NetHelloReply, PeerAcquire, PeerClass, PeerGrant, PeerRelease, PeerReleased, PeerSlot, RailInfo, RemoteSegment};
@@ -28,12 +30,20 @@ use crate::iface::{LocalPool, PeerPromotion};
 /// Expired leases are remembered this long, so their late release still
 /// answers `intact = false` rather than `gone`.
 const TOMBSTONE_MS: NowMs = 60_000;
+const DRAIN_GRACE_MS: NowMs = 50;
 
 struct Granted {
     bytes: u64,
     expires_at: NowMs,
     /// Released by the sweep after its TTL passed.
     expired_at: Option<NowMs>,
+    disconnected: bool,
+}
+
+#[derive(Default)]
+struct Grants {
+    leases: HashMap<(SessionId, LeaseId), Granted>,
+    drained: bool,
 }
 
 pub(crate) struct Source {
@@ -42,7 +52,9 @@ pub(crate) struct Source {
     classes: Vec<PeerClass>,
     slot_bytes: HashMap<ClassId, u64>,
     max_ttl_ms: u32,
-    leases: Mutex<HashMap<(SessionId, LeaseId), Granted>>,
+    draining: RwLock<bool>,
+    grants: Mutex<Grants>,
+    released: Condvar,
     counters: Arc<NetCounters>,
 }
 
@@ -63,12 +75,12 @@ impl Source {
             .collect();
         classes.sort_by_key(|c| c.class);
         let slot_bytes = classes.iter().map(|c| (c.class, c.slot_bytes)).collect();
-        Source { local, rails, classes, slot_bytes, max_ttl_ms: max_ttl_ms.max(1), leases: Mutex::new(HashMap::new()), counters }
+        Source { local, rails, classes, slot_bytes, max_ttl_ms: max_ttl_ms.max(1), draining: RwLock::new(false), grants: Mutex::new(Grants::default()), released: Condvar::new(), counters }
     }
 
     pub fn handle(&self, session: SessionId, req: DaemonRequest) -> DaemonResponse {
         let r = match req {
-            DaemonRequest::NetHello(h) => Ok(self.net_hello(h)),
+            DaemonRequest::NetHello(h) => self.net_hello(h),
             DaemonRequest::PeerAcquire(a) => self.acquire(session, a),
             DaemonRequest::PeerRelease(r) => self.release(session, r),
             _ => Err(WireError::bad_request("not a peer request")),
@@ -76,12 +88,23 @@ impl Source {
         r.unwrap_or_else(DaemonResponse::Error)
     }
 
-    fn net_hello(&self, h: NetHello) -> DaemonResponse {
+    fn net_hello(&self, h: NetHello) -> Result<DaemonResponse, WireError> {
+        if *self.draining.read() {
+            return Err(Self::stopping());
+        }
         let n = (h.rails as usize).min(self.rails.len());
-        DaemonResponse::NetHello(NetHelloReply { node: self.local.node_name().to_string(), epoch: self.local.epoch(), rails: self.rails[..n].to_vec(), classes: self.classes.clone() })
+        Ok(DaemonResponse::NetHello(NetHelloReply { node: self.local.node_name().to_string(), epoch: self.local.epoch(), rails: self.rails[..n].to_vec(), classes: self.classes.clone() }))
+    }
+
+    fn stopping() -> WireError {
+        WireError::Unsupported { what: "peer reads during shutdown".into() }
     }
 
     fn acquire(&self, session: SessionId, a: PeerAcquire) -> Result<DaemonResponse, WireError> {
+        let draining = self.draining.read();
+        if *draining {
+            return Err(Self::stopping());
+        }
         if self.rails.is_empty() {
             return Err(WireError::Unsupported { what: "RDMA rails".into() });
         }
@@ -108,8 +131,9 @@ impl Source {
             .collect();
         if !slots.is_empty() {
             self.counters.granted_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.leases.lock().insert((session, a.lease), Granted { bytes, expires_at: grant.expires_at, expired_at: None });
+            self.grants.lock().leases.insert((session, a.lease), Granted { bytes, expires_at: grant.expires_at, expired_at: None, disconnected: false });
         }
+        drop(draining);
         let promo = if ready < a.keys.len() { self.local.promote_for_peer(&a.keys.as_slice()[ready..]) } else { PeerPromotion::default() };
         if promo.filling > 0 {
             self.counters.promoting_for_peers.fetch_add(promo.filling as u64, Ordering::Relaxed);
@@ -118,14 +142,18 @@ impl Source {
             lease: a.lease,
             epoch: self.local.epoch(),
             slots,
-            ttl_ms,
+            ttl_ms: (grant.expires_at.saturating_sub(now) as u32).min(ttl_ms),
             promoting: promo.filling,
             retry_after_ms: if promo.filling > 0 { promo.eta_ms.max(1) } else { 0 },
         }))
     }
 
     fn release(&self, session: SessionId, r: PeerRelease) -> Result<DaemonResponse, WireError> {
-        let record = self.leases.lock().remove(&(session, r.lease));
+        let mut grants = self.grants.lock();
+        let record = grants.leases.remove(&(session, r.lease));
+        if record.is_some() {
+            self.released.notify_all();
+        }
         let now = self.local.now_ms();
         // A puller cannot have read more than it was granted.
         let read = r.read_bytes.min(record.as_ref().map_or(0, |g| g.bytes));
@@ -144,9 +172,15 @@ impl Source {
     pub fn sweep(&self) {
         let now = self.local.now_ms();
         let expired: Vec<(SessionId, LeaseId)> = {
-            let mut leases = self.leases.lock();
-            leases.retain(|_, g| g.expired_at.is_none_or(|t| now < t + TOMBSTONE_MS));
-            leases
+            let mut grants = self.grants.lock();
+            grants.leases.retain(|_, g| {
+                if g.disconnected {
+                    now < g.expires_at + DRAIN_GRACE_MS
+                } else {
+                    g.expired_at.is_none_or(|t| now < t + TOMBSTONE_MS)
+                }
+            });
+            grants.leases
                 .iter_mut()
                 .filter(|(_, g)| g.expired_at.is_none() && g.expires_at <= now)
                 .map(|(id, g)| {
@@ -162,16 +196,41 @@ impl Source {
     }
 
     pub fn close_session(&self, session: SessionId) {
-        self.leases.lock().retain(|(s, _), _| *s != session);
+        for ((holder, _), grant) in &mut self.grants.lock().leases {
+            if *holder == session {
+                grant.disconnected = true;
+            }
+        }
+    }
+
+    pub fn stop_granting(&self) {
+        *self.draining.write() = true;
+    }
+
+    pub fn wait_peer_reads(&self) {
+        self.stop_granting();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(u64::from(self.max_ttl_ms) + DRAIN_GRACE_MS);
+        let mut grants = self.grants.lock();
+        while !grants.drained {
+            let now = self.local.now_ms();
+            let until = grants.leases.values().map(|g| g.expires_at + DRAIN_GRACE_MS).max().unwrap_or(now);
+            if until <= now || Instant::now() >= deadline {
+                grants.drained = true;
+                tracing::info!(node = self.local.node_name(), secs = start.elapsed().as_secs_f64(), "peer read lease drain finished");
+                break;
+            }
+            self.released.wait_for(&mut grants, Duration::from_millis(until - now).min(deadline.saturating_duration_since(Instant::now())));
+        }
     }
 
     /// Leases currently granted (not expired).
     pub fn live_leases(&self) -> usize {
-        self.leases.lock().values().filter(|g| g.expired_at.is_none()).count()
+        self.grants.lock().leases.values().filter(|g| !g.disconnected && g.expired_at.is_none()).count()
     }
 
     #[cfg(test)]
     pub fn granted(&self, session: SessionId, lease: LeaseId) -> Option<u64> {
-        self.leases.lock().get(&(session, lease)).map(|g| g.bytes)
+        self.grants.lock().leases.get(&(session, lease)).map(|g| g.bytes)
     }
 }

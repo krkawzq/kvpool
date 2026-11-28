@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, info, warn};
@@ -120,8 +121,8 @@ pub(crate) struct PeerInfo {
 impl Drop for PeerInfo {
     fn drop(&mut self) {
         for (r, id) in self.remote.iter().enumerate() {
-            if let (Some(id), Some(backend)) = (id, self.rails.get(r).and_then(|rail| rail.backend())) {
-                backend.disconnect(id);
+            if let (Some(id), Some(rail)) = (id, self.rails.get(r)) {
+                rail.disconnect(id);
             }
         }
     }
@@ -297,8 +298,21 @@ impl Puller {
         });
         for i in 0..workers {
             let (me, rx): (Arc<Puller>, Receiver<PullJob>) = (p.clone(), rx.clone());
-            let h = std::thread::Builder::new().name(format!("kvpool-pull-{i}")).spawn(move || me.work(rx))?;
-            p.workers.lock().push(h);
+            let spawn = || std::thread::Builder::new().name(format!("kvpool-pull-{i}")).spawn(move || me.work(rx));
+            #[cfg(test)]
+            let spawn = || {
+                if super::tests::fail_pull_spawn(p.local.node_name(), i) {
+                    return Err(std::io::Error::other("injected pull worker spawn failure"));
+                }
+                spawn()
+            };
+            match spawn() {
+                Ok(h) => p.workers.lock().push(h),
+                Err(e) => {
+                    p.shutdown();
+                    return Err(e).with_context(|| format!("start pull worker {i}"));
+                }
+            }
         }
         Ok(p)
     }
@@ -690,8 +704,8 @@ impl Puller {
         // Reads must end well inside the lease, leaving time to re-read a
         // failed rail's blocks and to release; each rail's request has its
         // own, much shorter deadline from its expected transfer time.
-        let ttl = Duration::from_millis(self.cfg.lease_ttl_ms as u64);
-        let deadlines = [t1 + ttl / 2, t1 + ttl * 3 / 4];
+        let ttl = Duration::from_millis(grant.ttl_ms.min(self.cfg.lease_ttl_ms).into());
+        let deadlines = [t0 + ttl / 2, t0 + ttl * 3 / 4];
         // The data CRC of every block a rail read is checked on worker
         // threads as soon as that rail finishes, in parallel with the other
         // rails and with each other, while the lease still pins the source.

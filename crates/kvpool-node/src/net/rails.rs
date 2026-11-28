@@ -5,8 +5,8 @@
 //!
 //! A transfer error, a timeout or a submit failure fails only the job it
 //! belongs to; the puller then stops using that rail for that peer and
-//! stripes over the others. A release failure leaves the DMA state of the
-//! request unknown: the request is leaked, the job reports
+//! stripes over the others. A request without proof that DMA has stopped
+//! is leaked, and the job reports
 //! [`RailResult::Poisoned`] so its destination slots are never reused, and
 //! the rail is taken out of service for good. Nothing aborts the daemon: a
 //! rail whose device cannot be opened or registered at start-up is a
@@ -77,12 +77,14 @@ pub trait RailBackend: Send + Sync {
     /// Local destinations must be registered memory owned exclusively by the
     /// caller, and the remote sources must stay registered on the peer,
     /// until the returned request has been released.
+    /// Return [`UnprovenDma`] if an error can leave any operation in flight.
     unsafe fn post(&self, remote: &RemoteId, ops: &[ReadOp]) -> anyhow::Result<Box<dyn Xfer>>;
 }
 
 /// An in-flight request.
 pub trait Xfer: Send {
     /// `Ok(true)` once complete, `Ok(false)` while in flight.
+    /// An error with uncertain DMA state must be reported as [`UnprovenDma`].
     fn poll(&mut self) -> anyhow::Result<bool>;
     /// Releases the request, cancelling it if still active. An error means
     /// the backend cannot guarantee the DMA has stopped; the implementation
@@ -90,12 +92,17 @@ pub trait Xfer: Send {
     fn release(self: Box<Self>) -> anyhow::Result<()>;
 }
 
+/// The backend cannot prove that every operation in the request is quiescent.
+#[derive(Debug, thiserror::Error)]
+#[error("DMA may still be active: {0}")]
+pub struct UnprovenDma(pub String);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RailResult {
     Done,
     /// The request failed or timed out and was released cleanly.
     Failed(String),
-    /// Release failed: the destinations may still be written.
+    /// The destinations may still be written by the transport.
     Poisoned(String),
 }
 
@@ -161,6 +168,7 @@ pub(crate) struct Rail {
     pub index: usize,
     device: String,
     backend: RwLock<Option<Box<dyn RailBackend>>>,
+    local: Arc<dyn LocalPool>,
     jobs: Mutex<Option<Sender<RailJob>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     poisoned: AtomicBool,
@@ -178,32 +186,27 @@ struct RegistrationProgress {
 }
 
 struct RailShutdown {
-    // The worker owns the mapping through deregistration and backend drop,
-    // even if the shutdown caller has already reached its deadline.
-    local: Arc<dyn LocalPool>,
-    deadline: Instant,
-    done: Sender<()>,
+    deadline: Option<Instant>,
+    _done: Sender<()>,
 }
 
 pub(crate) struct RailRegistration {
     pub backend: Box<dyn RailBackend>,
+    local: Arc<dyn LocalPool>,
     pub dead: bool,
     segments: Vec<HostSegment>,
     time: Duration,
 }
 
 impl RailRegistration {
-    pub fn new(backend: Box<dyn RailBackend>, dead: bool) -> Self {
-        Self { backend, dead, segments: Vec::new(), time: Duration::ZERO }
+    pub fn new(backend: Box<dyn RailBackend>, local: Arc<dyn LocalPool>, dead: bool) -> Self {
+        Self { backend, local, dead, segments: Vec::new(), time: Duration::ZERO }
     }
 
     pub fn register(&mut self, segments: &[HostSegment]) -> anyhow::Result<()> {
-        if self.dead {
-            return Ok(());
-        }
         let start = Instant::now();
         let result = segments.iter().try_for_each(|seg| {
-            // SAFETY: the local plane keeps its pool mapped for the backend.
+            // SAFETY: this registration owns the pool through backend drop.
             unsafe { self.backend.register(seg.base, seg.len) }
                 .with_context(|| format!("register class {} segment at slot {} on {}", seg.class, seg.first_slot, self.backend.device()))?;
             self.segments.push(*seg);
@@ -213,14 +216,18 @@ impl RailRegistration {
         result
     }
 
-    pub fn mark_dead(&mut self) {
-        self.backend = Box::new(DeadRail { device: self.backend.device().to_string() });
-        self.segments.clear();
-        self.dead = true;
-    }
 }
 
 impl Rail {
+    fn spawn(self: &Arc<Self>, jobs: Receiver<RailJob>) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.device.starts_with("loopback") && super::loopback::faults(self.local.node_name(), self.index).fail_worker_start.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected rail worker spawn failure"));
+        }
+        let worker = self.clone();
+        std::thread::Builder::new().name(format!("kvpool-rail-{}", self.index)).spawn(move || serve(worker, jobs))
+    }
+
     pub fn up(&self) -> bool {
         !self.poisoned.load(Ordering::Acquire) && self.jobs.lock().is_some()
     }
@@ -246,6 +253,12 @@ impl Rail {
         RwLockReadGuard::try_map(self.backend.read(), |b| b.as_deref()).ok()
     }
 
+    pub fn disconnect(&self, id: &RemoteId) {
+        if let Some(backend) = self.backend().filter(|_| !self.poisoned.load(Ordering::Acquire)) {
+            backend.disconnect(id);
+        }
+    }
+
     pub fn export_registration_metrics(&self, labels: &str, out: &mut Vec<(String, f64)>) {
         let p = self.registration.lock();
         out.push((with_labels("kvpool_daemon_rail_registered_bytes", labels), p.registered_bytes as f64));
@@ -264,21 +277,21 @@ impl Rail {
         }
     }
 
-    fn teardown(&self, shutdown: RailShutdown) {
-        let RailShutdown { local, deadline, done } = shutdown;
-        let backend = self.backend.write().take().expect("worker owns its backend until teardown");
+    fn teardown(&self, deadline: Option<Instant>) {
+        let Some(backend) = self.backend.write().take() else { return };
+        if self.poisoned.load(Ordering::Acquire) {
+            warn!(index = self.index, rail = self.device(), "skipping host pool deregistration on poisoned rail");
+            // The transport can still access the registrations and pool.
+            std::mem::forget(backend);
+            std::mem::forget(self.local.clone());
+            return;
+        }
         if !self.segments.is_empty() {
-            if self.poisoned.load(Ordering::Acquire) {
-                warn!(index = self.index, rail = self.device(), "skipping host pool deregistration on poisoned rail");
-                // A failed request release can leave DMA targeting the pool.
-                std::mem::forget(local);
-                return;
-            }
             let start = Instant::now();
             let mut failed = 0;
             self.log_deregistration_progress();
             for (i, seg) in self.segments.iter().enumerate() {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|t| Instant::now() >= t) {
                     break;
                 }
                 // SAFETY: serve drained all requests, and local owns these
@@ -306,8 +319,6 @@ impl Rail {
         // Include agent teardown in the wait budget: the backend can still
         // have registrations to release after an error or deadline.
         drop(backend);
-        drop(local);
-        drop(done);
     }
 }
 
@@ -321,29 +332,48 @@ impl RailSet {
     /// Starts a worker per backend; rails marked `dead` are out of service
     /// from the start.
     pub fn start(backends: Vec<RailRegistration>, queue_depth: usize) -> anyhow::Result<RailSet> {
-        let mut rails = Vec::with_capacity(backends.len());
-        for (index, RailRegistration { backend, dead, segments, time }) in backends.into_iter().enumerate() {
-            let (tx, rx) = crossbeam_channel::bounded(queue_depth.max(1));
+        let mut receivers = Vec::new();
+        let mut set = RailSet { rails: Vec::with_capacity(backends.len()) };
+        for (index, RailRegistration { backend, local, dead, segments, time }) in backends.into_iter().enumerate() {
+            let jobs = if dead {
+                None
+            } else {
+                let (tx, rx) = crossbeam_channel::bounded(queue_depth.max(1));
+                receivers.push((index, rx));
+                Some(tx)
+            };
             let registered_bytes = segments.iter().map(|s| s.len as u64).sum();
-            let rail = Arc::new(Rail {
+            set.rails.push(Arc::new(Rail {
                 index,
                 device: backend.device().to_string(),
                 backend: RwLock::new(Some(backend)),
-                jobs: Mutex::new(Some(tx)),
+                local,
+                jobs: Mutex::new(jobs),
                 thread: Mutex::new(None),
-                poisoned: AtomicBool::new(dead),
+                poisoned: AtomicBool::new(false),
                 counters: RailCounters::default(),
                 segments,
                 registration_time: time,
                 registration: Mutex::new(RegistrationProgress { registered_bytes, deregistered_segments: 0, deregistration_time: None }),
                 shutdown: Mutex::new(None),
-            });
-            let worker = rail.clone();
-            let handle = std::thread::Builder::new().name(format!("kvpool-rail-{index}")).spawn(move || serve(worker, rx))?;
-            *rail.thread.lock() = Some(handle);
-            rails.push(rail);
+            }));
         }
-        Ok(RailSet { rails })
+        for (index, rx) in receivers {
+            let rail = &set.rails[index];
+            match rail.spawn(rx) {
+                Ok(handle) => *rail.thread.lock() = Some(handle),
+                Err(e) => {
+                    set.shutdown(None);
+                    return Err(e).with_context(|| format!("start rail worker {index}"));
+                }
+            }
+        }
+        for rail in &set.rails {
+            if !rail.up() {
+                rail.teardown(None);
+            }
+        }
+        Ok(set)
     }
 
     pub fn len(&self) -> usize {
@@ -385,23 +415,30 @@ impl RailSet {
 
     /// Closes the job queues. Each worker drains its rail before deregistering
     /// its segments. Returns the number of workers still running at the deadline.
-    pub fn shutdown(&self, local: &Arc<dyn LocalPool>, timeout: Duration) -> usize {
+    pub fn shutdown(&self, timeout: Option<Duration>) -> usize {
         const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
         let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = timeout.map(|t| start + t);
         let (done, finished) = crossbeam_channel::bounded(0);
         for r in &self.rails {
-            *r.shutdown.lock() = Some(RailShutdown { local: local.clone(), deadline, done: done.clone() });
+            if r.thread.lock().is_some() {
+                *r.shutdown.lock() = Some(RailShutdown { deadline, _done: done.clone() });
+            }
         }
         drop(done);
         for r in &self.rails {
             r.jobs.lock().take();
         }
+        for r in &self.rails {
+            if r.thread.lock().is_none() {
+                r.teardown(deadline);
+            }
+        }
         let mut next_progress = start + PROGRESS_INTERVAL;
         let timed_out = loop {
-            match finished.recv_deadline(next_progress.min(deadline)) {
+            match finished.recv_deadline(deadline.map_or(next_progress, |t| t.min(next_progress))) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
-                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => break true,
+                Err(RecvTimeoutError::Timeout) if deadline.is_some_and(|t| Instant::now() >= t) => break true,
                 Err(RecvTimeoutError::Timeout) => {
                     for r in &self.rails {
                         r.log_deregistration_progress();
@@ -421,7 +458,7 @@ impl RailSet {
             }
         }
         if remaining > 0 {
-            warn!(timeout_ms = timeout.as_millis() as u64, remaining, "host pool deregistration timed out; proceeding with shutdown");
+            warn!(timeout_ms = timeout.unwrap_or_default().as_millis() as u64, remaining, "host pool deregistration timed out; proceeding with shutdown");
         }
         remaining
     }
@@ -476,9 +513,9 @@ fn serve(rail: Arc<Rail>, jobs: Receiver<RailJob>) {
                     i += 1;
                     continue;
                 }
-                Ok(false) => Err(format!("RDMA read on {} timed out", rail.device())),
+                Ok(false) => Err(anyhow::anyhow!("RDMA read on {} timed out", rail.device())),
                 Ok(true) => Ok(()),
-                Err(e) => Err(format!("RDMA read on {} failed: {e:#}", rail.device())),
+                Err(e) => Err(e.context(format!("RDMA read on {} failed", rail.device()))),
             };
             let a = active.swap_remove(i);
             finish(&rail, a, result);
@@ -486,7 +523,7 @@ fn serve(rail: Arc<Rail>, jobs: Receiver<RailJob>) {
     }
     let shutdown = rail.shutdown.lock().take();
     if let Some(shutdown) = shutdown {
-        rail.teardown(shutdown);
+        rail.teardown(shutdown.deadline);
     }
 }
 
@@ -497,6 +534,11 @@ fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
         let _ = job.done.send((job.tag, RailResult::Failed(format!("rail {} is out of service", rail.device()))));
         return;
     }
+    if Instant::now() >= job.deadline {
+        rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let _ = job.done.send((job.tag, RailResult::Failed(format!("RDMA read on {} expired in the queue", rail.device()))));
+        return;
+    }
     // SAFETY: the puller keeps the destination fills and the source read
     // lease until the completion for this job is sent, which happens only
     // after the request has been released.
@@ -505,22 +547,30 @@ fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
         Ok(xfer) => active.push(Active { xfer, deadline: job.deadline, started: Instant::now(), bytes, done: job.done, tag: job.tag }),
         Err(e) => {
             rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            rail.counters.failures.fetch_add(1, Ordering::Relaxed);
-            let _ = job.done.send((job.tag, RailResult::Failed(format!("post on {}: {e:#}", rail.device()))));
+            let error = format!("post on {}: {e:#}", rail.device());
+            let result = if e.is::<UnprovenDma>() { poison(rail, error) } else {
+                rail.counters.failures.fetch_add(1, Ordering::Relaxed);
+                RailResult::Failed(error)
+            };
+            let _ = job.done.send((job.tag, result));
         }
     }
 }
 
-fn finish(rail: &Rail, a: Active, result: Result<(), String>) {
+fn poison(rail: &Rail, error: String) -> RailResult {
+    rail.poisoned.store(true, Ordering::Release);
+    rail.counters.failures.fetch_add(1, Ordering::Relaxed);
+    error!(rail = rail.device(), error, "RDMA completion unproven; rail taken out of service and its destination slots retired");
+    RailResult::Poisoned(error)
+}
+
+fn finish(rail: &Rail, a: Active, result: anyhow::Result<()>) {
     rail.counters.queued_bytes.fetch_sub(a.bytes, Ordering::Relaxed);
     let took_ms = a.started.elapsed().as_secs_f64() * 1e3;
     let released = a.xfer.release();
     let outcome = match (result, released) {
-        (_, Err(e)) => {
-            rail.poisoned.store(true, Ordering::Release);
-            error!(rail = rail.device(), error = %format!("{e:#}"), "RDMA request release failed; rail taken out of service and its destination slots retired");
-            RailResult::Poisoned(format!("release on {}: {e:#}", rail.device()))
-        }
+        (_, Err(e)) => poison(rail, format!("release on {}: {e:#}", rail.device())),
+        (Err(e), Ok(())) if e.is::<UnprovenDma>() => poison(rail, format!("read on {}: {e:#}", rail.device())),
         (Ok(()), Ok(())) => {
             rail.counters.bytes.fetch_add(a.bytes, Ordering::Relaxed);
             rail.counters.ops.fetch_add(1, Ordering::Relaxed);
@@ -533,8 +583,8 @@ fn finish(rail: &Rail, a: Active, result: Result<(), String>) {
         }
         (Err(e), Ok(())) => {
             rail.counters.failures.fetch_add(1, Ordering::Relaxed);
-            debug!(rail = rail.device(), error = %e, "RDMA read failed");
-            RailResult::Failed(e)
+            debug!(rail = rail.device(), error = %format!("{e:#}"), "RDMA read failed");
+            RailResult::Failed(format!("{e:#}"))
         }
     };
     let _ = a.done.send((a.tag, outcome));
