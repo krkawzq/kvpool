@@ -20,7 +20,7 @@ use anyhow::{bail, ensure, Result};
 use parking_lot::Mutex;
 use tracing::error;
 
-use super::rails::{RailBackend, ReadOp, RemoteId, Xfer};
+use super::rails::{RailBackend, ReadOp, RemoteId, UnprovenDma, Xfer};
 
 #[allow(non_camel_case_types)]
 mod ffi {
@@ -275,12 +275,12 @@ impl RailBackend for NixlRail {
         // The request holds its own copy of the descriptors.
         self.dlists.lock().push((local, far));
         let req = made?;
-        let xfer = NixlXfer { agent: self.agent.clone(), req };
         let st = unsafe { ffi::nixl_capi_post_xfer_req(self.agent.0, req, std::ptr::null_mut()) };
+        let xfer = NixlXfer { agent: self.agent.clone(), req, completed: st == ffi::SUCCESS };
         if st != ffi::SUCCESS && st != ffi::IN_PROG {
-            // Releasing an unposted request is safe; a failure poisons.
-            Box::new(xfer).release()?;
-            bail!("post transfer failed with NIXL status {st}");
+            // UCX posts descriptors individually. On error it can free a
+            // pending request without flushing previously posted reads.
+            return Err(xfer.retain(format!("post transfer failed with NIXL status {st}")));
         }
         Ok(Box::new(xfer))
     }
@@ -289,6 +289,14 @@ impl RailBackend for NixlRail {
 struct NixlXfer {
     agent: Arc<AgentHandle>,
     req: ffi::xfer_req,
+    completed: bool,
+}
+
+impl NixlXfer {
+    fn retain(self, reason: String) -> anyhow::Error {
+        std::mem::forget(self);
+        UnprovenDma(reason).into()
+    }
 }
 
 // SAFETY: see `AgentHandle`; the request is used by one thread at a time.
@@ -296,31 +304,37 @@ unsafe impl Send for NixlXfer {}
 
 impl Xfer for NixlXfer {
     fn poll(&mut self) -> Result<bool> {
+        if self.completed {
+            return Ok(true);
+        }
         match unsafe { ffi::nixl_capi_get_xfer_status(self.agent.0, self.req) } {
-            ffi::SUCCESS => Ok(true),
+            ffi::SUCCESS => {
+                self.completed = true;
+                Ok(true)
+            }
             ffi::IN_PROG => Ok(false),
-            st => bail!("transfer failed with NIXL status {st}"),
+            st => Err(UnprovenDma(format!("transfer failed with NIXL status {st}")).into()),
         }
     }
 
     fn release(self: Box<Self>) -> Result<()> {
-        // A request that cannot be aborted yet may still finish; give it a
-        // moment before declaring the DMA state unknown.
+        // Releasing a handle reports cleanup status. Only a successful
+        // transfer status proves that UCX completed the endpoint flush.
         let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let st = unsafe { ffi::nixl_capi_release_xfer_req(self.agent.0, self.req) };
-            if st == ffi::SUCCESS {
-                unsafe { ffi::nixl_capi_destroy_xfer_req(self.req) };
-                return Ok(());
+        if !self.completed {
+            loop {
+                match unsafe { ffi::nixl_capi_get_xfer_status(self.agent.0, self.req) } {
+                    ffi::SUCCESS => break,
+                    ffi::IN_PROG if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                    st => return Err((*self).retain(format!("transfer completion unconfirmed with NIXL status {st}"))),
+                }
             }
-            if Instant::now() >= deadline {
-                // The DMA may still run: keep the request and its agent alive.
-                std::mem::forget(self.agent.clone());
-                std::mem::forget(self);
-                bail!("release transfer failed with NIXL status {st}");
-            }
-            unsafe { ffi::nixl_capi_get_xfer_status(self.agent.0, self.req) };
-            std::thread::sleep(Duration::from_millis(1));
         }
+        let st = unsafe { ffi::nixl_capi_release_xfer_req(self.agent.0, self.req) };
+        if st != ffi::SUCCESS {
+            return Err((*self).retain(format!("release transfer failed with NIXL status {st}")));
+        }
+        unsafe { ffi::nixl_capi_destroy_xfer_req(self.req) };
+        Ok(())
     }
 }

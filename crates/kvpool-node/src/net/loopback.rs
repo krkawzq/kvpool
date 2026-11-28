@@ -15,6 +15,10 @@ use anyhow::{bail, ensure, Context};
 use parking_lot::Mutex;
 
 use super::rails::{RailBackend, ReadOp, RemoteId, Xfer};
+use crate::iface::LocalPool;
+
+#[cfg(test)]
+use super::rails::UnprovenDma;
 
 /// Fault switches of one rail of one node.
 #[derive(Default)]
@@ -37,6 +41,20 @@ pub struct Faults {
     pub delay_ms: AtomicU64,
     /// Reads performed.
     pub reads: AtomicU64,
+    #[cfg(test)]
+    pub fail_after_reads: AtomicU32,
+    #[cfg(test)]
+    pub unproven_completion: AtomicBool,
+    #[cfg(test)]
+    pub release_successes: AtomicU64,
+    #[cfg(test)]
+    pub before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub fail_register_after: AtomicU32,
+    #[cfg(test)]
+    pub fail_metadata: AtomicBool,
+    #[cfg(test)]
+    pub fail_worker_start: AtomicBool,
     #[cfg(test)]
     pub registrations: Mutex<Vec<(usize, usize)>>,
     #[cfg(test)]
@@ -61,13 +79,12 @@ pub fn faults(node: &str, rail: usize) -> Arc<Faults> {
 
 struct Agent {
     regions: Mutex<Vec<(u64, u64)>>,
+    _local: Option<Arc<dyn LocalPool>>,
 }
 
-impl Agent {
-    fn covers(&self, addr: u64, len: u64) -> bool {
-        let Some(end) = addr.checked_add(len) else { return false };
-        self.regions.lock().iter().any(|&(base, n)| addr >= base && end <= base + n)
-    }
+fn covers(regions: &[(u64, u64)], addr: u64, len: u64) -> bool {
+    let Some(end) = addr.checked_add(len) else { return false };
+    regions.iter().any(|&(base, n)| addr >= base && end <= base + n)
 }
 
 fn agents() -> &'static Mutex<HashMap<String, Weak<Agent>>> {
@@ -84,9 +101,13 @@ pub struct Loopback {
 
 impl Loopback {
     pub fn new(node: &str, rail: usize, device: &str) -> Loopback {
+        Self::with_pool(node, rail, device, None)
+    }
+
+    pub(crate) fn with_pool(node: &str, rail: usize, device: &str, local: Option<Arc<dyn LocalPool>>) -> Loopback {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let name = format!("{node}/{device}/{rail}/{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let agent = Arc::new(Agent { regions: Mutex::new(Vec::new()) });
+        let agent = Arc::new(Agent { regions: Mutex::new(Vec::new()), _local: local });
         agents().lock().insert(name.clone(), Arc::downgrade(&agent));
         Loopback { device: device.to_string(), name, agent, faults: faults(node, rail) }
     }
@@ -105,6 +126,11 @@ impl RailBackend for Loopback {
 
     unsafe fn register(&self, base: *mut u8, len: usize) -> anyhow::Result<()> {
         ensure!(!base.is_null() && len > 0, "empty region");
+        #[cfg(test)]
+        {
+            let limit = self.faults.fail_register_after.load(Ordering::Relaxed) as usize;
+            ensure!(limit == 0 || self.faults.registrations.lock().len() < limit, "injected registration failure");
+        }
         self.agent.regions.lock().push((base as u64, len as u64));
         #[cfg(test)]
         self.faults.registrations.lock().push((base as usize, len));
@@ -129,6 +155,8 @@ impl RailBackend for Loopback {
     }
 
     fn metadata(&self) -> anyhow::Result<Vec<u8>> {
+        #[cfg(test)]
+        ensure!(!self.faults.fail_metadata.load(Ordering::Relaxed), "injected metadata failure");
         Ok(self.name.as_bytes().to_vec())
     }
 
@@ -148,13 +176,22 @@ impl RailBackend for Loopback {
             bail!("injected post failure");
         }
         let peer = agents().lock().get(&**remote).and_then(Weak::upgrade).with_context(|| format!("loopback agent {remote} is gone"))?;
-        for op in ops {
-            ensure!(peer.covers(op.remote, op.len), "remote range {:#x}+{} is not registered by {remote}", op.remote, op.len);
-            ensure!(self.agent.covers(op.local, op.len), "local range {:#x}+{} is not registered", op.local, op.len);
+        #[cfg(test)]
+        if let Some(before) = self.faults.before_read.lock().take() {
+            before();
         }
         let delay = self.faults.delay_ms.load(Ordering::Relaxed);
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        for op in ops {
+            ensure!(covers(&self.agent.regions.lock(), op.local, op.len), "local range {:#x}+{} is not registered", op.local, op.len);
+        }
+        // Keep the source registered throughout the copy. The agent's pool
+        // reference also covers a read racing source backend teardown.
+        let regions = peer.regions.lock();
+        for op in ops {
+            ensure!(covers(&regions, op.remote, op.len), "remote range {:#x}+{} is not registered by {remote}", op.remote, op.len);
         }
         let stall = self.faults.stall.load(Ordering::Relaxed);
         if !stall {
@@ -168,6 +205,10 @@ impl RailBackend for Loopback {
                     unsafe { *(op.local as *mut u8) ^= 0xff };
                 }
                 self.faults.reads.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                if self.faults.fail_after_reads.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok_and(|n| n == 1) {
+                    return Err(UnprovenDma("injected error posting a later read".into()).into());
+                }
             }
         }
         Ok(Box::new(LoopbackXfer { done: !stall, fail: self.faults.fail_completion.load(Ordering::Relaxed), faults: self.faults.clone() }))
@@ -182,6 +223,10 @@ struct LoopbackXfer {
 
 impl Xfer for LoopbackXfer {
     fn poll(&mut self) -> anyhow::Result<bool> {
+        #[cfg(test)]
+        if self.faults.unproven_completion.load(Ordering::Relaxed) {
+            return Err(UnprovenDma("injected abnormal completion".into()).into());
+        }
         if self.fail {
             bail!("injected completion failure");
         }
@@ -193,6 +238,8 @@ impl Xfer for LoopbackXfer {
             std::mem::forget(self);
             bail!("injected release failure");
         }
+        #[cfg(test)]
+        self.faults.release_successes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }

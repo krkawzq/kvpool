@@ -361,11 +361,24 @@ impl Node {
         self.shutdown.load(Ordering::Acquire)
     }
 
+    pub(crate) fn begin_draining(&self) {
+        self.draining.store(true, Ordering::Release);
+        if let Some(remote) = self.remote() {
+            remote.begin_draining();
+        }
+    }
+
+    pub(crate) fn wait_peer_reads(&self) {
+        if let Some(remote) = self.remote() {
+            remote.wait_peer_reads();
+        }
+    }
+
     /// Stops starting write-backs and waits until the write-backs,
     /// promotions and remote fills in flight have finished, at most
     /// `timeout`. Returns whether everything finished.
     pub fn drain(&self, timeout: Duration) -> bool {
-        self.draining.store(true, Ordering::Release);
+        self.begin_draining();
         let deadline = Instant::now() + timeout;
         loop {
             let busy = self.wb_inflight.load(Ordering::Acquire) > 0
@@ -389,6 +402,7 @@ impl Node {
     /// Shuts down and returns the number of rail workers still running at the deadline.
     pub fn shutdown_with_status(&self) -> usize {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.begin_draining();
             let remaining = self.remote().map_or(0, |r| r.shutdown_with_status());
             self.wb_wake.notify();
             return remaining;

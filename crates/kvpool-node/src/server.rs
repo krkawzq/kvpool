@@ -52,9 +52,13 @@ impl Stream {
     }
 
     fn shutdown(&self) {
+        self.shutdown_side(Shutdown::Both);
+    }
+
+    fn shutdown_side(&self, side: Shutdown) {
         let _ = match self {
-            Stream::Unix(s) => s.shutdown(Shutdown::Both),
-            Stream::Tcp(s) => s.shutdown(Shutdown::Both),
+            Stream::Unix(s) => s.shutdown(side),
+            Stream::Tcp(s) => s.shutdown(side),
         };
     }
 }
@@ -86,10 +90,15 @@ impl Write for Stream {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+struct Connection {
+    stream: Stream,
+    peer: bool,
+}
+
 struct Ctx {
     node: Arc<Node>,
     stop: AtomicBool,
-    conns: Mutex<HashMap<u64, Stream>>,
+    conns: Mutex<HashMap<u64, Connection>>,
     next_conn: AtomicU64,
     pool: Mutex<Option<Sender<Job>>>,
     /// `None` accepts any TCP peer.
@@ -167,19 +176,29 @@ impl Server {
         }
     }
 
-    /// Stops accepting, closes every connection (releasing its sessions) and
-    /// waits for them to finish.
+    /// Stops accepting, lets already granted peer reads finish, then closes
+    /// every connection and waits for its session to finish.
     pub fn shutdown(mut self) {
+        self.ctx.node.begin_draining();
         self.ctx.stop.store(true, Ordering::Release);
         for t in self.accept.drain(..) {
             let _ = t.join();
         }
-        for s in self.ctx.conns.lock().values() {
-            s.shutdown();
+        for c in self.ctx.conns.lock().values().filter(|c| !c.peer) {
+            c.stream.shutdown();
+        }
+        self.ctx.node.wait_peer_reads();
+        for c in self.ctx.conns.lock().values() {
+            // Peer releases are handled on the reader. Let its writer
+            // flush the last reply before closing the connection.
+            c.stream.shutdown_side(if c.peer { Shutdown::Read } else { Shutdown::Both });
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.ctx.conns.lock().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        for c in self.ctx.conns.lock().values() {
+            c.stream.shutdown();
         }
         self.ctx.pool.lock().take();
         for t in self.workers.drain(..) {
@@ -266,7 +285,7 @@ fn spawn_conn(ctx: &Arc<Ctx>, stream: Stream, transport: Transport) {
     let id = ctx.next_conn.fetch_add(1, Ordering::Relaxed);
     match stream.try_clone() {
         Ok(c) => {
-            ctx.conns.lock().insert(id, c);
+            ctx.conns.lock().insert(id, Connection { stream: c, peer: false });
         }
         Err(e) => {
             warn!(error = %e, "cannot track connection");
@@ -275,7 +294,7 @@ fn spawn_conn(ctx: &Arc<Ctx>, stream: Stream, transport: Transport) {
     }
     let ctx2 = ctx.clone();
     let spawned = std::thread::Builder::new().name("conn".into()).spawn(move || {
-        if let Err(e) = serve_conn(&ctx2, stream, transport) {
+        if let Err(e) = serve_conn(&ctx2, id, stream, transport) {
             debug!(error = %e, "connection ended with an error");
         }
         ctx2.conns.lock().remove(&id);
@@ -351,11 +370,16 @@ fn hello(ctx: &Ctx, stream: &mut Stream, transport: Transport) -> Result<Option<
     }
 }
 
-fn serve_conn(ctx: &Arc<Ctx>, mut stream: Stream, transport: Transport) -> Result<()> {
+fn serve_conn(ctx: &Arc<Ctx>, id: u64, mut stream: Stream, transport: Transport) -> Result<()> {
     let Some((s, rx)) = hello(ctx, &mut stream, transport)? else {
         stream.shutdown();
         return Ok(());
     };
+    if s.role == Role::Peer {
+        if let Some(c) = ctx.conns.lock().get_mut(&id) {
+            c.peer = true;
+        }
+    }
     let mut wstream = stream.try_clone()?;
     let out = s.out.clone();
     let writer = std::thread::Builder::new().name("conn-w".into()).spawn(move || {
@@ -507,14 +531,13 @@ fn dispatch(ctx: &Arc<Ctx>, s: &Arc<Session>, req_id: u64, req: DaemonRequest) {
             }));
         }
         req @ (DaemonRequest::NetHello(_) | DaemonRequest::PeerAcquire(_) | DaemonRequest::PeerRelease(_)) => {
-            let (n, s) = (node.clone(), s.clone());
-            ctx.spawn_job(Box::new(move || {
-                let r = match n.remote() {
-                    Some(remote) => remote.handle_peer(s.id, req),
-                    None => unsupported(),
-                };
-                finish(&s, req_id, r);
-            }));
+            // Serialize lease operations with the connection's session
+            // close, including when the server stops reading requests.
+            let r = match node.remote() {
+                Some(remote) => remote.handle_peer(s.id, req),
+                None => unsupported(),
+            };
+            finish(s, req_id, r);
         }
     }
 }

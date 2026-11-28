@@ -23,9 +23,10 @@ use kvpool_core::pool::SlotClass;
 use kvpool_core::{BlockKey, GroupKind, GroupSpec, LeaseId, LoadReport, ReplicaName, ReplicaSpec, Replication, ReservationId, Schema};
 use kvpool_proto::frame::{read_frame, recv_frame_with_fds, write_frame};
 use kvpool_proto::hello::{Hello, Role};
+use kvpool_proto::peer::{PeerAcquire, PeerRelease};
 use kvpool_proto::session::{Batch, LeaseView, Op, OpResult, PrefixState, SessionEvent};
 use kvpool_proto::stream::Subscribe;
-use kvpool_proto::{DaemonRequest, DaemonResponse, Flags};
+use kvpool_proto::{DaemonRequest, DaemonResponse, Flags, WireError};
 
 const GROUP: u32 = 0;
 /// Data bytes per block: one 8 KiB slot with its header.
@@ -162,9 +163,18 @@ impl Daemon {
 
     /// SIGTERM, then waits for a clean exit.
     fn stop(&mut self) {
-        let mut child = self.child.take().expect("running");
+        self.signal_stop();
+        self.wait_stop();
+    }
+
+    fn signal_stop(&self) {
+        let child = self.child.as_ref().expect("running");
         // SAFETY: signals our own child.
         unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    }
+
+    fn wait_stop(&mut self) {
+        let mut child = self.child.take().expect("running");
         let end = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(s) = child.try_wait().unwrap() {
@@ -600,6 +610,31 @@ fn a_daemon_serves_sessions_writes_back_and_recovers_after_a_restart() {
     worker.release(2);
     drop((worker, pool, router));
     d.stop();
+}
+
+#[test]
+fn peer_can_release_an_existing_grant_during_daemon_shutdown() {
+    let dir = scratch();
+    let mut spec = Spec::new("draining-source");
+    spec.rails = vec!["loopback".into()];
+    let mut daemon = Daemon::start(dir.path(), &spec);
+    let keys = prompt(28, 2);
+    let (mut worker, pool) = daemon.worker();
+    assert_eq!(worker.store(&pool, 1, &keys), 2);
+    let mut peer = daemon.tcp(Role::Peer);
+    let acquire = |id| DaemonRequest::PeerAcquire(PeerAcquire { lease: LeaseId(id), keys: keys.as_slice().into(), ttl_ms: 5_000 });
+    let DaemonResponse::PeerGrant(grant) = peer.call(acquire(1)) else { panic!("expected a read lease") };
+    assert_eq!(grant.slots.len(), 2);
+
+    daemon.signal_stop();
+    wait_until("peer listener to close", Duration::from_secs(2), || TcpStream::connect(&daemon.peer).is_err());
+    assert!(matches!(peer.call(acquire(2)), DaemonResponse::Error(WireError::Unsupported { .. })));
+    assert!(!daemon.log_text().contains("deregistering host pool"));
+    let DaemonResponse::PeerReleased(released) = peer.call(DaemonRequest::PeerRelease(PeerRelease { lease: grant.lease, read_bytes: 0 })) else { panic!("expected a release reply") };
+    assert!(released.intact);
+    daemon.wait_stop();
+    let log = daemon.log_text();
+    assert!(log.find("peer read lease drain finished").unwrap() < log.find("deregistering host pool").unwrap(), "{log}");
 }
 
 /// Two daemons over the `ucx` rail: blocks stored on one are found through

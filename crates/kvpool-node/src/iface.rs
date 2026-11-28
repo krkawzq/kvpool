@@ -226,6 +226,10 @@ pub trait RemotePlane: Send + Sync {
     /// Drops the peer leases of a closed connection.
     fn close_session(&self, session: SessionId);
     fn net_stats(&self) -> NetStats;
+    /// Stops admission of peer read leases and local pulls.
+    fn begin_draining(&self) {}
+    /// Waits for read leases to be released or reach their TTL.
+    fn wait_peer_reads(&self) {}
     fn shutdown(&self);
     /// Shuts down and returns the number of rail workers still running at the deadline.
     fn shutdown_with_status(&self) -> usize {
