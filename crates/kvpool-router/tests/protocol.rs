@@ -263,7 +263,8 @@ fn routes_holds_and_replies_out_of_order() {
     http.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     let mut body = String::new();
     http.read_to_string(&mut body).unwrap();
-    assert!(body.starts_with("HTTP/1.1 200") && body.contains("kvpool_router_info{role=\"primary\",version=\"2.0.0\"} 1"), "{body}");
+    assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+    assert!(body.contains(concat!("kvpool_router_info{role=\"primary\",version=\"", env!("CARGO_PKG_VERSION"), "\"} 1")), "{body}");
     assert!(body.contains("# TYPE kvpool_router_route_seconds histogram"));
     svc.shutdown();
 }

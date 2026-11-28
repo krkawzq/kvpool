@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kvpool-dynamo"
-version = "2.0.0"
+version = "2.1.0"
 description = "Dynamo frontend placement plugin for kvpool v2"
 requires-python = ">=3.10"
-dependencies = ["kvpool==2.0.0"]
+dependencies = ["kvpool==2.1.0"]
 
 [project.optional-dependencies]
 # kvpool_dynamo.testing (the fake router) and the tests.

@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 #define KVPOOL_VERSION_MAJOR 2
-#define KVPOOL_VERSION_MINOR 0
+#define KVPOOL_VERSION_MINOR 1
 #define KVPOOL_VERSION_PATCH 0
 #define KVPOOL_PROTO_MAJOR 2
 

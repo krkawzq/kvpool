@@ -181,7 +181,7 @@ fn every_daemon_response_round_trips() {
             active: false,
         }),
         DaemonResponse::Batch(BatchReply { results }),
-        DaemonResponse::Stats(StatsReply { counters, info: BTreeMap::from([("version".into(), "2.0.0".into())]) }),
+        DaemonResponse::Stats(StatsReply { counters, info: BTreeMap::from([("version".into(), env!("CARGO_PKG_VERSION").into())]) }),
         DaemonResponse::NetHello(NetHelloReply {
             node: "n1".into(),
             epoch: PoolEpoch(5),

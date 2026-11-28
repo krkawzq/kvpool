@@ -214,7 +214,7 @@ mod tests {
         let mut e = Exposition::new();
         e.counter("kvpool_router_routes_total", &[("result", "routed"), ("cacheable", "true")], 3.0);
         e.histogram("kvpool_router_route_seconds", &[], &h);
-        e.gauge("kvpool_router_info", &[("version", "2.0.0"), ("role", "pri\"mary")], 1.0);
+        e.gauge("kvpool_router_info", &[("version", env!("CARGO_PKG_VERSION")), ("role", "pri\"mary")], 1.0);
         assert_eq!(e.map["kvpool_router_routes_total{cacheable=\"true\",result=\"routed\"}"], 3.0);
         assert_eq!(e.map["kvpool_router_route_seconds_count"], 4.0);
         assert!(e.text.contains("# TYPE kvpool_router_route_seconds histogram"));

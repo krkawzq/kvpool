@@ -19,6 +19,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{ClassId, PoolEpoch};
 
+/// Maximum bytes handled by one operation that holds the process's mmap lock.
+pub const LOCKED_SPAN: usize = 1 << 30;
+
+/// Splits `[0, len)` into ordered, contiguous `(offset, length)` spans to bound
+/// the work done under the mmap lock by each call, such as page population.
+/// Each span begins at an offset aligned to `align` and is at most
+/// [`LOCKED_SPAN`] bytes long. The final span may be shorter or unaligned in length.
+///
+/// # Panics
+///
+/// Panics if `align` is not a power of two or exceeds [`LOCKED_SPAN`].
+pub fn locked_spans(len: usize, align: usize) -> impl Iterator<Item = (usize, usize)> {
+    assert!(align.is_power_of_two() && align <= LOCKED_SPAN, "alignment must be a power of two at most LOCKED_SPAN");
+    (0..len).step_by(LOCKED_SPAN).map(move |offset| (offset, (len - offset).min(LOCKED_SPAN)))
+}
+
 /// One slot class as announced in the daemon's hello reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotClass {
@@ -107,6 +123,30 @@ impl HostPoolView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locked_spans_cover_aligned_ranges() {
+        for align in [1, 4096, 2 << 20, LOCKED_SPAN] {
+            assert!(locked_spans(0, align).next().is_none());
+            for len in [1, align, LOCKED_SPAN - 1, LOCKED_SPAN, 2 * LOCKED_SPAN, 2 * LOCKED_SPAN + 17] {
+                let mut end = 0;
+                for (offset, span_len) in locked_spans(len, align) {
+                    assert_eq!(offset, end);
+                    assert_eq!(offset % align, 0);
+                    assert!((1..=LOCKED_SPAN).contains(&span_len));
+                    end += span_len;
+                }
+                assert_eq!(end, len);
+            }
+        }
+    }
+
+    #[test]
+    fn locked_spans_reject_invalid_alignment() {
+        for align in [0, 3, 2 * LOCKED_SPAN] {
+            assert!(std::panic::catch_unwind(|| locked_spans(1, align)).is_err());
+        }
+    }
 
     #[test]
     fn slot_addresses_follow_segments() {

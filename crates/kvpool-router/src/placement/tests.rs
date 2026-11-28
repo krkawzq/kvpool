@@ -428,7 +428,7 @@ fn stats_use_the_registry_names() {
     h.router.observe_route_seconds(0.0002);
     let st = h.router.stats(h.now);
     for name in [
-        "kvpool_router_info{role=\"primary\",version=\"2.0.0\"}",
+        concat!("kvpool_router_info{role=\"primary\",version=\"", env!("CARGO_PKG_VERSION"), "\"}"),
         "kvpool_router_active",
         "kvpool_router_route_seconds_count",
         "kvpool_router_routes_total{cacheable=\"true\",result=\"routed\"}",

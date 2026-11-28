@@ -11,16 +11,16 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-kvpool-core = { path = "crates/kvpool-core", version = "2.0.0" }
-kvpool-proto = { path = "crates/kvpool-proto", version = "2.0.0" }
-kvpool-sdk = { path = "crates/kvpool-sdk", version = "2.0.0" }
-kvpool-cuda = { path = "crates/kvpool-cuda", version = "2.0.0" }
+kvpool-core = { path = "crates/kvpool-core", version = "2.1.0" }
+kvpool-proto = { path = "crates/kvpool-proto", version = "2.1.0" }
+kvpool-sdk = { path = "crates/kvpool-sdk", version = "2.1.0" }
+kvpool-cuda = { path = "crates/kvpool-cuda", version = "2.1.0" }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.5"
