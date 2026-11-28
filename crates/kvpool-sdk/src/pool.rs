@@ -2,8 +2,8 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use kvpool_core::pool::{locked_spans, MappedClass, MappedSegment};
 use kvpool_core::{HostPoolView, PoolEpoch};
@@ -22,17 +22,12 @@ struct Region {
     page: usize,
 }
 
-/// Limits the work under the mmap lock while respecting the mapping's page size.
-///
-/// # Safety
-///
-/// Each region must be a live mapping of exactly that range, used by no one
-/// and unmapped by no one else.
-unsafe fn unmap(regions: &[Region]) {
-    for &Region { addr, len, page } in regions {
-        for (offset, span_len) in locked_spans(len, page) {
-            // SAFETY: this span is a page-aligned piece of the caller's region.
-            unsafe { libc::munmap((addr + offset) as *mut libc::c_void, span_len) };
+impl Drop for Region {
+    fn drop(&mut self) {
+        for (offset, span_len) in locked_spans(self.len, self.page) {
+            // SAFETY: this region owns the mapping, and this page-aligned
+            // span has no remaining users.
+            unsafe { libc::munmap((self.addr + offset) as *mut libc::c_void, span_len) };
         }
     }
 }
@@ -45,22 +40,9 @@ impl Drop for Mapping {
         }
         // The last user may be a thread the engine cannot afford to stall
         // (the remapping caller, a copy thread): a large populated mapping
-        // takes seconds to unmap. Inline only if no thread can be started.
-        let held = Arc::new(Mutex::new(Some(regions)));
-        let theirs = held.clone();
-        let spawned = std::thread::Builder::new().name("kvpool-munmap".into()).spawn(move || {
-            if let Some(r) = theirs.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                // SAFETY: regions of successful mmaps whose last owner is
-                // gone; taken out once, so unmapped once.
-                unsafe { unmap(&r) }
-            }
-        });
-        if spawned.is_err() {
-            if let Some(r) = held.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                // SAFETY: as above.
-                unsafe { unmap(&r) }
-            }
-        }
+        // takes seconds to unmap. If spawning fails, dropping the closure
+        // drops the regions here.
+        let _ = std::thread::Builder::new().name("kvpool-munmap".into()).spawn(move || drop(regions));
     }
 }
 
@@ -68,8 +50,7 @@ impl Drop for Mapping {
 struct PopulateSpan {
     base: usize,
     len: usize,
-    fd: RawFd,
-    offset: usize,
+    page: usize,
 }
 
 impl PopulateSpan {
@@ -84,20 +65,13 @@ impl PopulateSpan {
     fn populate(self, advise: &impl Fn(Self) -> io::Result<()>) -> io::Result<()> {
         match advise(self) {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                // SAFETY: attach owns this span exclusively and keeps the fd
-                // open. Replacing it preserves the shared file and offset.
-                let p = unsafe {
-                    libc::mmap(
-                        self.base as *mut libc::c_void,
-                        self.len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_POPULATE,
-                        self.fd,
-                        self.offset as libc::off_t,
-                    )
-                };
-                if p == libc::MAP_FAILED {
-                    return Err(io::Error::last_os_error());
+                for offset in (0..self.len).step_by(self.page) {
+                    // The CAS faults in a writable page and preserves stores
+                    // by other users of this shared memory.
+                    // SAFETY: attach owns the mapping and the byte is in this span.
+                    let byte = unsafe { &*((self.base + offset) as *const AtomicU8) };
+                    let value = byte.load(Ordering::Relaxed);
+                    let _ = byte.compare_exchange(value, value, Ordering::Relaxed, Ordering::Relaxed);
                 }
                 Ok(())
             }
@@ -182,7 +156,7 @@ impl PoolHandle {
     }
 
     fn attach_impl(info: &PoolInfo, fds: Vec<OwnedFd>, populate: bool, advise: impl Fn(PopulateSpan) -> io::Result<()> + Sync) -> Result<Self, SdkError> {
-        let mut mapping = Mapping { regions: Vec::new() };
+        let mut regions = Vec::new();
         let mut spans = Vec::new();
         let mut classes = Vec::with_capacity(info.classes.len());
         for class in &info.classes {
@@ -217,14 +191,14 @@ impl PoolHandle {
                     let page = mapping_page_size(fd)?;
                     let map_len = len.next_multiple_of(page);
                     // SAFETY: the file covers the logical bytes and the
-                    // result is checked and owned by `mapping`.
+                    // result is checked and owned by `regions`.
                     let p = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
                     if p == libc::MAP_FAILED {
                         return Err(io::Error::last_os_error().into());
                     }
-                    mapping.regions.push(Region { addr: p as usize, len: map_len, page });
+                    regions.push(Region { addr: p as usize, len: map_len, page });
                     if populate {
-                        spans.extend(locked_spans(map_len, page).map(|(offset, len)| PopulateSpan { base: p as usize + offset, len, fd, offset }));
+                        spans.extend(locked_spans(map_len, page).map(|(offset, len)| PopulateSpan { base: p as usize + offset, len, page }));
                     }
                     p as u64
                 };
@@ -242,15 +216,12 @@ impl PoolHandle {
                 segments,
             });
         }
-        if let Err(e) = populate_spans(&spans, advise) {
-            // SAFETY: population workers have joined, and none of the
-            // mappings have been published. Roll back before retrying.
-            unsafe { unmap(&std::mem::take(&mut mapping.regions)) };
-            return Err(e);
-        }
+        // The local regions are dropped synchronously on failure, after any
+        // population workers have joined.
+        populate_spans(&spans, advise)?;
         // The mapping keeps the memfd pages alive after population.
         drop(fds);
-        let view = HostPoolView { epoch: info.epoch, classes, owner: Some(Arc::new(mapping)) };
+        let view = HostPoolView { epoch: info.epoch, classes, owner: Some(Arc::new(Mapping { regions })) };
         Ok(PoolHandle { inner: Arc::new(Inner { info: info.clone(), view }) })
     }
 
@@ -279,16 +250,21 @@ mod tests {
     use super::*;
     use kvpool_core::pool::{SegmentInfo, SlotClass, LOCKED_SPAN};
     use kvpool_core::ClassId;
+    use std::ffi::CStr;
     use std::fs::File;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Mutex};
+    use std::time::{Duration, Instant};
 
-    pub(crate) fn memfd(len: u64) -> OwnedFd {
+    fn memfd(len: u64) -> OwnedFd {
+        named_memfd(c"kvpool-test", len)
+    }
+
+    fn named_memfd(name: &CStr, len: u64) -> OwnedFd {
         // SAFETY: creates and sizes an anonymous memory file we own.
         unsafe {
-            let fd = libc::memfd_create(c"kvpool-test".as_ptr(), libc::MFD_CLOEXEC);
+            let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
             assert!(fd >= 0);
             assert_eq!(libc::ftruncate(fd, len as i64), 0);
             OwnedFd::from_raw_fd(fd)
@@ -369,7 +345,7 @@ mod tests {
     #[test]
     fn populate_keeps_writes_through_the_shared_file() {
         const LEN: usize = 32 << 20;
-        const WRITE: usize = 1 << 20;
+        const TIMEOUT: Duration = Duration::from_secs(10);
         let class = SlotClass {
             id: ClassId(0),
             slot_bytes: LEN as u64,
@@ -379,45 +355,112 @@ mod tests {
             segments: vec![SegmentInfo { numa: 0, first_slot: 0, nslots: 1, fd_index: 0 }],
         };
         let info = PoolInfo { epoch: PoolEpoch(4), schema_fp: 1, header_bytes: 512, classes: vec![class] };
-        let file = File::from(memfd(LEN as u64));
-        let (ready, first_write) = mpsc::sync_channel(1);
-        let first_write = Mutex::new(first_write);
-        let done = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            let write_file = &file;
-            let stop = &done;
-            let writer = scope.spawn(move || {
-                let mut expected = Vec::with_capacity(LEN);
-                for offset in (0..LEN).step_by(WRITE) {
-                    let value = 1 + (offset / WRITE) as u8;
-                    write_file.write_all_at(&vec![value; WRITE], offset as u64).unwrap();
-                    expected.resize(offset + WRITE, value);
-                    if offset == 0 {
-                        ready.send(()).unwrap();
+        for fallback in [false, true] {
+            let fd = memfd(LEN as u64);
+            let page = mapping_page_size(fd.as_raw_fd()).unwrap();
+            let existing = PoolHandle::attach_with(&info, vec![fd.try_clone().unwrap()], false).unwrap();
+            let writer_addr = existing.slot_addr(8, 0).unwrap() as usize;
+            std::thread::scope(|scope| {
+                let (wrote, writer_progress) = mpsc::channel();
+                let (started, populate_started) = mpsc::channel();
+                let (stop, writer_stop) = mpsc::channel::<()>();
+                let writer = scope.spawn(move || {
+                    let write_pass = || {
+                        for offset in (0..LEN).step_by(page) {
+                            // SAFETY: existing outlives this writer; both
+                            // mappings access these bytes atomically.
+                            let byte = unsafe { &*((writer_addr + offset) as *const AtomicU8) };
+                            byte.fetch_add(1, Ordering::Relaxed);
+                        }
+                    };
+                    write_pass();
+                    let mut passes = 1u8;
+                    if wrote.send(()).is_err() || populate_started.recv_timeout(TIMEOUT).is_err() {
+                        return passes;
                     }
-                }
-                // Keep writing across population of the same shmem pages.
-                let mut value = 0x80;
-                loop {
-                    value ^= 1;
-                    write_file.write_all_at(&vec![value; WRITE], 0).unwrap();
-                    if stop.load(Ordering::Acquire) {
-                        expected[..WRITE].fill(value);
-                        return expected;
+                    let deadline = Instant::now() + TIMEOUT;
+                    write_pass();
+                    passes = passes.wrapping_add(1);
+                    let _ = wrote.send(());
+                    while writer_stop.try_recv() == Err(mpsc::TryRecvError::Empty) && Instant::now() < deadline {
+                        write_pass();
+                        passes = passes.wrapping_add(1);
                     }
+                    passes
+                });
+                writer_progress.recv_timeout(TIMEOUT).unwrap();
+                let writer_progress = Mutex::new(writer_progress);
+                let handle = PoolHandle::attach_impl(&info, vec![fd], true, |span| {
+                    // Wait for a write after entering the population worker.
+                    started.send(()).unwrap();
+                    writer_progress.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                    if fallback { Err(io::Error::from_raw_os_error(libc::EINVAL)) } else { span.advise() }
+                });
+                drop(stop);
+                let expected = writer.join().unwrap();
+                let handle = handle.unwrap();
+                // SAFETY: the writer has joined and the handle owns this slot.
+                let bytes = unsafe { std::slice::from_raw_parts(handle.slot_addr(8, 0).unwrap() as *const u8, LEN) };
+                for (index, chunk) in bytes.chunks_exact(page).enumerate() {
+                    assert_eq!(chunk[0], expected, "page {index}, fallback={fallback}");
+                    assert!(chunk[1..].iter().all(|&byte| byte == 0));
                 }
             });
-            let handle = PoolHandle::attach_impl(&info, vec![file.try_clone().unwrap().into()], true, |span| {
-                first_write.lock().unwrap().recv().unwrap();
-                span.advise()
-            });
-            done.store(true, Ordering::Release);
-            let expected = writer.join().unwrap();
-            let handle = handle.unwrap();
-            // SAFETY: the completed writer and handle share the same file;
-            // the handle still owns the entire slot.
-            let bytes = unsafe { std::slice::from_raw_parts(handle.slot_addr(8, 0).unwrap() as *const u8, LEN) };
-            assert!(bytes == expected);
-        });
+        }
+    }
+
+    #[test]
+    fn populate_error_rolls_back_only_the_new_mappings() {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let first_slots = (LOCKED_SPAN / page + 1) as u32;
+        let info = PoolInfo {
+            epoch: PoolEpoch(4),
+            schema_fp: 1,
+            header_bytes: 512,
+            classes: vec![SlotClass {
+                id: ClassId(0),
+                slot_bytes: page as u64,
+                data_bytes: page as u64 - 512,
+                nslots: first_slots + 2,
+                groups: vec![8],
+                segments: vec![
+                    SegmentInfo { numa: 0, first_slot: 0, nslots: first_slots, fd_index: 0 },
+                    SegmentInfo { numa: 1, first_slot: first_slots, nslots: 2, fd_index: 1 },
+                ],
+            }],
+        };
+        let fds = [
+            named_memfd(c"kvpool-populate-rollback", (LOCKED_SPAN + page) as u64),
+            named_memfd(c"kvpool-populate-rollback", (2 * page) as u64),
+        ];
+        let cloned_fds = || fds.iter().map(|fd| fd.try_clone().unwrap()).collect();
+        // Match by backing file name so unrelated threads can reuse freed addresses.
+        let mappings = || {
+            std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .filter(|line| line.ends_with("/memfd:kvpool-populate-rollback (deleted)"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let existing = PoolHandle::attach_with(&info, cloned_fds(), false).unwrap();
+        let byte = existing.slot_addr(8, 0).unwrap() as *mut u8;
+        // SAFETY: existing owns this byte and has no other users.
+        unsafe { byte.write(0x5a) };
+        let before = mappings();
+        assert_eq!(before.len(), 2);
+        let err = PoolHandle::attach_impl(&info, cloned_fds(), true, |span| {
+            if span.len == page {
+                assert_eq!(mappings().len(), 4);
+                Err(io::Error::from_raw_os_error(libc::ENOMEM))
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(err, SdkError::Io(error) if error.raw_os_error() == Some(libc::ENOMEM)));
+        assert_eq!(mappings(), before);
+        // SAFETY: the existing mapping was retained and has no other users.
+        assert_eq!(unsafe { byte.read() }, 0x5a);
     }
 }
