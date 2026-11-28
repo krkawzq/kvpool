@@ -227,4 +227,9 @@ pub trait RemotePlane: Send + Sync {
     fn close_session(&self, session: SessionId);
     fn net_stats(&self) -> NetStats;
     fn shutdown(&self);
+    /// Shuts down and returns the number of rail workers still running at the deadline.
+    fn shutdown_with_status(&self) -> usize {
+        self.shutdown();
+        0
+    }
 }

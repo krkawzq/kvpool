@@ -383,12 +383,17 @@ impl Node {
 
     /// Stops background work and the network plane.
     pub fn shutdown(&self) {
+        self.shutdown_with_status();
+    }
+
+    /// Shuts down and returns the number of rail workers still running at the deadline.
+    pub fn shutdown_with_status(&self) -> usize {
         if !self.shutdown.swap(true, Ordering::AcqRel) {
-            if let Some(r) = self.remote() {
-                r.shutdown();
-            }
+            let remaining = self.remote().map_or(0, |r| r.shutdown_with_status());
             self.wb_wake.notify();
+            return remaining;
         }
+        0
     }
 
     pub fn class_of_group(&self, group: u32) -> Option<ClassId> {

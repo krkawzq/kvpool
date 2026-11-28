@@ -692,6 +692,26 @@ fn refusals_reconnecting_cannot_fix_fail_connect() {
 }
 
 #[test]
+fn a_worker_hello_internal_error_fails_connect_and_allows_reconnect() {
+    let d = FakeDaemon::start(sock("populate-error"), schema(), 16);
+    let mut cfg = config(&d, Role::Worker);
+    cfg.populate = true;
+    let error = WireError::internal("host pool population failed: out of memory");
+    d.state().hello_error = Some(error.clone());
+    let err = CacheSession::connect(cfg.clone()).unwrap_err();
+    assert!(matches!(err, SdkError::Wire(WireError::Internal { message }) if message == "host pool population failed: out of memory"));
+
+    d.state().hello_error = None;
+    let s = CacheSession::connect(cfg).unwrap();
+    assert!(connected(&s));
+    d.state().hello_error = Some(error);
+    d.restart();
+    assert!(wait_until(WAIT, || s.state() == SessionState::Detached));
+    d.state().hello_error = None;
+    assert!(wait_until(WAIT, || s.epoch() == Some(kvpool_core::PoolEpoch(2)) && connected(&s)));
+}
+
+#[test]
 fn a_silent_daemon_leaves_connect_bounded() {
     let d = FakeDaemon::start(sock("silent"), schema(), 16);
     d.state().hello_silent = true;

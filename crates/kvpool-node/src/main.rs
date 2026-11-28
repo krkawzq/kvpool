@@ -7,6 +7,7 @@
 //! promotions and pulls given up to `--shutdown-timeout-ms`, then the
 //! network plane (RDMA rails) shut down. A second signal exits at once.
 
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -40,7 +41,15 @@ fn main() -> Result<()> {
     if !node.drain(timeout) {
         warn!("in-flight transfers did not finish before the shutdown timeout");
     }
-    node.shutdown();
+    let remaining = node.shutdown_with_status();
+    if remaining > 0 {
+        warn!(remaining, secs = t.elapsed().as_secs_f64(), "exiting without process destructors while rail workers are still running");
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        // SAFETY: terminate the process without racing C/C++ destructors
+        // against synchronous backend calls that are still running.
+        unsafe { libc::_exit(0) }
+    }
     info!(secs = t.elapsed().as_secs_f64(), "stopped");
     Ok(())
 }

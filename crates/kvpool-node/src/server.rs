@@ -333,7 +333,11 @@ fn hello(ctx: &Ctx, stream: &mut Stream, transport: Transport) -> Result<Option<
             _ => {}
         }
         if h.role == Role::Worker && h.populate {
-            node.populate();
+            if let Err(err) = node.try_populate() {
+                let message = format!("host pool population failed: {err:#}");
+                warn!(client = %h.client_name, error = %message, "worker hello rejected");
+                return refuse(stream, WireError::internal(message));
+            }
         }
         let (s, rx) = node.open_session(h.role, h.client_name.clone(), h.numa, transport);
         let reply = DaemonResponse::Hello(node.hello_reply(&s));

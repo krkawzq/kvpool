@@ -5,38 +5,34 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use kvpool_core::pool::{locked_spans, MappedClass, MappedSegment, LOCKED_SPAN};
+use kvpool_core::pool::{locked_spans, MappedClass, MappedSegment};
 use kvpool_core::{HostPoolView, PoolEpoch};
 use kvpool_proto::hello::PoolInfo;
 
 use crate::SdkError;
 
-/// Bytes one `munmap` call removes. Unmapping holds the process's mmap lock
-/// (for writing while the range is detached, then for reading while its
-/// pages are zapped); in steps of this size no other thread's `mmap`,
-/// `munmap` or page fault waits long for it.
-const UNMAP_STEP: usize = LOCKED_SPAN;
-
 /// Every `mmap` of one epoch; unmapped when the last owner reference goes.
 struct Mapping {
-    regions: Vec<(usize, usize)>,
+    regions: Vec<Region>,
 }
 
-/// Unmaps `regions` in `UNMAP_STEP` pieces.
+struct Region {
+    addr: usize,
+    len: usize,
+    page: usize,
+}
+
+/// Limits the work under the mmap lock while respecting the mapping's page size.
 ///
 /// # Safety
 ///
 /// Each region must be a live mapping of exactly that range, used by no one
 /// and unmapped by no one else.
-unsafe fn unmap(regions: &[(usize, usize)]) {
-    for &(addr, len) in regions {
-        let mut off = 0;
-        while off < len {
-            let step = UNMAP_STEP.min(len - off);
-            // SAFETY: a piece of a region the caller hands over; page-aligned
-            // since `UNMAP_STEP` is a multiple of the page size.
-            unsafe { libc::munmap((addr + off) as *mut libc::c_void, step) };
-            off += step;
+unsafe fn unmap(regions: &[Region]) {
+    for &Region { addr, len, page } in regions {
+        for (offset, span_len) in locked_spans(len, page) {
+            // SAFETY: this span is a page-aligned piece of the caller's region.
+            unsafe { libc::munmap((addr + offset) as *mut libc::c_void, span_len) };
         }
     }
 }
@@ -146,7 +142,7 @@ fn mapping_page_size(fd: RawFd) -> Result<usize, SdkError> {
     // HugeTLB mmap and munmap require the file's huge page alignment, even
     // when the logical slot bytes end partway through the last huge page.
     let page = if st.f_type == libc::HUGETLBFS_MAGIC { st.f_bsize } else { unsafe { libc::sysconf(libc::_SC_PAGESIZE) } } as usize;
-    if !page.is_power_of_two() || page > LOCKED_SPAN {
+    if !page.is_power_of_two() {
         return Err(SdkError::Config(format!("unsupported pool mapping page size {page}")));
     }
     Ok(page)
@@ -226,7 +222,7 @@ impl PoolHandle {
                     if p == libc::MAP_FAILED {
                         return Err(io::Error::last_os_error().into());
                     }
-                    mapping.regions.push((p as usize, map_len));
+                    mapping.regions.push(Region { addr: p as usize, len: map_len, page });
                     if populate {
                         spans.extend(locked_spans(map_len, page).map(|(offset, len)| PopulateSpan { base: p as usize + offset, len, fd, offset }));
                     }
@@ -281,7 +277,7 @@ impl PoolHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvpool_core::pool::{SegmentInfo, SlotClass};
+    use kvpool_core::pool::{SegmentInfo, SlotClass, LOCKED_SPAN};
     use kvpool_core::ClassId;
     use std::fs::File;
     use std::os::fd::FromRawFd;

@@ -792,7 +792,7 @@ fn shutdown_deregisters_each_segment_and_skips_a_dead_rail() {
     assert!(metric("registration_seconds", 0) > 0.0);
     assert_eq!(metric("deregistration_seconds", 0), 0.0);
     assert_eq!(metric("registered_bytes", 1), 0.0);
-    plane.shutdown();
+    assert_eq!(plane.shutdown_with_status(), 0);
     plane.shutdown();
     assert_eq!(live.registrations.lock().len(), 4);
     assert_eq!(*live.deregistrations.lock(), *live.registrations.lock());
@@ -849,7 +849,7 @@ fn shutdown_times_out_during_a_deregistration_and_skips_remaining_segments() {
     let plane = start_plane(pool, cfg).unwrap();
     let (exited, exit) = crossbeam_channel::bounded(1);
     let t = std::thread::spawn(move || {
-        plane.shutdown();
+        assert_eq!(plane.shutdown_with_status(), 1);
         drop(plane);
         exited.send(()).unwrap();
     });

@@ -384,8 +384,8 @@ impl RailSet {
     }
 
     /// Closes the job queues. Each worker drains its rail before deregistering
-    /// its segments. A synchronous backend call may outlast the deadline.
-    pub fn shutdown(&self, local: &Arc<dyn LocalPool>, timeout: Duration) {
+    /// its segments. Returns the number of workers still running at the deadline.
+    pub fn shutdown(&self, local: &Arc<dyn LocalPool>, timeout: Duration) -> usize {
         const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
         let start = Instant::now();
         let deadline = start + timeout;
@@ -401,10 +401,7 @@ impl RailSet {
         let timed_out = loop {
             match finished.recv_deadline(next_progress.min(deadline)) {
                 Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
-                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                    warn!(timeout_ms = timeout.as_millis() as u64, "host pool deregistration timed out; proceeding with shutdown");
-                    break true;
-                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => break true,
                 Err(RecvTimeoutError::Timeout) => {
                     for r in &self.rails {
                         r.log_deregistration_progress();
@@ -413,13 +410,20 @@ impl RailSet {
                 }
             }
         };
+        let mut remaining = 0;
         for r in &self.rails {
             if let Some(h) = r.thread.lock().take() {
-                if !timed_out {
+                if timed_out && !h.is_finished() {
+                    remaining += 1;
+                } else {
                     let _ = h.join();
                 }
             }
         }
+        if remaining > 0 {
+            warn!(timeout_ms = timeout.as_millis() as u64, remaining, "host pool deregistration timed out; proceeding with shutdown");
+        }
+        remaining
     }
 }
 

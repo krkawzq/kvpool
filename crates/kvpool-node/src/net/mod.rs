@@ -419,8 +419,12 @@ impl RemotePlane for NetPlane {
     }
 
     fn shutdown(&self) {
+        self.shutdown_with_status();
+    }
+
+    fn shutdown_with_status(&self) -> usize {
         if self.stopped.swap(true, Ordering::AcqRel) {
-            return;
+            return 0;
         }
         {
             let _g = self.maint.0.lock();
@@ -432,8 +436,9 @@ impl RemotePlane for NetPlane {
         self.dir.shutdown();
         self.publisher.shutdown();
         self.puller.shutdown();
-        self.rails.shutdown(&self.local, self.dereg_timeout);
+        let remaining = self.rails.shutdown(&self.local, self.dereg_timeout);
         tracing::info!(node = self.local.node_name(), "network plane stopped");
+        remaining
     }
 }
 

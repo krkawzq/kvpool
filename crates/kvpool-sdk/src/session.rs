@@ -70,20 +70,20 @@
 //! (`SessionConfig::map_populate`): the page tables of this process exist
 //! before the first transfer, so the engine's copy threads do not take a
 //! page fault per page on first touch. Workers populate writable page
-//! table entries in parallel, in spans of at most 1 GiB. If the kernel
+//! table entries in parallel, in spans of at most 64 MiB or one larger page. If the kernel
 //! rejects the write advice, the SDK remaps the affected span with
 //! `MAP_POPULATE`. Population also allocates pages that are not resident.
 //! Once the hello reply names the pool, `connect` keeps
 //! waiting for the mapping beyond `connect_timeout`, by an allowance of one
 //! second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the
 //! pool likewise extends the wait up to the hello timeout of a populating
-//! daemon (300 s).
+//! daemon (300 s). A daemon-side population failure is returned as a connection error.
 //!
 //! Reconnections (a daemon restart, while the engine serves) map lazily,
 //! so the new epoch is usable as soon as the hello is answered.
 //! The transfer engine's background write prefault builds the
 //! page tables after `remap`. An old epoch's mapping is unmapped by a
-//! background thread in 1 GiB steps once its last user lets go of it: one
+//! background thread in spans of at most 64 MiB or one larger page once its last user lets go of it: one
 //! `munmap` of a large populated mapping takes seconds and holds the mmap
 //! lock against every other mapping change of the process.
 //!
@@ -1019,8 +1019,8 @@ fn scaled_deadline(base: Duration, keys: usize, cfg: &SessionConfig) -> Duration
 // ---- connection -------------------------------------------------------------
 
 enum HandshakeError {
-    /// Reconnecting cannot help.
-    Fatal(WireError),
+    /// A daemon refusal returned directly to the caller on the first attempt.
+    Refused(WireError),
     Retry(String),
 }
 
@@ -1102,7 +1102,9 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
     let (frame, fds) = await_reply(&stream, 1)?;
     let reply = match frame.decode::<DaemonResponse>()? {
         DaemonResponse::Hello(r) => r,
-        DaemonResponse::Error(e @ (WireError::SchemaMismatch { .. } | WireError::VersionMismatch { .. })) => return Err(HandshakeError::Fatal(e)),
+        DaemonResponse::Error(e @ (WireError::SchemaMismatch { .. } | WireError::VersionMismatch { .. } | WireError::Internal { .. })) => {
+            return Err(HandshakeError::Refused(e));
+        }
         DaemonResponse::Error(e) => return Err(HandshakeError::Retry(e.to_string())),
         other => return Err(HandshakeError::Retry(format!("unexpected hello answer {other:?}"))),
     };
@@ -1141,7 +1143,7 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
             Some(OpResult::Registered { generation: g }) => generation = Some(g),
             Some(OpResult::Error(e)) if refuses_registration(&e) => {
                 if first {
-                    return Err(HandshakeError::Fatal(e));
+                    return Err(HandshakeError::Refused(e));
                 }
                 tracing::error!(replica = %spec.name, error = %e, "kvpool: the daemon refused the replica registration; the session runs unregistered");
             }
@@ -1321,7 +1323,7 @@ fn io_main(inner: Arc<Inner>) {
                     break;
                 }
             }
-            Err(HandshakeError::Fatal(e)) => {
+            Err(HandshakeError::Refused(e)) => {
                 tracing::error!(error = %e, socket = %inner.cfg.socket.display(), "kvpool: daemon refused the session");
                 let mut sh = inner.shared.lock();
                 if first {
@@ -1332,7 +1334,9 @@ fn io_main(inner: Arc<Inner>) {
                 if sh.state != SessionState::Detached {
                     inner.set_state(&mut sh, SessionState::Detached);
                 }
-                backoff = inner.cfg.reconnect_backoff_max;
+                if !matches!(e, WireError::Internal { .. }) {
+                    backoff = inner.cfg.reconnect_backoff_max;
+                }
             }
             Err(HandshakeError::Retry(e)) => {
                 tracing::debug!(error = %e, socket = %inner.cfg.socket.display(), "kvpool: daemon not reachable");
@@ -1381,10 +1385,9 @@ impl CacheSession {
     /// Validates the config, starts the I/O thread and waits up to
     /// `connect_timeout` for the first hello, longer while the daemon
     /// populates the pool or the pool is mapped (see the module docs on the
-    /// pool mapping). Fails only for configuration
-    /// errors and for refusals that reconnecting cannot fix
-    /// (`SchemaMismatch`, `VersionMismatch`); an unreachable daemon yields a
-    /// `Detached` session.
+    /// pool mapping). Configuration errors and daemon refusals such as
+    /// schema incompatibility or a pool population failure return an error.
+    /// An unreachable daemon yields a `Detached` session.
     pub fn connect(cfg: SessionConfig) -> Result<Self, SdkError> {
         cfg.schema.validate().map_err(|e| SdkError::Config(e.to_string()))?;
         if !matches!(cfg.role, Role::Scheduler | Role::Worker) {
