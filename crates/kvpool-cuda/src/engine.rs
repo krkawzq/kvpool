@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use kvpool_core::{HostPoolView, PoolEpoch, Replication};
 
 use crate::arena::Arena;
 use crate::copy::{CopyPool, CopyTask};
-use crate::gpu::{Event, Gpu, Stream};
+use crate::gpu::{Event, Gpu, PinnedStaging, Stream};
 use crate::memcpy::CopyKind;
 use crate::numa::HostBuffer;
 use crate::plan::{split_pieces, ChunkPlan, Desc, GatherGeom, PlanKind, Planner, DESC_BYTES};
@@ -293,6 +293,7 @@ struct Shared {
     layout: KvLayout,
     tp: crate::TpRank,
     geo: Geometry,
+    pinned: Weak<PinnedStaging>,
     view: Mutex<Arc<HostPoolView>>,
     /// Set (under the write lock) once shutdown starts; submissions send
     /// under the read lock, so nothing is sent after the driver's last
@@ -488,16 +489,16 @@ impl Engine {
         let geo = Geometry::new(&cfg)?;
         let numa = cfg.numa.or_else(|| gpu.numa_node());
 
-        let pinned_len = geo.npinned as u64 * geo.pinned_stride();
-        let pinned = HostBuffer::new(pinned_len as usize, numa).map_err(|e| CudaError::InvalidArgument(format!("pinned staging: {e}")))?;
-        let pinned_dev = gpu.register_host(pinned.ptr, pinned.len)?;
-        let dev = match gpu.alloc(cfg.gpu_staging_bytes) {
-            Ok(d) => d,
-            Err(e) => {
-                gpu.unregister_host(pinned.ptr);
-                return Err(e);
-            }
-        };
+        let pinned_len = (geo.npinned as u64)
+            .checked_mul(geo.pinned_stride())
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .and_then(HostBuffer::allocation_len)
+            .ok_or_else(|| CudaError::InvalidArgument("pinned staging size overflow".into()))?;
+        let pinned = Arc::new(gpu.clone().allocate_staging(pinned_len, numa)?);
+        if pinned.registered_bytes() != pinned_len as u64 {
+            return Err(CudaError::InvalidArgument(format!("host registration covers {} bytes, expected {pinned_len} staging bytes", pinned.registered_bytes())));
+        }
+        let dev = gpu.alloc(cfg.gpu_staging_bytes)?;
         let mut streams = Vec::new();
         let made = (|| {
             for high in [false, true, false, true, false, false] {
@@ -510,7 +511,6 @@ impl Engine {
                 gpu.destroy_stream(s);
             }
             gpu.free(dev);
-            gpu.unregister_host(pinned.ptr);
             return Err(e);
         }
 
@@ -520,6 +520,7 @@ impl Engine {
             layout,
             tp: cfg.tp,
             geo,
+            pinned: Arc::downgrade(&pinned),
             view: Mutex::new(Arc::new(pool)),
             closed: RwLock::new(false),
             broken: Mutex::new(None),
@@ -544,7 +545,6 @@ impl Engine {
                     gpu.destroy_stream(s);
                 }
                 gpu.free(dev);
-                gpu.unregister_host(pinned.ptr);
                 return Err(CudaError::InvalidArgument(format!("copy threads: {e}")));
             }
         };
@@ -554,7 +554,6 @@ impl Engine {
             rx,
             copy: Some(copy),
             pinned,
-            pinned_dev,
             dev,
             s_h2d: [streams[0], streams[1]],
             s_kload: [streams[2], streams[3]],
@@ -821,6 +820,7 @@ impl Engine {
             bandwidth: c.bandwidth.clone(),
             staging_exhausted: c.staging_exhausted,
             staging_bytes: sh.geo.npinned as u64 * sh.geo.chunk_bytes,
+            registered_host_bytes: sh.pinned.upgrade().map_or(0, |pinned| pinned.registered_bytes()),
             staging_in_use: c.pinned_in_use as u64 * sh.geo.chunk_bytes,
             gpu_staging_in_use: c.dev_in_use as u64 * sh.geo.chunk_bytes + gather_used,
             inflight_jobs: sh.inflight.load(Ordering::Acquire),
@@ -856,8 +856,7 @@ struct Driver {
     sh: Arc<Shared>,
     rx: Receiver<Msg>,
     copy: Option<CopyPool>,
-    pinned: HostBuffer,
-    pinned_dev: u64,
+    pinned: Arc<PinnedStaging>,
     dev: u64,
     /// Indexed by expedited (1) or not (0).
     s_h2d: [Stream; 2],
@@ -910,7 +909,6 @@ impl Driver {
                 break;
             }
         }
-        self.teardown();
     }
 
     fn handle(&mut self, m: Msg) {
@@ -1022,11 +1020,11 @@ impl Driver {
     }
 
     fn data(&self, p: usize) -> u64 {
-        self.pinned.ptr as u64 + p as u64 * self.sh.geo.pinned_stride()
+        self.pinned.host_ptr() as u64 + p as u64 * self.sh.geo.pinned_stride()
     }
 
     fn descs_dev(&self, p: usize) -> u64 {
-        self.pinned_dev + p as u64 * self.sh.geo.pinned_stride() + self.sh.geo.chunk_bytes
+        self.pinned.device_ptr() + p as u64 * self.sh.geo.pinned_stride() + self.sh.geo.chunk_bytes
     }
 
     fn descs(&self, p: usize) -> &'static mut [Desc] {
@@ -1418,10 +1416,11 @@ impl Driver {
             elapsed_us: now.duration_since(job.submitted).as_micros() as u64,
         });
     }
+}
 
-    fn teardown(&mut self) {
-        // Every job has finished, so no copy task is queued and no device
-        // work references staging any more.
+impl Drop for Driver {
+    fn drop(&mut self) {
+        // Drain copy workers and device work before releasing staging.
         self.copy = None;
         let gpu = &self.sh.gpu;
         let _ = gpu.synchronize();
@@ -1429,6 +1428,5 @@ impl Driver {
             gpu.destroy_stream(s);
         }
         gpu.free(self.dev);
-        gpu.unregister_host(self.pinned.ptr);
     }
 }

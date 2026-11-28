@@ -1,6 +1,9 @@
 //! The device operations the engine needs, behind a trait so the pipeline
 //! can also run against an in-process fake device (tests without a GPU).
 
+use std::sync::Arc;
+
+use crate::numa::HostBuffer;
 use crate::sys::{self, Api, CtxGuard, CUcontext, CUdevice, CUfunction, CUmodule};
 use crate::CudaError;
 
@@ -11,10 +14,7 @@ pub type Event = u64;
 pub trait Gpu: Send + Sync + 'static {
     fn alloc(&self, bytes: u64) -> Result<u64, CudaError>;
     fn free(&self, ptr: u64);
-    /// Page-locks host memory and maps it into the device address space;
-    /// returns the device address of `ptr`.
-    fn register_host(&self, ptr: *mut u8, len: usize) -> Result<u64, CudaError>;
-    fn unregister_host(&self, ptr: *mut u8);
+    fn allocate_staging(self: Arc<Self>, bytes: usize, numa: Option<u16>) -> Result<PinnedStaging, CudaError>;
     fn stream(&self, high_priority: bool) -> Result<Stream, CudaError>;
     fn destroy_stream(&self, s: Stream);
     fn event(&self) -> Result<Event, CudaError>;
@@ -32,6 +32,39 @@ pub trait Gpu: Send + Sync + 'static {
     fn synchronize(&self) -> Result<(), CudaError>;
     /// NUMA node of the device, if known.
     fn numa_node(&self) -> Option<u16>;
+}
+
+/// Only a newly allocated, private staging buffer can be registered.
+pub(super) struct PinnedStaging {
+    host: HostBuffer,
+    device: u64,
+    cuda: Option<Arc<CudaGpu>>,
+}
+
+impl PinnedStaging {
+    pub(super) fn host_ptr(&self) -> *mut u8 {
+        self.host.ptr
+    }
+
+    pub(super) fn device_ptr(&self) -> u64 {
+        self.device
+    }
+
+    pub(super) fn registered_bytes(&self) -> u64 {
+        self.host.len as u64
+    }
+}
+
+impl Drop for PinnedStaging {
+    fn drop(&mut self) {
+        if let Some(cuda) = &self.cuda {
+            cuda.unregister_host(self.host.ptr);
+        }
+    }
+}
+
+fn staging_buffer(bytes: usize, numa: Option<u16>) -> Result<HostBuffer, CudaError> {
+    HostBuffer::new(bytes, numa).map_err(|e| CudaError::InvalidArgument(format!("pinned staging: {e}")))
 }
 
 fn cuda(e: (i32, String)) -> CudaError {
@@ -103,6 +136,10 @@ impl CudaGpu {
         let _g = self.guard()?;
         sys::check(f(self.api)).map_err(cuda)
     }
+
+    fn unregister_host(&self, ptr: *mut u8) {
+        let _ = self.call(|a| unsafe { (a.mem_host_unregister)(ptr as *mut _) });
+    }
 }
 
 impl Drop for CudaGpu {
@@ -127,18 +164,13 @@ impl Gpu for CudaGpu {
         let _ = self.call(|a| unsafe { (a.mem_free)(ptr) });
     }
 
-    fn register_host(&self, ptr: *mut u8, len: usize) -> Result<u64, CudaError> {
-        self.call(|a| unsafe { (a.mem_host_register)(ptr as *mut _, len, sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP) })?;
-        let mut d = 0;
-        if let Err(e) = self.call(|a| unsafe { (a.mem_host_get_device_pointer)(&mut d, ptr as *mut _, 0) }) {
-            self.unregister_host(ptr);
-            return Err(e);
-        }
-        Ok(d)
-    }
-
-    fn unregister_host(&self, ptr: *mut u8) {
-        let _ = self.call(|a| unsafe { (a.mem_host_unregister)(ptr as *mut _) });
+    fn allocate_staging(self: Arc<Self>, bytes: usize, numa: Option<u16>) -> Result<PinnedStaging, CudaError> {
+        let host = staging_buffer(bytes, numa)?;
+        let ptr = host.ptr as *mut _;
+        self.call(|a| unsafe { (a.mem_host_register)(ptr, host.len, sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP) })?;
+        let mut staging = PinnedStaging { host, device: 0, cuda: Some(self.clone()) };
+        self.call(|a| unsafe { (a.mem_host_get_device_pointer)(&mut staging.device, ptr, 0) })?;
+        Ok(staging)
     }
 
     fn stream(&self, high_priority: bool) -> Result<Stream, CudaError> {
@@ -339,11 +371,11 @@ pub mod fake {
             }
         }
 
-        fn register_host(&self, ptr: *mut u8, _len: usize) -> Result<u64, CudaError> {
-            Ok(ptr as u64)
+        fn allocate_staging(self: Arc<Self>, bytes: usize, numa: Option<u16>) -> Result<PinnedStaging, CudaError> {
+            let host = staging_buffer(bytes, numa)?;
+            let device = host.ptr as u64;
+            Ok(PinnedStaging { host, device, cuda: None })
         }
-
-        fn unregister_host(&self, _ptr: *mut u8) {}
 
         fn stream(&self, _high: bool) -> Result<Stream, CudaError> {
             let id = self.next.fetch_add(1, Ordering::Relaxed);

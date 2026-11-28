@@ -45,6 +45,7 @@ impl EngineStats {
             }
         }
         m.insert("kvpool_transfer_staging_bytes".into(), self.staging_bytes as f64);
+        m.insert("kvpool_transfer_registered_host_bytes".into(), self.registered_host_bytes as f64);
         m.insert("kvpool_transfer_staging_in_use_bytes".into(), self.staging_in_use as f64);
         m.insert("kvpool_transfer_gpu_staging_in_use_bytes".into(), self.gpu_staging_in_use as f64);
         m.insert("kvpool_transfer_staging_exhausted_total".into(), self.staging_exhausted as f64);

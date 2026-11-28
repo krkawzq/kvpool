@@ -123,8 +123,8 @@ pub struct TpRank {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ZeroCopy {
-    /// Use the direct host-read kernel when the pool is huge-page backed
-    /// and registration succeeds; otherwise stage.
+    /// Equivalent to `Off`. The engine uses pinned staging and never
+    /// registers the pool with CUDA.
     #[default]
     Auto,
     Off,
@@ -404,6 +404,8 @@ pub struct EngineStats {
     /// Submissions refused with `StagingExhausted`.
     pub staging_exhausted: u64,
     pub staging_bytes: u64,
+    /// Registered host staging, including descriptors and alignment padding.
+    pub registered_host_bytes: u64,
     pub staging_in_use: u64,
     pub gpu_staging_in_use: u64,
     pub inflight_jobs: u64,
