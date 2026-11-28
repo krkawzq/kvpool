@@ -17,9 +17,10 @@ ones.
   parallel over segments. Kernels without it fall back to an atomic
   compare-exchange per page. It is faster than the previous per-page touch.
 - **Worker attach** (SDK) maps segments without `MAP_POPULATE` and populates
-  spans with up to 16 threads, which also makes page tables writable. On a
-  64 GiB cold pool, attach goes from tens of seconds to a few seconds, and
-  `/proc` reader stalls drop from seconds to milliseconds.
+  them with `MADV_POPULATE_READ`, span by span, with up to 8 threads that
+  each take a whole segment. On a 64 GiB cold pool, attach goes from about
+  26 s to under 10 s, and `/proc` reader stalls drop from about 1.8 s to
+  well under 0.5 s.
 - **Unmapping** of daemon segments, failed attaches and old SDK epochs is
   done span by span.
 - **io_uring fixed buffers** are registered as slot-aligned iovecs of at most
@@ -73,6 +74,31 @@ New series:
 | Daemon | `kvpool_daemon_host_populate_seconds`, `kvpool_daemon_numa_free_bytes{numa}`, `kvpool_daemon_admission_headroom_bytes{scope}`, `kvpool_daemon_rail_registered_bytes{index,rail}`, `kvpool_daemon_rail_registration_seconds{index,rail}`, `kvpool_daemon_rail_deregistration_seconds{index,rail}` |
 | SDK | `kvpool_sdk_pool_populate_seconds` |
 | Transfer engine | `kvpool_transfer_registered_host_bytes` |
+
+### Measured (4×H200 pod, Linux 5.15, 4 KiB pages)
+
+| | 2.0.0 | 2.1.0 |
+| --- | ---: | ---: |
+| Daemon prefault, 128 GiB | 6.94 s | 6.44 s |
+| `/proc` stall during daemon prefault | < 1 ms | < 1 ms |
+| Worker attach, 64 GiB cold pool | ~26 s | ~8–10 s |
+| Worker attach, 128 GiB resident pool | 3.5 s | 4.9 s |
+| `/proc` stall during attach (resident) | ~90 ms | ~60 ms |
+| SIGTERM to exit, 128 GiB, 2 TCP rails | 10.6 s | 14.0 s |
+
+### Known issues
+
+- **Resident-pool attach is slower than 2.0.0.** On a pool the daemon has
+  already prefaulted, attach is about 40% slower. 2.0.0 ran one
+  `MAP_POPULATE` per segment, which held the mmap lock for the whole segment;
+  2.1.0 splits the work into bounded spans. The difference is a one-time
+  cost at worker startup.
+- **Shutdown is slower than 2.0.0.** With rails, shutdown takes about 30%
+  longer, even when deregistration itself finishes in milliseconds. The
+  extra time is spent after the daemon logs `stopped`, and its cause is not
+  yet identified.
+- **Small D2H batches.** Bandwidth for very small batches (16 slots, TP=1)
+  varies between runs by about 2×, in 2.0.0 as well as in 2.1.0.
 
 ### Upgrade notes
 

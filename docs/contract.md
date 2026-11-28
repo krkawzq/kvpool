@@ -209,7 +209,7 @@ independent of the pool size.
   1 GiB huge page is one span.
 - **Population.** Every `madvise(MADV_POPULATE_WRITE)` call, and every
   fallback touch loop, covers at most one span. This holds for the daemon's
-  prefault and for SDK attach. The span is small enough that up to 16 threads
+  prefault and for SDK attach. The span is small enough that the threads
   populating in parallel still leave room for writers.
 - **Unmapping.** Pool mappings are removed span by span. This covers daemon
   segments at exit or on rollback, SDK attach rollback, and old epochs.
@@ -762,13 +762,13 @@ and threads. In short:
     (`SessionConfig.map_populate`; C `no_map_populate`; Python
     `map_populate=True`), so first transfers take no per-page faults.
     - Each segment is mapped without `MAP_POPULATE`.
-    - Every segment is then cut into `locked_spans`, and the spans are spread
-      over up to 16 threads, each calling `madvise(MADV_POPULATE_WRITE)` on
-      one span at a time. This makes the page tables writable without
-      changing page contents, so stores do not fault either.
-    - Where the kernel lacks `MADV_POPULATE_WRITE` (`EINVAL`), each page of
-      the span gets one atomic compare-exchange of a byte with itself
-      instead. Concurrent stores by other workers are never lost.
+    - Up to 8 threads each take a whole segment at a time and call
+      `madvise(MADV_POPULATE_READ)` on it, one `locked_spans` span at a time.
+      This builds read-only page tables, the same as `MAP_POPULATE` on a
+      shared mapping. The transfer engine's background write prefaulting
+      later makes them writable (§6).
+    - Where the kernel lacks `MADV_POPULATE_READ` (`EINVAL`), each page of the
+      span is read once with an atomic load instead.
     - On any other error, the attach fails, and only the mappings this attach
       created are removed, in `locked_spans`.
     - The time is reported as `kvpool_sdk_pool_populate_seconds`.
