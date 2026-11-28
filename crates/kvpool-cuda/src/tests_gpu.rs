@@ -1,40 +1,50 @@
 //! The engine scenarios on a real GPU (device 0). Run on a GPU host with
 //! `cargo test -p kvpool-cuda -- --ignored`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use crate::gpu::{CudaGpu, Gpu, Stream};
+use crate::gpu::{CudaGpu, Gpu, PinnedStaging, Stream};
 use crate::tests_engine::{self as sc, DevMem};
 
-struct Cuda(Arc<CudaGpu>);
+struct Cuda {
+    gpu: Arc<CudaGpu>,
+    delayed_writes: Mutex<Vec<PinnedStaging>>,
+}
+
+impl Drop for Cuda {
+    fn drop(&mut self) {
+        let _ = self.gpu.synchronize();
+    }
+}
 
 impl DevMem for Cuda {
     fn gpu(&self) -> Arc<dyn Gpu> {
-        self.0.clone()
+        self.gpu.clone()
     }
 
     fn write(&self, dst: u64, data: &[u8]) {
-        self.0.write_sync(dst, data)
+        self.gpu.write_sync(dst, data)
     }
 
     fn read(&self, src: u64, len: usize) -> Vec<u8> {
-        self.0.read_sync(src, len)
+        self.gpu.read_sync(src, len)
     }
 
     fn delayed_write(&self, s: Stream, dst: u64, data: Vec<u8>) {
         // About 50 ms of dependent FMAs on H100/H200-class parts, then the
-        // write. The host buffer is pinned and leaked so the async copy
-        // stays valid however long the stream takes.
-        self.0.spin(s, 2_000_000);
-        let buf: &'static mut [u8] = Box::leak(data.into_boxed_slice());
-        let ptr = buf.as_mut_ptr();
-        self.0.register_host(ptr, buf.len()).unwrap();
-        self.0.h2d(dst, ptr as u64, buf.len() as u64, s).unwrap();
+        // write. Retain the staging until the fixture synchronizes.
+        let staging = self.gpu.clone().allocate_staging(data.len(), None).unwrap();
+        let ptr = staging.host_ptr();
+        // SAFETY: the newly allocated staging can hold the source data.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+        self.delayed_writes.lock().unwrap().push(staging);
+        self.gpu.spin(s, 2_000_000);
+        self.gpu.h2d(dst, ptr as u64, data.len() as u64, s).unwrap();
     }
 }
 
 fn cuda() -> Cuda {
-    Cuda(Arc::new(CudaGpu::new(0).expect("a CUDA device")))
+    Cuda { gpu: Arc::new(CudaGpu::new(0).expect("a CUDA device")), delayed_writes: Mutex::default() }
 }
 
 #[test]

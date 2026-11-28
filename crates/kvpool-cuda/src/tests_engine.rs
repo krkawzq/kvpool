@@ -972,7 +972,12 @@ fn metrics_match_the_registry() {
     let kv = Kv::random(&dm, &mut rng, Replication::Replicated { ranks: 1 }, 16);
     let g = &kv.group;
     let pool = Pool::new(g.section_bytes(), 16);
-    let e = engine(&dm, &pool, 1, g, small_cfg(0, 0, 1));
+    let cfg = small_cfg(0, 0, 1);
+    let geo = engine::Geometry::new(&cfg).unwrap();
+    let registered = (geo.npinned as u64 * (geo.chunk_bytes + geo.desc_bytes)).next_multiple_of(2 << 20);
+    let e = engine(&dm, &pool, 1, g, cfg);
+    assert_eq!(e.stats().registered_host_bytes, registered);
+    assert_eq!(e.stats().metrics()["kvpool_transfer_registered_host_bytes"], registered as f64);
     let blocks: Vec<u32> = (0..g.blocks_per_slot).collect();
     let s = e.store(&StoreRequest { group: GROUP, epoch: PoolEpoch(1), gpu_blocks: &blocks, slots: &[2], after_stream: None }).unwrap();
     ok(e.wait(&[s], Some(Duration::from_secs(30))), &[s]);
@@ -990,5 +995,6 @@ fn metrics_match_the_registry() {
         .collect();
     assert_eq!(exported, documented, "exported only: {:?}; documented only: {:?}", exported.difference(&documented).collect::<Vec<_>>(), documented.difference(&exported).collect::<Vec<_>>());
     e.shutdown();
+    assert_eq!(e.stats().registered_host_bytes, 0);
     kv.free(&dm);
 }

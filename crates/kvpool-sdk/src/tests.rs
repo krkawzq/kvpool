@@ -620,8 +620,10 @@ fn workers_map_the_pool_populated_unless_disabled() {
         let (resident, pages) = resident_pages(&view);
         if map_populate {
             assert_eq!(resident, pages);
+            assert!(s.metrics()["kvpool_sdk_pool_populate_seconds"] > 0.0);
         } else {
             assert_eq!(resident, 0, "pages appear on first touch only");
+            assert!(!s.metrics().contains_key("kvpool_sdk_pool_populate_seconds"));
         }
     }
 }
@@ -641,6 +643,7 @@ fn a_reconnection_maps_the_new_pool_lazily_and_unmaps_the_old_one() {
     let old = s.pool().unwrap().view();
     let (resident, pages) = resident_pages(&old);
     assert_eq!(resident, pages, "the first connection populates");
+    let populate_seconds = s.metrics()["kvpool_sdk_pool_populate_seconds"];
     let seg = &old.classes[0].segments[0];
     let (addr, len) = (seg.base_ptr, seg.len as usize);
 
@@ -648,6 +651,7 @@ fn a_reconnection_maps_the_new_pool_lazily_and_unmaps_the_old_one() {
     assert!(wait_until(WAIT, || s.epoch() == Some(kvpool_core::PoolEpoch(2))));
     let new = s.pool().unwrap().view();
     assert_eq!(resident_pages(&new).0, 0, "a reconnection maps without populating");
+    assert_eq!(s.metrics()["kvpool_sdk_pool_populate_seconds"], populate_seconds);
     assert!(mapped(addr, len), "the old view keeps its mapping");
     drop(old);
     assert!(wait_until(WAIT, || !mapped(addr, len)), "the old mapping goes once its last view does");

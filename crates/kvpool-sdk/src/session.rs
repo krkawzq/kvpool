@@ -66,26 +66,22 @@
 //! # Pool mapping
 //!
 //! The first connection attempt of a worker session (the one `connect`
-//! waits for) maps the pool with `MAP_POPULATE` by default
+//! waits for) populates the pool mapping by default
 //! (`SessionConfig::map_populate`): the page tables of this process exist
 //! before the first transfer, so the engine's copy threads do not take a
-//! page fault per 4 KiB page on first touch, which otherwise cuts the
-//! transfer bandwidth of the first pass over the pool (loads from untouched
-//! slots: about 25 instead of 31 GB/s on an H200 host). `MAP_POPULATE` maps
-//! the pages of a shared mapping read-only, so the first store into a slot
-//! still takes a write fault per page. Building the page tables takes time
-//! proportional to the pool size (about 0.2 s for 8 GiB the daemon has
-//! allocated, about 10 s for 128 GiB), and pages the daemon has not
-//! allocated yet are allocated then (about 3 s for 8 GiB). The handshake
-//! allows for it: once the hello reply names the pool, `connect` keeps
+//! page fault per page on first touch. Workers populate writable page
+//! table entries in parallel, in spans of at most 1 GiB. If the kernel
+//! rejects the write advice, the SDK remaps the affected span with
+//! `MAP_POPULATE`. Population also allocates pages that are not resident.
+//! Once the hello reply names the pool, `connect` keeps
 //! waiting for the mapping beyond `connect_timeout`, by an allowance of one
 //! second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the
 //! pool likewise extends the wait up to the hello timeout of a populating
 //! daemon (300 s).
 //!
-//! Reconnections (a daemon restart, while the engine serves) map without
-//! `MAP_POPULATE`, so the new epoch is usable as soon as the hello is
-//! answered; the transfer engine's background write prefault builds the
+//! Reconnections (a daemon restart, while the engine serves) map lazily,
+//! so the new epoch is usable as soon as the hello is answered.
+//! The transfer engine's background write prefault builds the
 //! page tables after `remap`. An old epoch's mapping is unmapped by a
 //! background thread in 1 GiB steps once its last user lets go of it: one
 //! `munmap` of a large populated mapping takes seconds and holds the mmap
@@ -154,7 +150,7 @@ pub struct SessionConfig {
     /// replies to hello (allocates the whole pool on the daemon's NUMA
     /// policy).
     pub populate: bool,
-    /// Workers: map the pool with `MAP_POPULATE` (default on; see the
+    /// Workers: populate the pool mapping (default on; see the
     /// module docs for the cost).
     pub map_populate: bool,
     /// Undrained wakeups beyond which new `LeaseUpdated` and `QueryReady`
@@ -384,7 +380,7 @@ const CLOSE_GRACE: Duration = Duration::from_millis(200);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 /// Hello timeout when the daemon populates the pool first.
 const POPULATE_HELLO_TIMEOUT: Duration = Duration::from_secs(300);
-/// Slowest rate at which `MAP_POPULATE` is expected to map the pool, in
+/// Slowest rate at which population is expected to map the pool, in
 /// bytes per second: it sizes how long `connect` waits for the mapping.
 pub const MAP_POPULATE_RATE: u64 = 1 << 30;
 
@@ -1081,7 +1077,7 @@ fn extend_handshake(inner: &Inner, until: Instant) {
     inner.state_cv.notify_all();
 }
 
-/// Time `MAP_POPULATE` may take for `bytes` of pool.
+/// Time population may take for `bytes` of pool.
 fn map_allowance(bytes: u64) -> Duration {
     Duration::from_secs_f64(bytes as f64 / MAP_POPULATE_RATE as f64)
 }
@@ -1112,16 +1108,19 @@ fn handshake_on(inner: &Inner, stream: UnixStream, first: bool) -> Result<Connec
     };
     let pool = if cfg.want_pool {
         let info = reply.pool.as_ref().ok_or_else(|| HandshakeError::Retry("daemon sent no pool".into()))?;
-        // Only the attempt `connect` waits for populates: a reconnection
-        // happens while the engine serves, and MAP_POPULATE holds the
-        // process's mmap lock for the whole pass, stalling every other
-        // mapping change and, behind it, every page fault of the process.
+        // During reconnect the engine is serving and needs the new view
+        // immediately. Its background write prefault can populate it.
         let populate = cfg.map_populate && first;
         if populate {
             let bytes: u64 = info.classes.iter().map(|c| c.nslots as u64 * c.slot_bytes).sum();
             extend_handshake(inner, Instant::now() + cfg.connect_timeout + map_allowance(bytes));
         }
-        Some(PoolHandle::attach_with(info, fds, populate).map_err(|e| HandshakeError::Retry(e.to_string()))?)
+        let started = populate.then(Instant::now);
+        let pool = PoolHandle::attach_with(info, fds, populate).map_err(|e| HandshakeError::Retry(e.to_string()))?;
+        if let Some(started) = started {
+            inner.metrics.set("kvpool_sdk_pool_populate_seconds", &[], started.elapsed().as_secs_f64());
+        }
+        Some(pool)
     } else {
         None
     };

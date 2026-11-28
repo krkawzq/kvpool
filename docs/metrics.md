@@ -136,6 +136,7 @@ labels and meaning.
 | `kvpool_sdk_query_blocks_total` | counter | `result`(`ready`/`pending`/`absent`) | Queried blocks |
 | `kvpool_sdk_session_state` | gauge | `state`(`connecting`/`connected`/`detached`/`closed`) | Current state (one-hot) |
 | `kvpool_sdk_epoch` | gauge | | Current pool epoch |
+| `kvpool_sdk_pool_populate_seconds` | gauge | | Time to attach the pool on the most recent successful attach with population enabled |
 | `kvpool_sdk_reconnects_total` | counter | | Reconnections |
 | `kvpool_sdk_deferred_ops_total` | counter | `op` | Deferred ops |
 | `kvpool_sdk_leases` | gauge | | Live local leases |
@@ -162,6 +163,7 @@ labels and meaning.
 | `kvpool_transfer_job_seconds` | histogram | `kind`(`load`/`store`/`stage`/`scatter`) | Job latency |
 | `kvpool_transfer_jobs_failed_total` | counter | `kind`, `reason`(`epoch`/`cuda`/`invalid`/`shutdown`) | Failed jobs |
 | `kvpool_transfer_staging_bytes` | gauge | | Pinned staging capacity |
+| `kvpool_transfer_registered_host_bytes` | gauge | | Engine-owned host staging registered with CUDA, including copy descriptors and alignment padding |
 | `kvpool_transfer_staging_in_use_bytes` | gauge | | Pinned staging in use |
 | `kvpool_transfer_gpu_staging_in_use_bytes` | gauge | | Device staging (including the gather area) in use |
 | `kvpool_transfer_staging_exhausted_total` | counter | | `StagingExhausted` occurrences |

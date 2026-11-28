@@ -112,8 +112,13 @@ unsafe impl Send for HostBuffer {}
 unsafe impl Sync for HostBuffer {}
 
 impl HostBuffer {
+    pub(super) fn allocation_len(len: usize) -> Option<usize> {
+        const ALIGN: usize = 2 << 20;
+        len.max(1).checked_add(ALIGN - 1).map(|rounded| rounded & !(ALIGN - 1))
+    }
+
     pub fn new(len: usize, numa: Option<u16>) -> io::Result<HostBuffer> {
-        let len = len.max(1).next_multiple_of(2 << 20);
+        let len = Self::allocation_len(len).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "host buffer size overflow"))?;
         let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
