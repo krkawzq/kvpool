@@ -127,6 +127,7 @@ struct FakePool {
     schema: Schema,
     index: Arc<dyn BlockIndex>,
     mem: AlignedBuf,
+    segment_slots: u32,
     budget: Arc<AtomicUsize>,
     done: Mutex<Vec<(BlockKey, FillOutcome)>>,
     tele: Arc<FakeTelemetry>,
@@ -145,6 +146,10 @@ impl FakePool {
     }
 
     fn with_backlog(name: &str, flip_backlog: usize) -> Arc<FakePool> {
+        Self::with_layout(name, flip_backlog, NSLOTS)
+    }
+
+    fn with_layout(name: &str, flip_backlog: usize, segment_slots: u32) -> Arc<FakePool> {
         let cfg = IndexConfig {
             classes: vec![ClassConfig { id: CLASS, slot_bytes: SLOT, data_bytes: DATA, host: vec![HostPartition { numa: 0, first_slot: 0, nslots: NSLOTS }], disks: vec![] }],
             flip_backlog,
@@ -160,6 +165,7 @@ impl FakePool {
             schema: schema(),
             index: Arc::new(ShardedIndex::new(cfg)),
             mem: AlignedBuf::new((SLOT * NSLOTS as u64) as usize),
+            segment_slots,
             budget: Arc::new(AtomicUsize::new(1024)),
             done: Mutex::new(Vec::new()),
             tele: Arc::new(FakeTelemetry { node: name.into(), watchers: Mutex::new(Vec::new()) }),
@@ -226,7 +232,20 @@ impl LocalPool for FakePool {
         (class == CLASS).then_some((SLOT, DATA))
     }
     fn host_segments(&self) -> Vec<HostSegment> {
-        vec![HostSegment { class: CLASS, numa: 0, first_slot: 0, nslots: NSLOTS, base: self.mem.as_ptr(), len: (SLOT * NSLOTS as u64) as usize }]
+        (0..NSLOTS)
+            .step_by(self.segment_slots as usize)
+            .map(|first_slot| {
+                let nslots = self.segment_slots.min(NSLOTS - first_slot);
+                HostSegment {
+                    class: CLASS,
+                    numa: 0,
+                    first_slot,
+                    nslots,
+                    base: self.slot_ptr(SlotRef { class: CLASS, slot: first_slot, generation: 0 }),
+                    len: (SLOT * u64::from(nslots)) as usize,
+                }
+            })
+            .collect()
     }
     fn slot_ptr(&self, slot: SlotRef) -> *mut u8 {
         unsafe { self.mem.as_ptr().add((slot.slot as u64 * SLOT) as usize) }
@@ -720,6 +739,9 @@ fn a_release_failure_retires_its_slots_and_downs_the_rail() {
     pull(&b, &a, &more).unwrap();
     wait_until("fills", Duration::from_secs(5), || b.pool.fills() == 7);
     assert_eq!(b.pool.host_ready(&keys_of(&more)), 3);
+    b.server.kill();
+    b.plane.shutdown();
+    assert!(loopback::faults(&b.pool.name, 1).deregistrations.lock().is_empty());
 }
 
 #[test]
@@ -753,6 +775,91 @@ fn rails_with_the_same_device_have_distinct_series() {
     let m = a.plane.metrics();
     let ups: Vec<&String> = m.iter().map(|(k, _)| k).filter(|k| k.starts_with("kvpool_daemon_rail_up")).collect();
     assert_eq!(ups, ["kvpool_daemon_rail_up{index=\"0\",rail=\"loopback\"}", "kvpool_daemon_rail_up{index=\"1\",rail=\"loopback\"}"]);
+}
+
+#[test]
+fn shutdown_deregisters_each_segment_and_skips_a_dead_rail() {
+    let name = unique("deregister-dead");
+    let (live, dead) = (loopback::faults(&name, 0), loopback::faults(&name, 1));
+    dead.fail_init.store(true, Ordering::Relaxed);
+    let pool = FakePool::with_layout(&name, 1 << 16, NSLOTS / 4);
+    let plane = start_plane(pool, cfg(&["loopback", "loopback"], vec![])).unwrap();
+    let metric = |metric, index| {
+        let series = format!("kvpool_daemon_rail_{metric}{{index=\"{index}\",rail=\"loopback\"}}");
+        plane.metrics().into_iter().find(|(k, _)| k == &series).unwrap().1
+    };
+    assert_eq!(metric("registered_bytes", 0), (SLOT * u64::from(NSLOTS)) as f64);
+    assert!(metric("registration_seconds", 0) > 0.0);
+    assert_eq!(metric("deregistration_seconds", 0), 0.0);
+    assert_eq!(metric("registered_bytes", 1), 0.0);
+    plane.shutdown();
+    plane.shutdown();
+    assert_eq!(live.registrations.lock().len(), 4);
+    assert_eq!(*live.deregistrations.lock(), *live.registrations.lock());
+    assert!(dead.deregistrations.lock().is_empty());
+    assert_eq!(metric("registered_bytes", 0), 0.0);
+    assert!(metric("deregistration_seconds", 0) > 0.0);
+    assert_eq!(metric("deregistration_seconds", 1), 0.0);
+}
+
+#[test]
+fn rails_deregister_in_parallel_and_continue_after_a_segment_error() {
+    let name = unique("deregister-parallel");
+    let (entered, first_calls) = crossbeam_channel::bounded(2);
+    let (release, gate) = crossbeam_channel::bounded(2);
+    let faults = [loopback::faults(&name, 0), loopback::faults(&name, 1)];
+    for (i, fault) in faults.iter().enumerate() {
+        let (entered, gate) = (entered.clone(), gate.clone());
+        *fault.before_deregister.lock() = Some(Box::new(move || {
+            entered.send(i).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+    }
+    faults[0].fail_next_deregister.store(true, Ordering::Relaxed);
+    let pool = FakePool::with_layout(&name, 1 << 16, NSLOTS / 4);
+    let plane = start_plane(pool, cfg(&["loopback0", "loopback1"], vec![])).unwrap();
+    std::thread::scope(|s| {
+        let shutdown = s.spawn(|| plane.shutdown());
+        let a = first_calls.recv_timeout(Duration::from_secs(3)).unwrap();
+        let b = first_calls.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_ne!(a, b);
+        assert!(faults.iter().all(|f| f.deregistrations.lock().len() == 1));
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        shutdown.join().unwrap();
+    });
+    for fault in faults {
+        assert_eq!(*fault.deregistrations.lock(), *fault.registrations.lock());
+    }
+}
+
+#[test]
+fn shutdown_times_out_during_a_deregistration_and_skips_remaining_segments() {
+    let name = unique("deregister-timeout");
+    let fault = loopback::faults(&name, 0);
+    let (entered, first_call) = crossbeam_channel::bounded(1);
+    let (release, gate) = crossbeam_channel::bounded(1);
+    *fault.before_deregister.lock() = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+    }));
+    let pool = FakePool::with_layout(&name, 1 << 16, NSLOTS / 4);
+    let mapped = Arc::downgrade(&pool);
+    let cfg = NetConfig { dereg_timeout_ms: 300, ..cfg(&["loopback"], vec![]) };
+    let plane = start_plane(pool, cfg).unwrap();
+    let (exited, exit) = crossbeam_channel::bounded(1);
+    let t = std::thread::spawn(move || {
+        plane.shutdown();
+        drop(plane);
+        exited.send(()).unwrap();
+    });
+    first_call.recv_timeout(Duration::from_secs(2)).unwrap();
+    exit.recv_timeout(Duration::from_secs(2)).unwrap();
+    t.join().unwrap();
+    assert!(mapped.upgrade().is_some(), "the backend still needs its host mapping");
+    release.send(()).unwrap();
+    wait_until("timed-out worker to release its host mapping", Duration::from_secs(3), || mapped.upgrade().is_none());
+    assert_eq!(*fault.deregistrations.lock(), fault.registrations.lock()[..1]);
 }
 
 #[test]

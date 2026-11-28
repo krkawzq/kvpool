@@ -26,8 +26,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "nixl")]
 use anyhow::Context;
 use parking_lot::{Condvar, Mutex};
 
@@ -50,7 +51,7 @@ pub(crate) mod stats;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct NetConfig {
     /// UCX devices, one rail each; empty disables RDMA.
     pub rails: Vec<String>,
@@ -72,8 +73,28 @@ pub struct NetConfig {
     /// How long a pull keeps acquiring the keys its source reports as
     /// promoting from disk (`PeerGrant.promoting`), from the job's start.
     pub fill_deadline_ms: u32,
+    /// Maximum wait for explicit rail teardown. Zero skips the wait.
+    pub dereg_timeout_ms: u32,
 }
 
+impl Default for NetConfig {
+    fn default() -> Self {
+        Self {
+            rails: Vec::new(),
+            peers: Vec::new(),
+            peer_connections: 0,
+            queue_depth: 0,
+            read_lease_ttl_ms: 0,
+            peer_backoff_ms: (0, 0),
+            subscriber_backlog: 0,
+            trace_sample: 0.0,
+            fill_deadline_ms: 0,
+            dereg_timeout_ms: DEFAULT_DEREG_TIMEOUT_MS,
+        }
+    }
+}
+
+pub(crate) const DEFAULT_DEREG_TIMEOUT_MS: u32 = 600_000;
 /// Zero fields of a `NetConfig` take these values.
 const DEFAULT_PEER_CONNECTIONS: usize = 4;
 const DEFAULT_QUEUE_DEPTH: usize = 64;
@@ -130,23 +151,22 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
     let mut backends = backends(&node, &cfg.rails);
     register(&local, &mut backends);
     let mut rail_info = Vec::with_capacity(backends.len());
-    for (i, (b, dead)) in backends.iter_mut().enumerate() {
-        let metadata = if *dead {
+    for (i, rail) in backends.iter_mut().enumerate() {
+        let metadata = if rail.dead {
             Vec::new()
         } else {
-            match b.metadata() {
+            match rail.backend.metadata() {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::warn!(rail = b.device(), index = i, error = %format!("{e:#}"), "rail has no metadata; it stays down");
-                    *b = Arc::new(rails::DeadRail { device: b.device().to_string() });
-                    *dead = true;
+                    tracing::warn!(rail = rail.backend.device(), index = i, error = %format!("{e:#}"), "rail has no metadata; it stays down");
+                    rail.mark_dead();
                     Vec::new()
                 }
             }
         };
-        rail_info.push(RailInfo { device: b.device().to_string(), metadata });
+        rail_info.push(RailInfo { device: rail.backend.device().to_string(), metadata });
     }
-    if !backends.is_empty() && backends.iter().all(|(_, dead)| *dead) {
+    if !backends.is_empty() && backends.iter().all(|r| r.dead) {
         anyhow::bail!("no RDMA rail of {:?} came up", cfg.rails);
     }
     let rails = Arc::new(rails::RailSet::start(backends, cfg.queue_depth)?);
@@ -177,6 +197,7 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
             dir,
             publisher,
             counters,
+            dereg_timeout: Duration::from_millis(cfg.dereg_timeout_ms.into()),
             stopped: AtomicBool::new(false),
             maint: (Mutex::new(()), Condvar::new()),
             maint_thread: Mutex::new(None),
@@ -194,30 +215,30 @@ pub fn start_plane(local: Arc<dyn LocalPool>, cfg: NetConfig) -> anyhow::Result<
 /// One backend per configured rail, with whether it failed to open. A rail
 /// that cannot be opened is logged and left down (a [`rails::DeadRail`]);
 /// the daemon runs on the others.
-fn backends(node: &str, names: &[String]) -> Vec<(Arc<dyn rails::RailBackend>, bool)> {
-    let mut out: Vec<(Arc<dyn rails::RailBackend>, bool)> = Vec::new();
+fn backends(node: &str, names: &[String]) -> Vec<rails::RailRegistration> {
+    let mut out = Vec::with_capacity(names.len());
     for (i, dev) in names.iter().enumerate() {
         match open_rail(node, i, dev) {
-            Ok(b) => out.push((b, false)),
+            Ok(backend) => out.push(rails::RailRegistration::new(backend, false)),
             Err(e) => {
                 tracing::warn!(rail = dev.as_str(), index = i, error = %format!("{e:#}"), "rail did not come up; it stays down");
-                out.push((Arc::new(rails::DeadRail { device: dev.clone() }), true));
+                out.push(rails::RailRegistration::new(Box::new(rails::DeadRail { device: dev.clone() }), true));
             }
         }
     }
     out
 }
 
-fn open_rail(node: &str, i: usize, dev: &str) -> anyhow::Result<Arc<dyn rails::RailBackend>> {
+fn open_rail(node: &str, i: usize, dev: &str) -> anyhow::Result<Box<dyn rails::RailBackend>> {
     if dev.starts_with("loopback") {
         anyhow::ensure!(!loopback::faults(node, i).fail_init.load(Ordering::Relaxed), "injected device failure");
-        return Ok(Arc::new(loopback::Loopback::new(node, i, dev)));
+        return Ok(Box::new(loopback::Loopback::new(node, i, dev)));
     }
     #[cfg(feature = "nixl")]
     {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let name = format!("{node}-{}-{stamp}-r{i}", std::process::id());
-        Ok(Arc::new(nixl::NixlRail::new(&name, dev).with_context(|| format!("NIXL agent on {dev}"))?))
+        Ok(Box::new(nixl::NixlRail::new(&name, dev).with_context(|| format!("NIXL agent on {dev}"))?))
     }
     #[cfg(not(feature = "nixl"))]
     anyhow::bail!("rail {dev} needs kvpool-node built with the `nixl` feature")
@@ -226,41 +247,29 @@ fn open_rail(node: &str, i: usize, dev: &str) -> anyhow::Result<Arc<dyn rails::R
 /// Registers every host segment on every rail that came up, rails in
 /// parallel (pinning a large pool per NIC takes seconds). A rail whose
 /// registration fails is left down.
-fn register(local: &Arc<dyn LocalPool>, backends: &mut [(Arc<dyn rails::RailBackend>, bool)]) {
-    if backends.iter().all(|(_, dead)| *dead) {
+fn register(local: &Arc<dyn LocalPool>, backends: &mut [rails::RailRegistration]) {
+    if backends.iter().all(|r| r.dead) {
         return;
     }
     let segments = local.host_segments();
-    let t = std::time::Instant::now();
-    let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
+    let t = Instant::now();
+    let results: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = backends
-            .iter()
-            .map(|(b, dead)| {
+            .iter_mut()
+            .map(|rail| {
                 let segments = &segments;
-                let dead = *dead;
-                s.spawn(move || -> anyhow::Result<()> {
-                    if dead {
-                        return Ok(());
-                    }
-                    for seg in segments {
-                        // SAFETY: host segments are mapped for the daemon's
-                        // lifetime, which outlives the rails.
-                        unsafe { b.register(seg.base, seg.len) }.with_context(|| format!("register class {} segment at slot {} on {}", seg.class, seg.first_slot, b.device()))?;
-                    }
-                    Ok(())
-                })
+                s.spawn(move || rail.register(segments))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("rail registration panicked")))).collect()
     });
-    for (i, ((b, dead), r)) in backends.iter_mut().zip(results).enumerate() {
-        if let Err(e) = r {
-            tracing::warn!(rail = b.device(), index = i, error = %format!("{e:#}"), "rail registration failed; it stays down");
-            *b = Arc::new(rails::DeadRail { device: b.device().to_string() });
-            *dead = true;
+    for (i, (rail, result)) in backends.iter_mut().zip(results).enumerate() {
+        if let Err(e) = result {
+            tracing::warn!(rail = rail.backend.device(), index = i, error = %format!("{e:#}"), "rail registration failed; it stays down");
+            rail.mark_dead();
         }
     }
-    tracing::info!(rails = backends.iter().filter(|(_, d)| !*d).count(), segments = segments.len(), secs = t.elapsed().as_secs_f64(), "host pool registered on the rails");
+    tracing::info!(rails = backends.iter().filter(|r| !r.dead).count(), segments = segments.len(), secs = t.elapsed().as_secs_f64(), "host pool registered on the rails");
 }
 
 fn maintenance(plane: Weak<NetPlane>) {
@@ -286,6 +295,7 @@ pub struct NetPlane {
     dir: Arc<Directory>,
     publisher: Arc<Publisher>,
     counters: Arc<stats::NetCounters>,
+    dereg_timeout: Duration,
     stopped: AtomicBool,
     maint: (Mutex<()>, Condvar),
     maint_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -320,7 +330,9 @@ impl NetPlane {
         let mut out = Vec::new();
         self.counters.export(&mut out);
         for (r, up) in self.rails.iter().zip(self.rails_up()) {
-            out.push((format!("kvpool_daemon_rail_up{{index=\"{}\",rail=\"{}\"}}", r.index, r.device()), up as u8 as f64));
+            let labels = format!("index=\"{}\",rail=\"{}\"", r.index, r.device());
+            out.push((stats::with_labels("kvpool_daemon_rail_up", &labels), up as u8 as f64));
+            r.export_registration_metrics(&labels, &mut out);
         }
         let health = self.dir.health();
         for (addr, up) in self.peers_up() {
@@ -364,6 +376,9 @@ impl RemotePlane for NetPlane {
     }
 
     fn start_pull(&self, req: PullRequest) -> Result<PullStarted, WireError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(PullStarted::default());
+        }
         self.puller.start_pull(req)
     }
 
@@ -417,7 +432,7 @@ impl RemotePlane for NetPlane {
         self.dir.shutdown();
         self.publisher.shutdown();
         self.puller.shutdown();
-        self.rails.shutdown();
+        self.rails.shutdown(&self.local, self.dereg_timeout);
         tracing::info!(node = self.local.node_name(), "network plane stopped");
     }
 }

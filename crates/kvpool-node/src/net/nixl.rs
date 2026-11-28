@@ -66,6 +66,7 @@ mod ffi {
         pub fn nixl_capi_reg_dlist_add_desc(d: reg_dlist, addr: usize, len: usize, dev: u64, meta: *const c_void, meta_len: usize) -> status;
         pub fn nixl_capi_destroy_reg_dlist(d: reg_dlist) -> status;
         pub fn nixl_capi_register_mem(a: agent, d: reg_dlist, o: opt_args) -> status;
+        pub fn nixl_capi_deregister_mem(a: agent, d: reg_dlist, o: opt_args) -> status;
         pub fn nixl_capi_get_local_md(a: agent, data: *mut *mut c_void, len: *mut usize) -> status;
         pub fn nixl_capi_load_remote_md(a: agent, data: *const c_void, len: usize, name: *mut *mut c_char) -> status;
         pub fn nixl_capi_invalidate_remote_md(a: agent, name: *const c_char) -> status;
@@ -192,6 +193,21 @@ impl NixlRail {
         check("create UCX backend", created)?;
         Ok(NixlRail { device: device.to_string(), agent, remotes: Mutex::new(HashMap::new()), dlists: Mutex::new(Vec::new()) })
     }
+
+    unsafe fn memory_op(
+        &self,
+        base: *mut u8,
+        len: usize,
+        op: unsafe extern "C" fn(ffi::agent, ffi::reg_dlist, ffi::opt_args) -> ffi::status,
+        name: &str,
+    ) -> Result<()> {
+        let mut d = std::ptr::null_mut();
+        check("create reg dlist", unsafe { ffi::nixl_capi_create_reg_dlist(ffi::MEM_DRAM, &mut d) })?;
+        let added = unsafe { ffi::nixl_capi_reg_dlist_add_desc(d, base as usize, len, 0, std::ptr::null(), 0) };
+        let result = if added == ffi::SUCCESS { unsafe { op(self.agent.0, d, std::ptr::null_mut()) } } else { added };
+        unsafe { ffi::nixl_capi_destroy_reg_dlist(d) };
+        check(name, result)
+    }
 }
 
 impl RailBackend for NixlRail {
@@ -200,12 +216,11 @@ impl RailBackend for NixlRail {
     }
 
     unsafe fn register(&self, base: *mut u8, len: usize) -> Result<()> {
-        let mut d = std::ptr::null_mut();
-        check("create reg dlist", unsafe { ffi::nixl_capi_create_reg_dlist(ffi::MEM_DRAM, &mut d) })?;
-        let added = unsafe { ffi::nixl_capi_reg_dlist_add_desc(d, base as usize, len, 0, std::ptr::null(), 0) };
-        let reg = if added == ffi::SUCCESS { unsafe { ffi::nixl_capi_register_mem(self.agent.0, d, std::ptr::null_mut()) } } else { added };
-        unsafe { ffi::nixl_capi_destroy_reg_dlist(d) };
-        check("register memory", reg)
+        unsafe { self.memory_op(base, len, ffi::nixl_capi_register_mem, "register memory") }
+    }
+
+    unsafe fn deregister(&self, base: *mut u8, len: usize) -> Result<()> {
+        unsafe { self.memory_op(base, len, ffi::nixl_capi_deregister_mem, "deregister memory") }
     }
 
     fn metadata(&self) -> Result<Vec<u8>> {

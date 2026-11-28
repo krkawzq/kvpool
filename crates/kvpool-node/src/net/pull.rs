@@ -120,8 +120,8 @@ pub(crate) struct PeerInfo {
 impl Drop for PeerInfo {
     fn drop(&mut self) {
         for (r, id) in self.remote.iter().enumerate() {
-            if let (Some(id), Some(rail)) = (id, self.rails.get(r)) {
-                rail.backend.disconnect(id);
+            if let (Some(id), Some(backend)) = (id, self.rails.get(r).and_then(|rail| rail.backend())) {
+                backend.disconnect(id);
             }
         }
     }
@@ -596,7 +596,8 @@ impl Puller {
         let mut remote = vec![None; self.rails.len()];
         for (r, md) in reply.rails.iter().enumerate().take(self.rails.len()) {
             let rail = self.rails.get(r).unwrap();
-            match rail.backend.connect(&md.metadata) {
+            let Some(backend) = rail.backend() else { continue };
+            match backend.connect(&md.metadata) {
                 Ok(id) => remote[r] = Some(id),
                 Err(e) => warn!(peer = reply.node, rail = rail.device(), remote = md.device, error = %format!("{e:#}"), "cannot load the peer's rail metadata; rail unused for this peer"),
             }
