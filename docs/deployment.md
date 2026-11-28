@@ -43,7 +43,7 @@ uv build --wheel -o dist adapters/kvpool-dynamo
   `kvpool-sdk`, and `include/kvpool.h` is its header. Build it with
   `--features cuda` to include the transfer engine (`kvpool_engine_*`).
 - **Versions.** The workspace, the Python packages and the C header carry the
-  same version, and the adapters depend on exactly that version of `kvpool`.
+  same version (currently 2.1.0), and the adapters depend on exactly that version of `kvpool`.
   `scripts/check-deps.sh [--cargo]` checks that the versions agree and that
   the core depends on no backend and no adapter.
 
@@ -73,6 +73,8 @@ kvpool-node --socket /run/kvpool/node.sock --schema schema.json --node-name n0 \
 | `--socket` / `--schema` / `--node-name` | — / — / short hostname | Session socket, schema JSON, and node name (must equal the replicas' node name) |
 | `--host-gib` | — | Total host pool size, across all classes and NUMA partitions |
 | `--numa` / `--no-mbind` / `--hugetlb` | `auto` / — / `auto` | NUMA partitioning; `--hugetlb` takes `off`, `auto`, `2m` or `1g` |
+| `--numa-policy` | `bind` | Memory policy of each partition: `bind` (strict) or `preferred` (falls back to other nodes) |
+| `--admission` / `--host-reserve-gib` / `--pin-overhead-permille` | `enforce` / 32 / 4 | Startup admission against the memory cgroup and per-NUMA host memory: `enforce` refuses to start on a shortfall, `warn` only logs, `off` skips the check. The reserve is left for the host and other processes; the pin overhead is per rail, in thousandths of the pool size. See [kvpool-node.md](kvpool-node.md#startup-admission) |
 | `--prefault-host` | off | Prefault the whole pool at startup (otherwise at the first worker `hello` that asks for `populate`) |
 | `--disk DIR:GIB[:WEIGHT]` | — | One slot directory per device; repeatable |
 | `--io-rings` / `--io-queue-depth` / `--io-read-burst` | 4 / 64 / 16 | Rings per device, requests in flight per ring, read burst |
@@ -91,6 +93,7 @@ kvpool-node --socket /run/kvpool/node.sock --schema schema.json --node-name n0 \
 | `--peer-backoff-min-ms` / `--peer-backoff-max-ms` | 100 / 10000 | Peer and rail back-off |
 | `--subscriber-backlog` / `--fill-deadline-ms` | 4096 / 2000 | Subscriber backlog limit; deadline for re-acquiring after remote promotion |
 | `--trace-sample` / `--shutdown-timeout-ms` | 0.01 / 10000 | Trace sampling; how long shutdown waits for in-flight transfers |
+| `--dereg-timeout-ms` | 600000 | How long shutdown waits for the rails to deregister the pool (0 skips the wait) |
 
 The log level is set with `KVPOOL_LOG` (default `info`). See
 [kvpool-node.md](kvpool-node.md) for what each mechanism does.

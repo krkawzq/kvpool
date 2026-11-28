@@ -358,8 +358,10 @@ class CacheSession:
         populate: bool = False,
         map_populate: bool = True,
     ) -> CacheSession:
-        """Raises only for invalid configuration, ``SchemaMismatch`` and
-        ``VersionMismatch``; an unreachable daemon gives a detached session.
+        """Raises only for invalid configuration, ``SchemaMismatch``,
+        ``VersionMismatch``, and ``KvpoolError`` (code 10, ``internal``) when
+        the daemon fails to populate the pool a ``populate`` worker asked for.
+        An unreachable daemon gives a detached session.
 
         A synchronous call waits its deadline (``deadline_ms`` or
         ``default_deadline_ms``) plus ``deadline_per_key_us`` per key of the

@@ -1,0 +1,95 @@
+# Changelog
+
+## 2.1.0
+
+All kernel work on the pool is now bounded, RDMA registrations are released
+explicitly at shutdown, and the daemon checks memory before it maps the pool.
+The wire protocol is still 2.0, so 2.1.0 components interoperate with 2.0.0
+ones.
+
+### Bounded kernel work ([contract](docs/contract.md) §2.7)
+
+- New `kvpool_core::pool::{LOCKED_SPAN, locked_spans}` (64 MiB spans; a
+  larger huge page counts as one span). Every populate, unmap and io_uring
+  fixed-buffer registration of pool memory goes through it, so no call holds
+  a process's mmap lock for more than one span.
+- **Daemon prefault** uses `madvise(MADV_POPULATE_WRITE)` span by span, in
+  parallel over segments. Kernels without it fall back to an atomic
+  compare-exchange per page. It is faster than the previous per-page touch.
+- **Worker attach** (SDK) maps segments without `MAP_POPULATE` and populates
+  spans with up to 16 threads, which also makes page tables writable. On a
+  64 GiB cold pool, attach goes from tens of seconds to a few seconds, and
+  `/proc` reader stalls drop from seconds to milliseconds.
+- **Unmapping** of daemon segments, failed attaches and old SDK epochs is
+  done span by span.
+- **io_uring fixed buffers** are registered as slot-aligned iovecs of at most
+  64 MiB, with a fallback to ordinary I/O.
+- **The transfer engine** registers only its own pinned staging with CUDA,
+  and reports it as `kvpool_transfer_registered_host_bytes`.
+
+### Shutdown
+
+- **Peer reads.** The daemon stops granting peer reads (`unsupported`) and
+  lets the reads it has already granted finish or expire before it
+  deregisters anything.
+- **Explicit deregistration.** Rails deregister their segments explicitly,
+  in parallel, with progress logs, bounded by the new `--dereg-timeout-ms`
+  (default 600000). If the deadline passes during a NIXL call, the daemon
+  exits with `_exit(0)` instead of running global destructors alongside it.
+- **Startup rollback.** A rail or puller that fails halfway through startup
+  shuts down its workers and deregisters what it had registered.
+
+### Safety
+
+- **Poisoned rails.** A rail whose DMA state is unknown is poisoned and keeps
+  its memory until exit, and its destination slots are retired. This covers
+  a failed release, a post that fails after part of the request may already
+  be in flight, and an abnormal completion. Previously, a partial post
+  failure could hand out slots that a late write would still overwrite.
+- **Populate errors.** A worker `hello` that asks for `populate` now gets an
+  `internal` error when population fails, instead of a reply that later
+  leads to SIGBUS.
+- **Mapping ownership.** Host pool mapping uses `MAP_FIXED_NOREPLACE`, and
+  rollbacks only unmap ranges the daemon still owns.
+
+### Startup admission
+
+- New `--admission enforce|warn|off` (default `enforce`),
+  `--host-reserve-gib` (32) and `--pin-overhead-permille` (4).
+  - The daemon checks the pool and reserve against the memory cgroup, found
+    through `mountinfo` for cgroup v1 and v2.
+  - It checks the pool, the estimated pin overhead and the reserve against
+    host memory per NUMA node, read from sysfs.
+  - Huge page pools are checked against free huge pages instead of ordinary
+    memory. See [kvpool-node.md](docs/kvpool-node.md#startup-admission).
+- New `--numa-policy bind|preferred` (default `bind`, as before).
+
+### Metrics
+
+New series:
+
+| Component | Series |
+| --- | --- |
+| Daemon | `kvpool_daemon_host_populate_seconds`, `kvpool_daemon_numa_free_bytes{numa}`, `kvpool_daemon_admission_headroom_bytes{scope}`, `kvpool_daemon_rail_registered_bytes{index,rail}`, `kvpool_daemon_rail_registration_seconds{index,rail}`, `kvpool_daemon_rail_deregistration_seconds{index,rail}` |
+| SDK | `kvpool_sdk_pool_populate_seconds` |
+| Transfer engine | `kvpool_transfer_registered_host_bytes` |
+
+### Upgrade notes
+
+- **Admission may refuse to start.** With the default `--admission enforce`,
+  a daemon whose pool, plus reserve and pin overhead, does not fit the pod or
+  a NUMA node now refuses to start. Read the logged numbers, then size the
+  pool down or pass `--admission warn`.
+- **Shutdown takes longer.** It now includes the peer-read drain (up to the
+  read lease TTL) and explicit deregistration. Give process supervisors a
+  stop timeout of at least `--shutdown-timeout-ms + --dereg-timeout-ms`
+  before they send SIGKILL; a SIGKILL leaves the unpinning to the kernel's
+  exit path.
+- **Rust embedders.** `HostConfig`, `NodeConfig` and `Args` gained fields, so
+  code that builds them with struct literals must add those fields.
+
+## 2.0.0
+
+First release of the v2 architecture: per-node pool daemon, TTFT-based
+router, SDK with C ABI and Python package, CUDA transfer engine, and adapters
+for vLLM and the Dynamo frontend.

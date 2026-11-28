@@ -4,7 +4,7 @@
 
 **A cluster-wide KV cache pool and cache-aware router for LLM inference**
 
-[![Version](https://img.shields.io/badge/version-2.0.0-blue)](Cargo.toml)
+[![Version](https://img.shields.io/badge/version-2.1.0-blue)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/wire%20protocol-v2-blueviolet)](docs/contract.md)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](python/pyproject.toml)
@@ -53,6 +53,7 @@ supported with a new adapter, without changes to the core.
 | 🗄️ **Tiered storage** | A host pool partitioned by NUMA node (memfd), a disk tier on O_DIRECT + io_uring with warm restart, selective write-back, and promotion with admission control. |
 | 🌐 **Cross-node RDMA** | Pulls over NIXL/UCX, with one rail per NIC. The directory is sharded, so a gap is resynced one shard at a time. The router issues gathers that prefetch blocks to the node it chose. |
 | 🛡️ **Fail-closed** | Every block is checked by generation, slot header and crc32c. A failure affects only one block, one rail or one disk device. |
+| 🪶 **Gentle on the host** | Pool population, unmapping and pinning run in bounded 64 MiB spans, so a process holding hundreds of GiB never stalls the container runtime or health checks. The daemon checks the memory cgroup and per-NUMA host memory before it maps anything, and releases its RDMA registrations explicitly and in parallel at shutdown. |
 | 🔁 **Restart-safe** | A daemon restart starts a new pool epoch; the SDK reconnects and remaps without restarting the engine. The router rebuilds its state from the daemons in seconds and can fail over to a standby. |
 | 🧩 **Backend-agnostic core** | Adapters depend on the core, never the reverse. [`scripts/check-deps.sh`](scripts/check-deps.sh) enforces this. |
 
@@ -329,6 +330,8 @@ end-to-end tests check that mapping.
 | **Reference** | [Design](docs/design.md) · [Interface contract](docs/contract.md) · [Metrics registry](docs/metrics.md) |
 
 ## Versioning
+
+Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
 - All crates, Python packages and the C header share one version, and the
   adapters require exactly that version of `kvpool`.

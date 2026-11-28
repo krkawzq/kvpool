@@ -193,6 +193,38 @@ key_{-1} = 0 (BlockKey::NONE, "no parent block")
     written (after a failed RDMA release, or a disk ring corrupted with I/O in
     flight); see `retire_fill` in §3.1.
 
+### 2.7 Bounded kernel work
+
+A pool holds hundreds of GiB. Kernel work over memory of that size can hold a
+process's mmap lock for seconds to minutes. While a writer waits for the lock,
+every later reader waits behind it, including other processes reading
+`/proc/<pid>/cmdline` or `/proc/<pid>/environ` (container runtimes,
+monitoring agents, `ps`). When that lasts long enough, node health checks time
+out and the node is evicted. These rules keep every such operation bounded and
+independent of the pool size.
+
+- **`LOCKED_SPAN`.** `kvpool_core::pool::LOCKED_SPAN` is 64 MiB.
+  `locked_spans(len, align)` cuts `[0, len)` into ordered spans of at most
+  `max(LOCKED_SPAN, align)` bytes. Offsets are multiples of `align`, so a
+  1 GiB huge page is one span.
+- **Population.** Every `madvise(MADV_POPULATE_WRITE)` call, and every
+  fallback touch loop, covers at most one span. This holds for the daemon's
+  prefault and for SDK attach. The span is small enough that up to 16 threads
+  populating in parallel still leave room for writers.
+- **Unmapping.** Pool mappings are removed span by span. This covers daemon
+  segments at exit or on rollback, SDK attach rollback, and old epochs.
+- **io_uring fixed buffers.** Each registered iovec covers a whole number of
+  slots and at most `LOCKED_SPAN` bytes. If that cannot be met, or the kernel
+  refuses, disk I/O uses ordinary buffers.
+- **RDMA registration** uses one MR per host segment. `ibv_reg_mr` pins in
+  small internal chunks, so a single call does not hold the mmap lock for the
+  whole segment. Deregistration is explicit, per segment, and parallel across
+  rails (§7).
+- **CUDA host registration** is reserved for the transfer engine's own pinned
+  staging (`kvpool_transfer_registered_host_bytes`). The pool is never
+  registered with CUDA, by any process.
+- **No `MAP_POPULATE` over the pool**, in any process.
+
 ## 3. kvpool-core
 
 ### 3.1 `BlockIndex`
@@ -361,7 +393,11 @@ telemetry) and sends `gather`.
   pool: Option<PoolInfo>, limits, active }`.
   - For a worker with `want_pool_fds`, the memfd of every segment is attached
     to the reply frame (`FDS`).
-  - With `populate`, the daemon touches every page before replying.
+  - With `populate`, the daemon populates the whole pool before replying,
+    following §2.7. If that fails, the reply is `internal` with the cause
+    (segment, NUMA node, offset, length, errno), and no session or descriptors
+    are created. The SDK returns the error from `connect`; while reconnecting,
+    it logs the error and keeps backing off.
 - **Role permissions** (`DaemonRequest::allowed_for`):
 
   | Request | Allowed roles |
@@ -452,10 +488,18 @@ Session events (`EVENT` frames, `DaemonResponse::Event`):
      checked. As soon as a rail's request completes, its blocks are validated
      in parallel on worker threads, still within the lease; a failed check is
      a block-level failure.
-   - **Failed release.** If releasing a rail's RDMA request fails, the DMA
-     state is unknown. The request's destination slots are retired with
-     `retire_fill` (waiters are told about the truncation at once), the rail
-     is disabled permanently, and the other rails carry on.
+   - **Unknown DMA state (poisoned rail).** A rail is *poisoned* when the
+     DMA state of one of its requests is unknown:
+     - releasing the request fails;
+     - posting fails after any part of it may have been issued (the UCX
+       backend issues the parts one by one);
+     - or it completes abnormally without proof that the transfer finished.
+
+     The request's destination slots are retired with `retire_fill`, and
+     waiters are told about the truncation at once. The rail stops taking
+     requests for good, and keeps the request, its agent and the pool
+     mapping until the process exits. The other rails carry on. A request
+     that fails before anything is posted is an ordinary failure.
 4. **Release.** `peer_release {lease, read_bytes}` → `peer_released {intact}`.
    `intact = false` means the lease had expired and the slots may have been
    reused, so **everything read under that lease is discarded**. `read_bytes`
@@ -464,6 +508,11 @@ Session events (`EVENT` frames, `DaemonResponse::Event`):
 - **Death of either side.** If the source dies, its leases disappear with it,
   and the puller's transfer failures are handled per rail or peer. If the
   puller dies, the source's TTL expires and releases the pins.
+- **Source shutdown.** A source that is shutting down answers new
+  `peer_acquire` requests with `unsupported`. It keeps the leases it has
+  already granted readable until they are released or expire, and only then
+  deregisters its memory (§7). The puller bounds its reads by the smaller of
+  the granted TTL and its own requested TTL.
 - **Failure granularity.**
   - Block-level failures (`gone`, generation changed, CRC mismatch) affect
     only that key or run.
@@ -708,27 +757,32 @@ and threads. In short:
   - Engines should not call `.slots` once per block: for a 4096-block lease
     that is O(n²).
 - **Pool mapping.**
-  - **First connection.** The worker session's first connection attempt (the
-    one `connect` waits for) maps the pool with `MAP_POPULATE` by default
+  - **First connection.** By default, the worker session's first connection
+    attempt (the one `connect` waits for) populates the pool's page tables
     (`SessionConfig.map_populate`; C `no_map_populate`; Python
-    `map_populate=True`). First transfers then take no per-page faults.
-  - **Cost.** Building page tables takes time proportional to the pool size,
-    and `connect` extends its wait after `hello` accordingly (at roughly
+    `map_populate=True`), so first transfers take no per-page faults.
+    - Each segment is mapped without `MAP_POPULATE`.
+    - Every segment is then cut into `locked_spans`, and the spans are spread
+      over up to 16 threads, each calling `madvise(MADV_POPULATE_WRITE)` on
+      one span at a time. This makes the page tables writable without
+      changing page contents, so stores do not fault either.
+    - Where the kernel lacks `MADV_POPULATE_WRITE` (`EINVAL`), each page of
+      the span gets one atomic compare-exchange of a byte with itself
+      instead. Concurrent stores by other workers are never lost.
+    - On any other error, the attach fails, and only the mappings this attach
+      created are removed, in `locked_spans`.
+    - The time is reported as `kvpool_sdk_pool_populate_seconds`.
+  - **Cost.** Populating takes time proportional to the pool size, and
+    `connect` extends its wait after `hello` accordingly (at roughly
     1 GiB/s).
-  - **Shared mappings.** On some kernels (5.x), `MAP_POPULATE` builds only
-    read-only page tables for shared mappings, so the first writes (stores)
-    still fault per page. If that matters, use the daemon's `--prefault-host`.
   - **Reconnections** (a daemon restart while the engine is serving) never
-    use `MAP_POPULATE`. Populating holds the process's mmap lock for its whole
-    duration, which stalls other threads' mmap/munmap and every page fault
-    queued behind them. A new epoch is usable as soon as the `hello` reply
-    arrives, and its page tables are built by the transfer engine's
-    background write prefaulting after `remap` (§6).
+    populate. A new epoch is usable as soon as the `hello` reply arrives, and
+    its page tables are built by the transfer engine's background write
+    prefaulting after `remap` (§6).
   - **Unmapping old epochs.** Once the last holder releases an old epoch's
-    mapping, a background thread `munmap`s it in 1 GiB pieces. Unmapping a
-    large populated mapping at once can take seconds while holding the mmap
-    lock, so it is never done synchronously in the `remap` caller or a copy
-    thread.
+    mapping, a background thread `munmap`s it in `locked_spans`. This is
+    never done synchronously in the `remap` caller or a copy thread.
+  - All of the above follow §2.7.
 
 ### 5.2 `RouterClient` and `Fallback`
 
@@ -912,6 +966,13 @@ See the `lib.rs` module docs. In short:
   - **Configuration**: C `kvpool_engine_config_t.prefault` (0 on, 1 off) /
     `prefault_bytes_per_sec`; Python `TransferEngine(...,
     prefault_write=True, prefault_mib_per_s=4096)`.
+- **Host registration.** The engine registers only the pinned staging it
+  allocates itself, never the pool or any caller memory (§2.7). Its
+  registered bytes include copy descriptors and alignment padding. They are
+  reported as `EngineStats.registered_host_bytes` /
+  `kvpool_transfer_registered_host_bytes`, and checked against the staging
+  allocation at construction. `ZeroCopy::Auto` behaves like `Off`;
+  `ZeroCopy::Force` returns `Unsupported`.
 - **Threads.** Methods take `&self` and handles are `Send + Sync`.
   Submission never blocks. Copy threads are pinned to cores of the local
   NUMA node, and the engine uses its own CUDA streams.
@@ -1018,17 +1079,47 @@ publisher judge the backlog.
     promotions in that batch are retired with `retire_fill` (the kernel may
     still write them), write-backs end as failures, and the read buffers of
     the startup scan are leaked.
-- **Host pool prefaulting** (`populate`, from `--prefault-host` or a worker
-  `hello` with `populate`) does one atomic compare-exchange of a byte with
-  itself per page, so concurrent worker writes into the pool during service
-  are never lost.
+- **Host pool prefaulting** is triggered by `--prefault-host` or by a worker
+  `hello` with `populate`.
+  - Segments are populated in parallel, each thread bound to the CPUs of its
+    segment's NUMA node.
+  - Each segment is populated span by span (§2.7) with
+    `madvise(MADV_POPULATE_WRITE)`, which allocates pages without changing
+    their contents.
+  - Where the kernel returns `EINVAL`, each page gets one atomic
+    compare-exchange of a byte with itself. Either way, concurrent worker
+    writes into the pool during service are never lost.
+  - Any other error fails startup, or the worker's `hello` (§4.3), with
+    context.
+- **Startup admission** (`admission.rs`) runs before the first segment is
+  created. See [kvpool-node.md](kvpool-node.md#startup-admission).
 - **Graceful shutdown.**
-  1. On SIGTERM or SIGINT, the daemon stops accepting and closes every
-     connection; the sessions' pins and reservations are released with them.
-  2. `Node::drain` starts no more write-backs and waits for in-flight
+  1. On SIGTERM or SIGINT, the daemon closes peer grants and local pull
+     admission. A `peer_acquire` from now on is answered `unsupported`, since
+     admission does not come back during this run, and the puller fails that
+     run.
+  2. The daemon stops listening and closes every non-peer connection. The
+     sessions' pins and reservations are released with them.
+  3. Peer sessions stay open until every read lease already granted is
+     released with `peer_release` or expires. The wait is bounded by the
+     latest grant's expiry plus 50 ms, and never more than 60 s; it is logged
+     on its own. Only after that are the peer connections closed: the read
+     side first, the write side once the replies are flushed.
+  4. `Node::drain` starts no more write-backs and waits for in-flight
      write-backs, promotions and remote fills, for at most
      `--shutdown-timeout-ms`.
-  3. `RemotePlane::shutdown` closes the rails.
+  5. `RemotePlane::shutdown` stops the rails. Each healthy rail then
+     deregisters its segments one by one, rails in parallel, logging progress
+     every 5 s, within `--dereg-timeout-ms` (default 600000; 0 skips the
+     wait). A segment that fails to deregister is logged, and the next one
+     continues. Rails that never registered are skipped. Poisoned rails are
+     skipped as well, because their DMA state is unknown, and keep their
+     memory until the process exits.
+  6. If the deadline passes while a rail worker is still inside a synchronous
+     NIXL call, `main` flushes stdout and stderr and exits with `_exit(0)`.
+     This keeps C/C++ global destructors from running alongside that call,
+     and the kernel releases what is left. Otherwise the process exits
+     normally.
 
   A second signal exits immediately.
 - **Sampled traces.** `--trace-sample` (default 0.01) controls the
@@ -1242,3 +1333,19 @@ explanation:
     `bytes` (`.pyi` type `Tokens = Sequence[int] | bytes`). Engines with an
     int32 token buffer can pass it without building a Python list, which is
     an order of magnitude faster for very long prompts.
+26. **Bounded kernel work** (§2.7). The span is 64 MiB rather than larger,
+    because spans are populated in parallel. Several threads holding the
+    mmap lock for reading at once keep a writer waiting for as long as their
+    holds overlap, and every later reader then queues behind that writer.
+    Measured on a 64 GiB resident pool with 16 threads: 1 GiB spans stalled
+    `/proc/<pid>/cmdline` readers for 2.2 s, 64 MiB spans for 0.15 s, and
+    the attach itself also got faster.
+27. **A source drains granted reads before deregistering.** Closing a TCP
+    connection does not cancel RDMA reads that are already in flight.
+    Deregistering under them would make those reads fail at the puller and
+    could take a healthy rail down. A source therefore refuses new grants
+    and waits for the outstanding ones to be released or expire.
+28. **Unknown DMA state poisons the rail rather than failing the request.** A
+    slot whose DMA may still be in flight must never be handed out again,
+    because a late write would corrupt data that has already passed its CRC
+    check.

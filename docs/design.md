@@ -46,6 +46,11 @@ are authoritative for exact signatures and semantics.
 - **Isolate failures at the smallest unit.** A bad block affects only that
   block, a failed rail disables only that rail, and a failed device takes
   only that device offline, never the whole node.
+- **Bound kernel work.** No single call that holds a process's mmap lock
+  (populate, unmap, pin) covers more than a small, fixed span. The pool is
+  never registered with CUDA, and RDMA registrations are released explicitly
+  at shutdown. Work over hundreds of GiB must never stall the process, nor
+  the container runtime and health agents that read its `/proc` entries.
 - **Calibrate instead of configuring.** The bandwidths and rates in the cost
   model are measured online. Configured values are only priors used at
   startup.
@@ -73,6 +78,8 @@ about each:
 | A router that only guesses the GPU cache contents, or considers only the longest-prefix replicas, misplaces requests and creates hot spots | Real GPU cache events from the engine, and TTFT scoring of every candidate (§5.3) |
 | A disk tier that is only written, never read, and wiped on restart wastes the device | Selective write-back, admission-controlled promotion, warm restart (§4.3) |
 | A host pool that ignores NUMA makes replicas read and write across sockets | A NUMA-partitioned host pool with local allocation (§4.1) |
+| Populating, unmapping or pinning a whole pool in one call holds the mmap lock for seconds to minutes. Container runtimes and health agents reading `/proc` stall, and the node is declared unhealthy | Bounded spans for every such call, parallel where that helps, CUDA registration limited to staging, and explicit parallel RDMA deregistration ([contract](contract.md) §2.7) |
+| A pool sized close to the pod's limit leaves too little host memory for pin metadata, which is not charged to the cgroup | Startup admission against the memory cgroup and per-NUMA host memory ([kvpool-node.md](kvpool-node.md#startup-admission)) |
 | Hashing the same prompt several times (frontend, engine, accounting) wastes CPU and invites drift | Keys are computed once by the SDK, and the router returns them with the decision (§5.3) |
 
 ## 3. Architecture
@@ -543,4 +550,5 @@ The registry of names is [metrics.md](metrics.md).
 | Directory | Snapshot lock time per shard under 1 ms with 10 million blocks |
 | Router | Route p99 under 1 ms with 256 replicas and 1000 requests in flight; survives 1000 replica restarts |
 | Recovery | Workers reattach on their own after a daemon restart, without restarting the engine; the disk tier restarts warm |
+| Lock holds | No call holds a process's mmap lock for more than one 64 MiB span; `/proc/<pid>/cmdline` readers stall well under 0.3 s during populate, attach and shutdown |
 | Decoupling | The core imports no backend package (checked); mock-engine end-to-end tests pass |

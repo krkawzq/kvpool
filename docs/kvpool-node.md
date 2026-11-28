@@ -47,9 +47,12 @@ key_i = max(1, xxh3_128(ns ‖ key_{i-1} ‖ tokens_i [‖ extra_i]))
 - **NUMA partitions.** Each class is partitioned by NUMA node. `--numa auto`
   uses every node that has memory, with weight 1; `NODE[:WEIGHT],...` sets the
   nodes and weights explicitly.
-- **Segments.** Each partition consists of several memfd segments. Each
-  segment is `mbind`-ed to its NUMA node before it is mapped (`--no-mbind`
-  disables this), and its size is sealed. The pool is split into many segments
+- **Segments.** Each partition consists of several memfd segments.
+  - Before it is mapped, each segment is bound to its NUMA node:
+    `--numa-policy bind` (the default) uses `MPOL_BIND`, and `preferred` uses
+    `MPOL_PREFERRED`, which falls back to other nodes when the node is full.
+    `--no-mbind` sets no policy.
+  - Each segment's size is sealed. The pool is split into many segments
   so that allocation can run in parallel: the kernel serializes page-fault
   insertion within a single shmem file.
 - **NUMA-aware allocation.** A session declares its NUMA node at `hello`.
@@ -58,13 +61,55 @@ key_i = max(1, xxh3_128(ns ‖ key_{i-1} ‖ tokens_i [‖ extra_i]))
   the daemon uses `MFD_HUGETLB` when enough free huge pages exist and 4 KiB
   pages otherwise. The transfer engine reaches its target bandwidth with
   4 KiB pages too, so huge pages are optional.
-- **Prefaulting.** With `--prefault-host`, the daemon touches the whole pool at
-  startup; otherwise it does so at the first worker `hello` that asks for
-  `populate`. Each page gets one atomic compare-exchange of a byte with itself,
-  so concurrent worker writes are never lost.
+- **Prefaulting.** With `--prefault-host`, the daemon populates the whole pool
+  at startup; otherwise it does so at the first worker `hello` that asks for
+  `populate`.
+  - Segments are populated in parallel. Each segment is populated in 64 MiB
+    spans with `madvise(MADV_POPULATE_WRITE)`, which allocates pages without
+    changing their contents.
+  - On kernels without it, each page gets one atomic compare-exchange of a
+    byte with itself.
+  - Either way, concurrent worker writes are never lost, and no call holds
+    the mmap lock for more than one span ([contract](contract.md) §2.7).
+  - A failure stops startup, or is returned to the worker in the `hello`
+    reply.
+  - The time taken is reported as `kvpool_daemon_host_populate_seconds`.
 - **Mapping.** A worker session (`want_pool_fds`) receives the memfd of every
   segment over `SCM_RIGHTS` in the `hello` reply and maps them as described by
   `PoolInfo.classes[].segments[]`. The daemon is the only allocator.
+
+## Startup admission
+
+Before it creates the first segment, the daemon checks that the pool fits
+(`--admission enforce|warn|off`, default `enforce`).
+
+- **What it needs.** The pool's mapped bytes, plus an estimate of the pin
+  overhead outside the cgroup (`--pin-overhead-permille`, default 4, per rail
+  other than `loopback*`), plus `--host-reserve-gib` (default 32) for the host
+  and the other processes in the pod.
+- **What it checks.**
+  - **The memory cgroup.** The cgroup is found through `/proc/self/mountinfo`
+    and `/proc/self/cgroup` (cgroup v1 or v2). The available amount is the
+    smallest `limit − usage` up its visible hierarchy. The pool and the
+    reserve must fit; the pin overhead is not charged to the cgroup.
+  - **Host memory, per NUMA node.** Read from
+    `/sys/devices/system/node/node*/meminfo` as `MemFree + Active(file) +
+    Inactive(file)`, because `/proc/meminfo` may be rewritten by lxcfs inside
+    containers. With `bind`, every partition, plus its share of the overhead
+    and reserve, must fit its node. With `preferred` or `--no-mbind`, the
+    totals must fit.
+  - **Huge pages.** A hugetlb pool is checked against free huge pages instead,
+    and not against ordinary memory. Its pin overhead and the reserve still
+    are. The pool also counts against the cgroup when cgroup v2 charges
+    hugetlb to memory (`memory_hugetlb_accounting`).
+- **Outcome.**
+  - With `enforce`, a shortfall stops the daemon before anything is mapped,
+    and the message lists every requirement, every available amount and the
+    difference. `warn` logs the same message and continues.
+  - Inputs that cannot be read skip their check with a warning.
+- **Metrics.** `kvpool_daemon_admission_headroom_bytes{scope}` reports each
+  margin. `kvpool_daemon_numa_free_bytes{numa}` follows each node's free
+  memory while the daemon runs.
 
 ## Index, allocation and eviction
 
@@ -124,8 +169,10 @@ key_i = max(1, xxh3_128(ns ‖ key_{i-1} ‖ tokens_i [‖ extra_i]))
 - **I/O.** O_DIRECT with io_uring: `--io-rings` rings per device and
   `--io-queue-depth` requests in flight per ring. Reads have priority; after
   `--io-read-burst` consecutive reads, one write goes through. When the host
-  pool is at most `--fixed-buffer-max-gib` (64), it is registered as an
-  io_uring fixed buffer (`--no-fixed-buffers` disables this).
+  pool is at most `--fixed-buffer-max-gib` (64), it is registered as io_uring
+  fixed buffers (`--no-fixed-buffers` disables this). Each buffer holds a whole
+  number of slots and at most 64 MiB. If that is not possible, or the kernel
+  refuses, ordinary buffers are used, with a warning.
 - **Device failure.** On a device's first I/O error (or a failed startup scan,
   or an error of the ring itself), the device is taken offline. Its copies are
   treated as lost, write-back goes to the remaining devices, and the process
@@ -169,9 +216,15 @@ into quarantine.
 - `--rails` sets up one rail per UCX device. An `mlx5_N` name pins the rail
   to one NIC; `ucx` lets UCX pick the transport; `loopback*` is for tests
   only. Rails need the `nixl` feature.
-- At startup every rail registers the whole pool. A rail that cannot be opened
-  or registered is marked down and the daemon starts with the rest; it exits
-  only if every rail fails.
+- **Registration.** At startup every rail registers the whole pool, with one
+  MR per segment, and the rails register in parallel. A rail that cannot be
+  opened or registered is marked down, and any segments it had already
+  registered are deregistered. The daemon starts with the remaining rails and
+  exits only if every rail fails.
+- **Shutdown.** Rails deregister explicitly at shutdown (see
+  [Observability and operation](#observability-and-operation)).
+- **Metrics.** Per-rail registered bytes and registration / deregistration
+  times are exported as `kvpool_daemon_rail_*`.
 
 ### Pulls
 
@@ -194,8 +247,11 @@ to `--fill-deadline-ms` (2000). The remote fill budget
 - **Block errors** (gone, generation changed, CRC mismatch) affect only that
   key or run.
 - **Rail errors** or timeouts disable that rail for that peer, with back-off;
-  the other rails re-read its blocks. A rail whose release fails is disabled
-  permanently, and its destination slots are retired.
+  the other rails re-read its blocks. A rail whose DMA state becomes
+  unknown is *poisoned*: its release fails, a post fails after part of the
+  request may already be in flight, or a completion is abnormal. A poisoned
+  rail is disabled permanently, its destination slots are retired, and it
+  keeps its memory until the process exits.
 - **Peer errors**: only an unreachable peer is backed off as a whole,
   exponentially (`--peer-backoff-min-ms` / `--peer-backoff-max-ms`).
 
@@ -239,11 +295,21 @@ lease.
   `kvpool::trace`, at the rate set by `--trace-sample` (default 0.01; 0
   disables them). They are emitted regardless of the `KVPOOL_LOG` level.
 - **Shutdown.**
-  1. On SIGTERM or SIGINT, the daemon stops accepting and closes every
-     connection.
-  2. It waits for in-flight write-backs, promotions and pulls, for at most
+  1. On SIGTERM or SIGINT, the daemon stops granting peer reads: new
+     `peer_acquire` requests get `unsupported`. It also stops admitting new
+     pulls, and closes every non-peer connection.
+  2. It keeps peer connections open until the reads it has already granted
+     are released or their leases expire. This takes at most the read lease
+     TTL, plus a little margin.
+  3. It waits for in-flight write-backs, promotions and pulls, for at most
      `--shutdown-timeout-ms`.
-  3. It closes the rails.
+  4. It stops the rails. Each healthy rail deregisters its segments one by
+     one, with the rails working in parallel and logging progress, for at
+     most `--dereg-timeout-ms` (default 600000). This releases the pins in a
+     controlled phase, instead of leaving minutes of unpinning to the
+     process exit path.
+  5. If the deadline passes while a deregistration call is still running,
+     the daemon exits with `_exit(0)`, and the kernel releases the rest.
 
   A second signal exits immediately. The host pool's contents are lost when
   the process exits; the disk tier is kept.
