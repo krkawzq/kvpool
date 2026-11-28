@@ -50,6 +50,9 @@ fn main() -> Result<()> {
         unsafe { libc::_exit(0) }
     }
     info!(secs = t.elapsed().as_secs_f64(), "stopped");
+    // Keep the host mappings alive until process exit so the kernel can
+    // reclaim them with the address space in one teardown.
+    std::mem::forget(node.host().clone());
     Ok(())
 }
 

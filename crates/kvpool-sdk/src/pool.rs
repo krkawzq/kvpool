@@ -55,8 +55,9 @@ struct PopulateSpan {
 
 impl PopulateSpan {
     fn advise(self) -> io::Result<()> {
+        // The transfer engine can prepare writable PTEs in the background.
         // SAFETY: the mapping is still owned by attach and covers this span.
-        if unsafe { libc::madvise(self.base as *mut libc::c_void, self.len, libc::MADV_POPULATE_WRITE) } != 0 {
+        if unsafe { libc::madvise(self.base as *mut libc::c_void, self.len, libc::MADV_POPULATE_READ) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -66,12 +67,10 @@ impl PopulateSpan {
         match advise(self) {
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
                 for offset in (0..self.len).step_by(self.page) {
-                    // The CAS faults in a writable page and preserves stores
-                    // by other users of this shared memory.
+                    // Fault in the page without writing to shared memory.
                     // SAFETY: attach owns the mapping and the byte is in this span.
                     let byte = unsafe { &*((self.base + offset) as *const AtomicU8) };
-                    let value = byte.load(Ordering::Relaxed);
-                    let _ = byte.compare_exchange(value, value, Ordering::Relaxed, Ordering::Relaxed);
+                    std::hint::black_box(byte.load(Ordering::Relaxed));
                 }
                 Ok(())
             }
@@ -80,21 +79,27 @@ impl PopulateSpan {
     }
 }
 
-fn populate_spans(spans: &[PopulateSpan], advise: impl Fn(PopulateSpan) -> io::Result<()> + Sync) -> Result<(), SdkError> {
-    if spans.is_empty() {
+fn populate_regions(regions: &[Region], advise: impl Fn(PopulateSpan) -> io::Result<()> + Sync) -> Result<(), SdkError> {
+    if regions.is_empty() {
         return Ok(());
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(16).min(spans.len());
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8).min(regions.len());
     let next = AtomicUsize::new(0);
     let failed = OnceLock::new();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             if let Err(e) = std::thread::Builder::new().name("kvpool-populate".into()).spawn_scoped(scope, || {
                 while failed.get().is_none() {
-                    let Some(span) = spans.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    if let Err(e) = span.populate(&advise) {
-                        let _ = failed.set(e);
-                        break;
+                    let Some(region) = regions.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                    // Keep concurrent workers on separate memfds without
+                    // increasing the range covered by any one syscall.
+                    let spans = locked_spans(region.len, region.page).take_while(|_| failed.get().is_none());
+                    for (offset, len) in spans {
+                        let span = PopulateSpan { base: region.addr + offset, len, page: region.page };
+                        if let Err(e) = span.populate(&advise) {
+                            let _ = failed.set(e);
+                            break;
+                        }
                     }
                 }
             }) {
@@ -157,7 +162,6 @@ impl PoolHandle {
 
     fn attach_impl(info: &PoolInfo, fds: Vec<OwnedFd>, populate: bool, advise: impl Fn(PopulateSpan) -> io::Result<()> + Sync) -> Result<Self, SdkError> {
         let mut regions = Vec::new();
-        let mut spans = Vec::new();
         let mut classes = Vec::with_capacity(info.classes.len());
         for class in &info.classes {
             if class.slot_bytes == 0 || class.data_bytes > class.slot_bytes {
@@ -197,9 +201,6 @@ impl PoolHandle {
                         return Err(io::Error::last_os_error().into());
                     }
                     regions.push(Region { addr: p as usize, len: map_len, page });
-                    if populate {
-                        spans.extend(locked_spans(map_len, page).map(|(offset, len)| PopulateSpan { base: p as usize + offset, len, page }));
-                    }
                     p as u64
                 };
                 segments.push(MappedSegment { numa: seg.numa, first_slot: seg.first_slot, nslots: seg.nslots, base_ptr: base, len: len as u64 });
@@ -218,7 +219,9 @@ impl PoolHandle {
         }
         // The local regions are dropped synchronously on failure, after any
         // population workers have joined.
-        populate_spans(&spans, advise)?;
+        if populate {
+            populate_regions(&regions, advise)?;
+        }
         // The mapping keeps the memfd pages alive after population.
         drop(fds);
         let view = HostPoolView { epoch: info.epoch, classes, owner: Some(Arc::new(Mapping { regions })) };

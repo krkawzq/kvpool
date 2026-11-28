@@ -67,12 +67,11 @@
 //!
 //! The first connection attempt of a worker session (the one `connect`
 //! waits for) populates the pool mapping by default
-//! (`SessionConfig::map_populate`): the page tables of this process exist
-//! before the first transfer, so the engine's copy threads do not take a
-//! page fault per page on first touch. Workers populate writable page
-//! table entries in parallel, in spans of at most 64 MiB or one larger page. If the kernel
-//! rejects the write advice, the SDK remaps the affected span with
-//! `MAP_POPULATE`. Population also allocates pages that are not resident.
+//! (`SessionConfig::map_populate`). Up to eight threads set up readable page
+//! table entries across memfd segments, handling each segment in spans of at
+//! most 64 MiB or one larger page. If the kernel rejects the read advice with
+//! `EINVAL`, the SDK reads a byte per page in the span. Population also
+//! allocates pages that are not resident.
 //! Once the hello reply names the pool, `connect` keeps
 //! waiting for the mapping beyond `connect_timeout`, by an allowance of one
 //! second per `MAP_POPULATE_RATE` bytes. Asking the daemon to `populate` the
@@ -81,8 +80,8 @@
 //!
 //! Reconnections (a daemon restart, while the engine serves) map lazily,
 //! so the new epoch is usable as soon as the hello is answered.
-//! The transfer engine's background write prefault builds the
-//! page tables after `remap`. An old epoch's mapping is unmapped by a
+//! The transfer engine's background write prefault prepares writable page
+//! table entries. An old epoch's mapping is unmapped by a
 //! background thread in spans of at most 64 MiB or one larger page once its last user lets go of it: one
 //! `munmap` of a large populated mapping takes seconds and holds the mmap
 //! lock against every other mapping change of the process.
