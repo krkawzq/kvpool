@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, ensure, Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use kvpool_core::header::slot_bytes_for;
 use kvpool_core::index::HostPartition;
 use kvpool_core::{ClassId, IndexConfig, Schema};
@@ -45,6 +45,13 @@ impl std::str::FromStr for HugeTlb {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum NumaPolicy {
+    #[default]
+    Bind,
+    Preferred,
+}
+
 #[derive(Clone, Debug)]
 pub struct HostConfig {
     /// Host pool bytes over all classes and NUMA nodes.
@@ -54,8 +61,36 @@ pub struct HostConfig {
     pub hugetlb: HugeTlb,
     /// Touch every page at startup instead of at the first populating worker.
     pub prefault: bool,
-    /// Bind each partition's pages to its NUMA node.
+    /// Apply a NUMA memory policy to each host partition.
     pub mbind: bool,
+    pub numa_policy: NumaPolicy,
+}
+
+impl HostConfig {
+    pub(crate) fn memory_policy(&self) -> Option<NumaPolicy> {
+        self.mbind.then_some(self.numa_policy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum AdmissionMode {
+    #[default]
+    Enforce,
+    Warn,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdmissionConfig {
+    pub mode: AdmissionMode,
+    pub host_reserve_bytes: u64,
+    pub pin_overhead_permille: u32,
+}
+
+impl Default for AdmissionConfig {
+    fn default() -> Self {
+        Self { mode: AdmissionMode::Enforce, host_reserve_bytes: 32 << 30, pin_overhead_permille: 4 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +154,7 @@ pub struct NodeConfig {
     pub metrics_listen: String,
     pub net: NetConfig,
     pub host: HostConfig,
+    pub admission: AdmissionConfig,
     pub disks: Vec<DiskSpec>,
     pub io: IoConfig,
     pub writeback: WritebackConfig,
@@ -166,7 +202,8 @@ impl NodeConfig {
             peer_listen: String::new(),
             metrics_listen: String::new(),
             net: NetConfig::default(),
-            host: HostConfig { bytes: host_bytes, numa: vec![(0, 1)], hugetlb: HugeTlb::Off, prefault: false, mbind: false },
+            host: HostConfig { bytes: host_bytes, numa: vec![(0, 1)], hugetlb: HugeTlb::Off, prefault: false, mbind: false, numa_policy: NumaPolicy::Bind },
+            admission: AdmissionConfig::default(),
             disks: Vec::new(),
             io: IoConfig { rings_per_device: 2, queue_depth: 64, read_burst: 16, fixed_buffers: true, fixed_buffer_max_bytes: 64 << 30 },
             writeback: WritebackConfig { min_hits: 1, min_chain_blocks: 8, pressure_watermark: 0.75, batch_blocks: 256, inflight_batches: 4 },
@@ -332,6 +369,9 @@ pub struct Args {
     /// `auto` uses every node with memory, weight 1.
     #[arg(long, default_value = "auto")]
     pub numa: String,
+    /// Memory policy for each host partition.
+    #[arg(long, value_enum, default_value = "bind")]
+    pub numa_policy: NumaPolicy,
     /// Do not bind host pages to their NUMA node.
     #[arg(long)]
     pub no_mbind: bool,
@@ -341,6 +381,15 @@ pub struct Args {
     /// Allocate every host page at startup.
     #[arg(long)]
     pub prefault_host: bool,
+    /// Check available host and cgroup memory before mapping the pool.
+    #[arg(long, value_enum, default_value = "enforce")]
+    pub admission: AdmissionMode,
+    /// Memory to leave available for the host and other processes, in GiB.
+    #[arg(long, default_value_t = 32.0)]
+    pub host_reserve_gib: f64,
+    /// Estimated host pin overhead per rail, in thousandths of the pool size.
+    #[arg(long, default_value_t = 4)]
+    pub pin_overhead_permille: u32,
     /// Slot file directory as `DIR:GIB[:WEIGHT]`; repeat per device.
     #[arg(long = "disk")]
     pub disks: Vec<String>,
@@ -487,8 +536,12 @@ impl Args {
         cfg.node_name = self.node_name.clone().unwrap_or_else(hostname);
         cfg.host.numa = parse_numa(&self.numa)?;
         cfg.host.mbind = !self.no_mbind;
+        cfg.host.numa_policy = self.numa_policy;
         cfg.host.hugetlb = self.hugetlb;
         cfg.host.prefault = self.prefault_host;
+        let reserve = self.host_reserve_gib * (1u64 << 30) as f64;
+        ensure!((0.0..u64::MAX as f64).contains(&reserve), "--host-reserve-gib must be nonnegative and fit in bytes");
+        cfg.admission = AdmissionConfig { mode: self.admission, host_reserve_bytes: reserve as u64, pin_overhead_permille: self.pin_overhead_permille };
         cfg.disks = self.disks.iter().map(|d| parse_disk(d)).collect::<Result<_>>()?;
         cfg.io = IoConfig {
             rings_per_device: self.io_rings,
@@ -571,7 +624,7 @@ mod tests {
     #[test]
     fn groups_of_equal_size_share_a_class_and_get_equal_slot_counts() {
         let s = schema(vec![group(0, 4000), group(1, 10_000), group(2, 4000), GroupSpec { cacheable: false, ..group(3, 77) }]);
-        let host = HostConfig { bytes: 1 << 30, numa: vec![(0, 1), (1, 3)], hugetlb: HugeTlb::Off, prefault: false, mbind: false };
+        let host = HostConfig { bytes: 1 << 30, numa: vec![(0, 1), (1, 3)], hugetlb: HugeTlb::Off, prefault: false, mbind: false, numa_policy: NumaPolicy::Bind };
         let disks = vec![DiskSpec { dir: "/a".into(), bytes: 2 << 30, weight: 1 }];
         let c = plan_classes(&s, &host, &disks, 512).unwrap();
         assert_eq!(c.len(), 2);

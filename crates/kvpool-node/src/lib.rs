@@ -15,6 +15,7 @@
 //! the node's [`iface::LocalPool`]; [`server::start`] then serves the Unix
 //! session socket, the TCP peer port and the metrics port.
 
+mod admission;
 pub mod config;
 pub mod dir;
 pub mod disk;

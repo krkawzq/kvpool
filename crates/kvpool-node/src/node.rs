@@ -23,9 +23,10 @@ use kvpool_proto::{StatsReply, WireError};
 use parking_lot::{Mutex, RwLock};
 use tracing::{info, warn};
 
-use crate::config::{plan_classes, ClassPlan, NodeConfig};
+use crate::admission;
+use crate::config::{plan_classes, AdmissionMode, ClassPlan, NodeConfig, NumaPolicy};
 use crate::disk::DiskSet;
-use crate::hostpool::HostPool;
+use crate::hostpool::{HostLayout, HostPool};
 use crate::iface::{FillPermit, HostSegment, LocalPool, PeerPromotion, PullOrigin, PullRequest, RemotePlane, TelemetrySource};
 use crate::metrics::{MetricSet, Metrics, ROLES};
 use crate::net::NetConfig;
@@ -94,6 +95,7 @@ pub struct Node {
     group_class: HashMap<u32, ClassId>,
     pub(crate) index: Arc<dyn BlockIndex>,
     pub(crate) host: Arc<HostPool>,
+    admission_headroom: Vec<(String, i128)>,
     pub(crate) disks: DiskSet,
     remote: OnceLock<Arc<dyn RemotePlane>>,
     net_metrics: OnceLock<NetMetrics>,
@@ -211,7 +213,10 @@ impl Node {
     pub fn open(cfg: NodeConfig, opts: OpenOptions) -> Result<Arc<Node>> {
         cfg.validate()?;
         let plans = plan_classes(&cfg.schema, &cfg.host, &cfg.disks, 512)?;
-        let host = Arc::new(HostPool::create(&plans, &cfg.host).context("create host pool")?);
+        let layout = HostLayout::plan(&plans, &cfg.host).context("plan host pool")?;
+        let rails = cfg.net.rails.iter().filter(|rail| !rail.starts_with("loopback")).count();
+        let admission_headroom = admission::check(cfg.admission, &layout.mapped_bytes_by_numa()?, cfg.host.memory_policy() == Some(NumaPolicy::Bind), rails)?;
+        let host = Arc::new(HostPool::create_from_layout(&plans, &cfg.host, layout).context("create host pool")?);
         let (disks, recoveries) = DiskSet::open(&cfg.disks, &plans, cfg.schema.fingerprint, &cfg.io).context("open slot files")?;
         let mut icfg = cfg.index.clone();
         icfg.max_ttl_ms = icfg.max_ttl_ms.min(cfg.limits.max_ttl_ms);
@@ -244,6 +249,7 @@ impl Node {
             group_class,
             index,
             host,
+            admission_headroom,
             disks,
             remote: OnceLock::new(),
             net_metrics: OnceLock::new(),
@@ -442,8 +448,15 @@ impl Node {
 
     /// Allocates every host page and registers the pool for fixed-buffer I/O.
     pub fn populate(&self) {
-        self.host.populate();
+        if let Err(err) = self.try_populate() {
+            warn!(error = %format_args!("{err:#}"), "host pool population failed");
+        }
+    }
+
+    pub(crate) fn try_populate(&self) -> Result<()> {
+        self.host.try_populate()?;
         self.offer_fixed_buffers();
+        Ok(())
     }
 
     fn offer_fixed_buffers(&self) {
@@ -1124,6 +1137,18 @@ impl Node {
             &[l("version", env!("CARGO_PKG_VERSION").into()), l("epoch", self.epoch.0.to_string()), l("schema", self.schema.name.clone())],
             1.0,
         );
+        s.gauge("kvpool_daemon_host_populate_seconds", "Elapsed time to populate the host pool", &[], self.host.populate_seconds());
+        for (numa, bytes) in admission::numa_free_bytes() {
+            s.gauge("kvpool_daemon_numa_free_bytes", "Free memory on the NUMA node from sysfs", &[l("numa", numa.to_string())], bytes as f64);
+        }
+        let headroom = "kvpool_daemon_admission_headroom_bytes";
+        let headroom_help = "Available memory minus startup admission requirement";
+        if self.cfg.admission.mode == AdmissionMode::Off {
+            s.gauge(headroom, headroom_help, &[], 0.0);
+        }
+        for (scope, bytes) in &self.admission_headroom {
+            s.gauge(headroom, headroom_help, &[l("scope", scope.clone())], *bytes as f64);
+        }
         for p in &self.plans {
             for part in &p.host {
                 s.gauge("kvpool_daemon_host_slots", "Host slot capacity", &[l("class", p.id.to_string()), l("numa", part.numa.to_string())], part.nslots as f64);

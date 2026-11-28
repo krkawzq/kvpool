@@ -67,6 +67,9 @@ labels and meaning.
 |---|---|---|---|
 | `kvpool_daemon_info` | gauge | `version`, `epoch`, `schema` | Always 1 |
 | `kvpool_daemon_host_slots` | gauge | `class`, `numa` | Host slot capacity |
+| `kvpool_daemon_host_populate_seconds` | gauge | | Elapsed time to populate the host pool, or 0 before population |
+| `kvpool_daemon_numa_free_bytes` | gauge | `numa` | Current NUMA node `MemFree` from sysfs |
+| `kvpool_daemon_admission_headroom_bytes` | gauge | `scope` (`memcg`, `numa0`, `numa1`, … or `host`) | Available memory minus required bytes at startup. Can be negative in warn mode. When admission is off, the value is 0 without a scope label |
 | `kvpool_daemon_host_used_slots` | gauge | `class`, `numa` | Used host slots |
 | `kvpool_daemon_host_filling_slots` | gauge | `class` | Host slots being filled |
 | `kvpool_daemon_host_pinned_slots` | gauge | `class` | Host slots pinned by leases |
