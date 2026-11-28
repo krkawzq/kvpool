@@ -203,7 +203,7 @@ impl NodeConfig {
             metrics_listen: String::new(),
             net: NetConfig::default(),
             host: HostConfig { bytes: host_bytes, numa: vec![(0, 1)], hugetlb: HugeTlb::Off, prefault: false, mbind: false, numa_policy: NumaPolicy::Bind },
-            admission: AdmissionConfig::default(),
+            admission: AdmissionConfig { mode: AdmissionMode::Off, ..AdmissionConfig::default() },
             disks: Vec::new(),
             io: IoConfig { rings_per_device: 2, queue_depth: 64, read_burst: 16, fixed_buffers: true, fixed_buffer_max_bytes: 64 << 30 },
             writeback: WritebackConfig { min_hits: 1, min_chain_blocks: 8, pressure_watermark: 0.75, batch_blocks: 256, inflight_batches: 4 },

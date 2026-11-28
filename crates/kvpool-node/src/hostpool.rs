@@ -18,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use kvpool_core::index::SlotRef;
-use kvpool_core::pool::{locked_spans, SegmentInfo, SlotClass};
+use kvpool_core::pool::{locked_spans, SegmentInfo, SlotClass, LOCKED_SPAN};
 use kvpool_core::{ClassId, PAGE};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use crate::config::{ClassPlan, HostConfig, HugeTlb, NumaPolicy};
+use crate::disk::MAX_FIXED_REGIONS;
 use crate::iface::HostSegment;
 
 /// Most segments over all classes; one SCM_RIGHTS message carries them all.
@@ -32,8 +33,6 @@ pub const MAX_SEGMENTS: usize = 128;
 const MIN_SEGMENT_BYTES: u64 = 1 << 30;
 /// Address alignment of 4 KiB-page segments, so transparent huge pages fit.
 const THP: usize = 2 << 20;
-/// io_uring refuses fixed buffers larger than this.
-const MAX_FIXED_BUFFER: usize = 1 << 30;
 
 const MFD_HUGE_SHIFT: u32 = 26;
 
@@ -44,6 +43,7 @@ pub struct Segment {
     /// Bytes of the segment's slots.
     pub len: usize,
     map_len: usize,
+    page: usize,
     base: *mut u8,
     fd: OwnedFd,
     /// Position in the descriptor list of the hello reply.
@@ -53,7 +53,7 @@ pub struct Segment {
 impl Drop for Segment {
     fn drop(&mut self) {
         // SAFETY: the segment owns this mapping.
-        unsafe { libc::munmap(self.base.cast(), self.map_len) };
+        unsafe { unmap_spans(self.base, self.map_len, self.page) };
     }
 }
 
@@ -146,6 +146,10 @@ impl HostLayout {
             *bytes = bytes.checked_add(segment.len.next_multiple_of(page) as u64).context("host partition too large")?;
         }
         Ok(partitions)
+    }
+
+    pub(crate) fn uses_hugetlb(&self) -> bool {
+        self.huge_page.is_some()
     }
 }
 
@@ -251,16 +255,29 @@ impl HostPool {
         v.into_iter().map(|x| x.1).collect()
     }
 
-    /// `(address, length)` regions covering the pool, each small enough to
-    /// register as an io_uring fixed buffer.
+    /// Slot-aligned `(address, length)` regions covering the pool. Empty
+    /// when the pool cannot be registered as io_uring fixed buffers.
     pub fn fixed_regions(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        for s in self.classes.iter().flat_map(|c| &c.segments) {
-            let mut off = 0;
-            while off < s.len {
-                let n = MAX_FIXED_BUFFER.min(s.len - off);
-                out.push((s.base as usize + off, n));
-                off += n;
+        for class in &self.classes {
+            if class.segments.is_empty() {
+                continue;
+            }
+            let slot_bytes = class.slot_bytes as usize;
+            let span = LOCKED_SPAN / slot_bytes * slot_bytes;
+            if span == 0 {
+                warn!(class = %class.id, slot_bytes, "host slot exceeds the fixed buffer span; using plain I/O");
+                return Vec::new();
+            }
+            for s in &class.segments {
+                let count = s.len.div_ceil(span);
+                if count > MAX_FIXED_REGIONS - out.len() {
+                    warn!(limit = MAX_FIXED_REGIONS, "too many host fixed buffers; using plain I/O");
+                    return Vec::new();
+                }
+                for off in (0..s.len).step_by(span) {
+                    out.push((s.base as usize + off, span.min(s.len - off)));
+                }
             }
         }
         out
@@ -292,15 +309,14 @@ impl HostPool {
             return Ok(());
         }
         let started = Instant::now();
-        let segs: Vec<_> = self.classes.iter().flat_map(|c| &c.segments).map(|s| (s.base as usize, s.map_len, s.numa, s.fd_index)).collect();
+        let segs: Vec<_> = self.classes.iter().flat_map(|c| &c.segments).map(|s| (s.base as usize, s.map_len, s.page, s.numa, s.fd_index)).collect();
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(32).min(segs.len()).max(1);
         let next = AtomicUsize::new(0);
-        let page = self.huge_page.unwrap_or(PAGE);
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(threads);
             for _ in 0..threads {
                 workers.push(scope.spawn(|| {
-                    while let Some(&(base, map_len, numa, fd_index)) = segs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some(&(base, map_len, page, numa, fd_index)) = segs.get(next.fetch_add(1, Ordering::Relaxed)) {
                         bind_thread_to_node(numa);
                         for (offset, len) in locked_spans(map_len, page) {
                             if let Err(error) = populate_span((base + offset) as *mut u8, len, page) {
@@ -401,7 +417,12 @@ fn create_segment(plan: &SegmentPlan, huge_page: Option<usize>, policy: Option<N
     if unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, seals) } < 0 {
         return Err(std::io::Error::last_os_error()).context("seal host segment");
     }
-    let base = map_aligned(&fd, map_len, if huge_page.is_some() { page } else { THP })?;
+    let base = if huge_page.is_some() {
+        // The hugetlb filesystem supplies the alignment for its page size.
+        map_shared(&fd, map_len, std::ptr::null_mut()).context("mmap hugetlb host segment")?
+    } else {
+        map_aligned(map_len, |addr| map_shared(&fd, map_len, addr))?
+    };
     if let Some(policy) = policy {
         if let Err(e) = apply_memory_policy(base, map_len, numa, policy) {
             warn!(numa, ?policy, error = %e, "mbind failed; host pages follow the default policy");
@@ -411,26 +432,50 @@ fn create_segment(plan: &SegmentPlan, huge_page: Option<usize>, policy: Option<N
         // SAFETY: advice on this function's own mapping.
         unsafe { libc::madvise(base as *mut libc::c_void, map_len, libc::MADV_HUGEPAGE) };
     }
-    Ok(Segment { numa, first_slot, nslots, len, map_len, base, fd, fd_index })
+    Ok(Segment { numa, first_slot, nslots, len, map_len, page, base, fd, fd_index })
 }
 
-/// Maps `fd` shared at an address aligned to `align`.
-fn map_aligned(fd: &OwnedFd, len: usize, align: usize) -> Result<*mut u8> {
-    let span = len + align;
-    // SAFETY: reserves address space, then maps the descriptor inside it.
+fn map_shared(fd: &OwnedFd, len: usize, addr: *mut libc::c_void) -> std::io::Result<*mut u8> {
+    let flags = libc::MAP_SHARED | if addr.is_null() { 0 } else { libc::MAP_FIXED_NOREPLACE };
+    // SAFETY: the file is owned by the caller and these flags cannot replace mappings.
+    let ptr = unsafe { libc::mmap(addr, len, libc::PROT_READ | libc::PROT_WRITE, flags, fd.as_raw_fd(), 0) };
+    if ptr == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(ptr.cast())
+}
+
+/// Maps a regular-page segment at a THP-aligned address.
+fn map_aligned(len: usize, mut map_at: impl FnMut(*mut libc::c_void) -> std::io::Result<*mut u8>) -> Result<*mut u8> {
+    // Concurrent mmap callers can take the hole before we claim it.
+    for _ in 0..7 {
+        let mapped = map_aligned_once(len, &mut map_at);
+        if !matches!(&mapped, Err(err) if err.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::EEXIST)) {
+            return mapped;
+        }
+    }
+    map_aligned_once(len, map_at)
+}
+
+fn map_aligned_once(len: usize, map_at: impl FnOnce(*mut libc::c_void) -> std::io::Result<*mut u8>) -> Result<*mut u8> {
+    let span = len + THP;
+    // SAFETY: the reservation and its flanks are private to this call.
     unsafe {
         let reserve = libc::mmap(std::ptr::null_mut(), span, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0);
         if reserve == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error()).context("reserve host segment address space");
         }
         let start = reserve as usize;
-        let aligned = start.next_multiple_of(align);
-        let p = libc::mmap(aligned as *mut libc::c_void, len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, fd.as_raw_fd(), 0);
-        if p == libc::MAP_FAILED {
+        let aligned = start.next_multiple_of(THP);
+        let addr = aligned as *mut libc::c_void;
+        // The center has no resident pages. Keep the flanks until mmap
+        // finishes, and let NOREPLACE protect any new owner of the center.
+        if libc::munmap(addr, len) != 0 {
             let e = std::io::Error::last_os_error();
-            libc::munmap(reserve, span);
-            return Err(e).context("mmap host segment");
+            unmap_spans(reserve.cast(), span, PAGE);
+            return Err(e).context("open aligned host segment address range");
         }
+        let mapped = map_at(addr);
         if aligned > start {
             libc::munmap(reserve, aligned - start);
         }
@@ -438,7 +483,22 @@ fn map_aligned(fd: &OwnedFd, len: usize, align: usize) -> Result<*mut u8> {
         if start + span > tail {
             libc::munmap(tail as *mut libc::c_void, start + span - tail);
         }
-        Ok(aligned as *mut u8)
+        let ptr = mapped.context("mmap aligned host segment")?;
+        if ptr.cast() != addr {
+            // An older kernel may treat the requested address as a hint.
+            unmap_spans(ptr, len, PAGE);
+            return Err(std::io::Error::from_raw_os_error(libc::EEXIST)).context("mmap did not use the aligned host segment address");
+        }
+        Ok(ptr)
+    }
+}
+
+/// # Safety
+/// The caller must own the entire mapped range, aligned to `page`.
+unsafe fn unmap_spans(base: *mut u8, len: usize, page: usize) {
+    for (offset, span) in locked_spans(len, page) {
+        // SAFETY: this page-aligned span remains mapped and owned by the caller.
+        unsafe { libc::munmap(base.wrapping_add(offset).cast(), span) };
     }
 }
 
@@ -515,6 +575,63 @@ mod tests {
     }
 
     #[test]
+    fn failed_aligned_map_leaves_another_threads_mapping_intact() {
+        let pool = HostPool::create(&[plan(&[(0, 1)], THP as u64)], &cfg(false)).unwrap();
+        let fd = &pool.classes()[0].segments[0].fd;
+        for errno in [libc::EEXIST, libc::ENOMEM] {
+            let mut occupant = std::ptr::null_mut::<libc::c_void>();
+            let error = map_aligned_once(THP, |addr| {
+                // Simulate another thread taking the address before the fixed mapping.
+                occupant = unsafe {
+                    libc::mmap(addr, PAGE, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE, -1, 0)
+                };
+                assert_eq!(occupant, addr);
+                if errno == libc::ENOMEM {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+                map_shared(fd, THP, addr)
+            })
+            .unwrap_err();
+            assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(errno));
+            let mut resident = 0;
+            // SAFETY: mincore can check if the mapping survived without reading it.
+            assert_eq!(unsafe { libc::mincore(occupant, PAGE, &mut resident) }, 0);
+            assert_eq!(unsafe { libc::munmap(occupant, PAGE) }, 0);
+        }
+    }
+
+    #[test]
+    fn aligned_map_retries_a_conflicting_address() {
+        let pool = HostPool::create(&[plan(&[(0, 1)], PAGE as u64)], &cfg(false)).unwrap();
+        let fd = &pool.classes()[0].segments[0].fd;
+        let mut calls = 0;
+        let base = map_aligned(PAGE, |addr| {
+            calls += 1;
+            if calls == 1 {
+                return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+            }
+            map_shared(fd, PAGE, addr)
+        })
+        .unwrap();
+        assert!(calls >= 2);
+        assert_eq!(base as usize % THP, 0);
+        // SAFETY: map_aligned returned a mapped page owned by this test.
+        unsafe { unmap_spans(base, PAGE, PAGE) };
+    }
+
+    #[test]
+    fn fixed_regions_cover_whole_slots_within_the_span() {
+        let slot_bytes = 24 << 20;
+        let pool = HostPool::create(&[plan(&[(0, 5)], slot_bytes)], &cfg(false)).unwrap();
+        let base = pool.classes()[0].segments[0].base as usize;
+        assert_eq!(base % THP, 0);
+        assert_eq!(pool.fixed_regions(), [(base, 48 << 20), (base + (48 << 20), 48 << 20), (base + (96 << 20), 24 << 20)]);
+
+        let oversized = HostPool::create(&[plan(&[(0, 1)], (LOCKED_SPAN + PAGE) as u64)], &cfg(false)).unwrap();
+        assert!(oversized.fixed_regions().is_empty());
+    }
+
+    #[test]
     fn segments_cover_every_class_and_are_sealed() {
         let plans = vec![plan(&[(0, 600), (0, 100)], 8192), ClassPlan { id: ClassId(1), groups: vec![1, 2], ..plan(&[(0, 3)], 4096) }];
         let pool = HostPool::create(&plans, &cfg(false)).unwrap();
@@ -540,7 +657,7 @@ mod tests {
         assert!(pool.slot_ptr(SlotRef { class: ClassId(2), slot: 0, generation: 0 }).is_none());
         assert_eq!(unsafe { libc::ftruncate(fds[0], 4096) }, -1, "sealed against shrinking");
         assert_eq!(pool.host_segments().iter().map(|s| s.nslots).sum::<u32>(), 703);
-        assert!(pool.fixed_regions().iter().all(|r| r.1 <= MAX_FIXED_BUFFER));
+        assert!(pool.fixed_regions().iter().all(|r| r.1 <= LOCKED_SPAN));
         pool.try_populate().unwrap();
         assert!(pool.is_populated());
         assert!(pool.populate_seconds() > 0.0);

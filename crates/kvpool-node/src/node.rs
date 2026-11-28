@@ -24,7 +24,7 @@ use parking_lot::{Mutex, RwLock};
 use tracing::{info, warn};
 
 use crate::admission;
-use crate::config::{plan_classes, AdmissionMode, ClassPlan, NodeConfig, NumaPolicy};
+use crate::config::{plan_classes, ClassPlan, NodeConfig, NumaPolicy};
 use crate::disk::DiskSet;
 use crate::hostpool::{HostLayout, HostPool};
 use crate::iface::{FillPermit, HostSegment, LocalPool, PeerPromotion, PullOrigin, PullRequest, RemotePlane, TelemetrySource};
@@ -215,7 +215,8 @@ impl Node {
         let plans = plan_classes(&cfg.schema, &cfg.host, &cfg.disks, 512)?;
         let layout = HostLayout::plan(&plans, &cfg.host).context("plan host pool")?;
         let rails = cfg.net.rails.iter().filter(|rail| !rail.starts_with("loopback")).count();
-        let admission_headroom = admission::check(cfg.admission, &layout.mapped_bytes_by_numa()?, cfg.host.memory_policy() == Some(NumaPolicy::Bind), rails)?;
+        let admission_headroom =
+            admission::check(cfg.admission, &layout.mapped_bytes_by_numa()?, cfg.host.memory_policy() == Some(NumaPolicy::Bind), rails, layout.uses_hugetlb())?;
         let host = Arc::new(HostPool::create_from_layout(&plans, &cfg.host, layout).context("create host pool")?);
         let (disks, recoveries) = DiskSet::open(&cfg.disks, &plans, cfg.schema.fingerprint, &cfg.io).context("open slot files")?;
         let mut icfg = cfg.index.clone();
@@ -467,7 +468,7 @@ impl Node {
     fn offer_fixed_buffers(&self) {
         let io = &self.cfg.io;
         if io.fixed_buffers && self.host.bytes() as u64 <= io.fixed_buffer_max_bytes {
-            self.disks.set_fixed_regions(self.host.fixed_regions());
+            self.disks.offer_fixed_regions(|| self.host.fixed_regions());
         }
     }
 
@@ -1148,9 +1149,6 @@ impl Node {
         }
         let headroom = "kvpool_daemon_admission_headroom_bytes";
         let headroom_help = "Available memory minus startup admission requirement";
-        if self.cfg.admission.mode == AdmissionMode::Off {
-            s.gauge(headroom, headroom_help, &[], 0.0);
-        }
         for (scope, bytes) in &self.admission_headroom {
             s.gauge(headroom, headroom_help, &[l("scope", scope.clone())], *bytes as f64);
         }

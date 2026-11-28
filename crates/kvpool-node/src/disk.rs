@@ -34,12 +34,15 @@ use crossbeam_channel::{never, select_biased, unbounded, Receiver, Sender};
 use io_uring::{opcode, types, IoUring};
 use kvpool_core::header::SlotHeader;
 use kvpool_core::index::RecoveredBlock;
+use kvpool_core::pool::LOCKED_SPAN;
 use kvpool_core::{AlignedBuf, BlockKey, ClassId, PAGE};
 use tracing::{info, warn};
 
 use crate::config::{ClassPlan, DiskSpec, IoConfig};
 
 const META_FORMAT: u32 = 2;
+/// Linux 5.15 limits IORING_REGISTER_BUFFERS to this many iovecs.
+pub(crate) const MAX_FIXED_REGIONS: usize = 16_384;
 
 /// One transfer between a slot file and memory. `buf` is page aligned and
 /// stays valid (and, for reads, exclusive) until the job completes.
@@ -96,9 +99,19 @@ pub struct FixedRegions {
 
 impl FixedRegions {
     pub fn set(&self, regions: Vec<(usize, usize)>) {
-        let mut r = regions;
-        r.sort();
-        let _ = self.regions.set(r);
+        self.init(|| regions);
+    }
+
+    fn init(&self, regions: impl FnOnce() -> Vec<(usize, usize)>) {
+        self.regions.get_or_init(|| {
+            let mut regions = regions();
+            if regions.len() > MAX_FIXED_REGIONS || regions.iter().any(|&(_, len)| len > LOCKED_SPAN) {
+                warn!(regions = regions.len(), "host fixed buffers exceed registration limits; using plain I/O");
+                return Vec::new();
+            }
+            regions.sort_unstable();
+            regions
+        });
     }
 
     fn find(regions: &[(usize, usize)], addr: usize, len: usize) -> Option<u16> {
@@ -235,9 +248,13 @@ impl DiskSet {
         self.fixed.set(regions);
     }
 
-    /// Whether fixed buffers were offered to the rings.
+    pub(crate) fn offer_fixed_regions(&self, regions: impl FnOnce() -> Vec<(usize, usize)>) {
+        self.fixed.init(regions);
+    }
+
+    /// Whether a nonempty fixed-buffer layout was offered to the rings.
     pub fn fixed_regions_set(&self) -> bool {
-        self.fixed.regions.get().is_some()
+        self.fixed.regions.get().is_some_and(|r| !r.is_empty())
     }
 }
 
@@ -354,11 +371,13 @@ fn serve(core: Arc<Core>, mut reads: Receiver<Job>, mut writes: Receiver<Job>, r
         if !tried {
             if let (Some(r), Some(regions)) = (ring.as_ref(), fixed.as_ref().and_then(|f| f.regions.get())) {
                 tried = true;
-                let iov: Vec<libc::iovec> = regions.iter().map(|&(a, l)| libc::iovec { iov_base: a as *mut libc::c_void, iov_len: l }).collect();
-                // SAFETY: the regions are host pool mappings that outlive the rings.
-                match unsafe { r.submitter().register_buffers(&iov) } {
-                    Ok(()) => registered = Some(regions.clone()),
-                    Err(e) => warn!(dev = core.dev, error = %e, "fixed buffers not registered; using plain I/O"),
+                if !regions.is_empty() {
+                    let iov: Vec<libc::iovec> = regions.iter().map(|&(a, l)| libc::iovec { iov_base: a as *mut libc::c_void, iov_len: l }).collect();
+                    // SAFETY: the regions are host pool mappings that outlive the rings.
+                    match unsafe { r.submitter().register_buffers(&iov) } {
+                        Ok(()) => registered = Some(regions.clone()),
+                        Err(e) => warn!(dev = core.dev, error = %e, "fixed buffers not registered; using plain I/O"),
+                    }
                 }
             }
         }
@@ -753,5 +772,15 @@ pub(crate) mod tests {
         assert!(back.as_slice().iter().all(|&b| b == 0x3c));
         assert_eq!(FixedRegions::find(&[(4096, 8192)], 4096, 8192), Some(0));
         assert_eq!(FixedRegions::find(&[(4096, 8192)], 8192, 8192), None);
+    }
+
+    #[test]
+    fn fixed_buffer_offer_respects_the_kernel_limit() {
+        let at_limit = FixedRegions::default();
+        at_limit.set((0..MAX_FIXED_REGIONS).map(|i| (i * PAGE, PAGE)).collect());
+        assert_eq!(at_limit.regions.get().unwrap().len(), MAX_FIXED_REGIONS);
+        let over_limit = FixedRegions::default();
+        over_limit.set((0..=MAX_FIXED_REGIONS).map(|i| (i * PAGE, PAGE)).collect());
+        assert!(over_limit.regions.get().unwrap().is_empty());
     }
 }
