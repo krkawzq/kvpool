@@ -18,7 +18,7 @@ use kvpool_core::index::HostPartition;
 use kvpool_core::{ClassId, IndexConfig, Schema};
 use kvpool_proto::hello::Limits;
 
-use crate::net::NetConfig;
+use crate::net::{NetConfig, DEFAULT_DEREG_TIMEOUT_MS};
 
 /// Huge page policy of the host pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,6 +488,9 @@ pub struct Args {
     /// On SIGTERM or SIGINT, the longest wait for in-flight transfers.
     #[arg(long, default_value_t = 10_000)]
     pub shutdown_timeout_ms: u32,
+    /// Maximum wait in milliseconds for rail teardown after transfers drain (0 skips the wait).
+    #[arg(long, default_value_t = DEFAULT_DEREG_TIMEOUT_MS)]
+    pub dereg_timeout_ms: u32,
 }
 
 fn gib(x: f64) -> Result<u64> {
@@ -591,6 +594,7 @@ impl Args {
             subscriber_backlog: self.subscriber_backlog,
             trace_sample: self.trace_sample,
             fill_deadline_ms: self.fill_deadline_ms,
+            dereg_timeout_ms: self.dereg_timeout_ms,
         };
         cfg.validate()?;
         Ok(cfg)

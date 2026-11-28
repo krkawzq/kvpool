@@ -21,9 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use parking_lot::Mutex;
-use tracing::{debug, error};
+use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
+use tracing::{debug, error, info, warn};
+
+use super::stats::with_labels;
+use crate::iface::{HostSegment, LocalPool};
 
 /// A peer agent as known to one rail backend (for NIXL the remote agent
 /// name returned by loading its metadata).
@@ -45,8 +49,18 @@ pub trait RailBackend: Send + Sync {
     /// Registers host memory for remote reads and as a read destination.
     ///
     /// # Safety
-    /// The region must stay mapped until the backend has been dropped.
+    /// The region must stay mapped until it is deregistered or the backend
+    /// has been dropped.
     unsafe fn register(&self, base: *mut u8, len: usize) -> anyhow::Result<()>;
+
+    /// Deregisters a previously registered host region.
+    ///
+    /// # Safety
+    /// The region must match one registration, stay mapped during the call,
+    /// and no local transfer may still use it.
+    unsafe fn deregister(&self, _base: *mut u8, _len: usize) -> anyhow::Result<()> {
+        anyhow::bail!("rail {} does not support explicit deregistration", self.device())
+    }
 
     /// Metadata a peer loads to read this rail's registered memory.
     fn metadata(&self) -> anyhow::Result<Vec<u8>>;
@@ -145,11 +159,65 @@ impl RailBackend for DeadRail {
 
 pub(crate) struct Rail {
     pub index: usize,
-    pub backend: Arc<dyn RailBackend>,
+    device: String,
+    backend: RwLock<Option<Box<dyn RailBackend>>>,
     jobs: Mutex<Option<Sender<RailJob>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     poisoned: AtomicBool,
     pub counters: RailCounters,
+    segments: Vec<HostSegment>,
+    registration_time: Duration,
+    registration: Mutex<RegistrationProgress>,
+    shutdown: Mutex<Option<RailShutdown>>,
+}
+
+struct RegistrationProgress {
+    registered_bytes: u64,
+    deregistered_segments: usize,
+    deregistration_time: Option<Duration>,
+}
+
+struct RailShutdown {
+    // The worker owns the mapping through deregistration and backend drop,
+    // even if the shutdown caller has already reached its deadline.
+    local: Arc<dyn LocalPool>,
+    deadline: Instant,
+    done: Sender<()>,
+}
+
+pub(crate) struct RailRegistration {
+    pub backend: Box<dyn RailBackend>,
+    pub dead: bool,
+    segments: Vec<HostSegment>,
+    time: Duration,
+}
+
+impl RailRegistration {
+    pub fn new(backend: Box<dyn RailBackend>, dead: bool) -> Self {
+        Self { backend, dead, segments: Vec::new(), time: Duration::ZERO }
+    }
+
+    pub fn register(&mut self, segments: &[HostSegment]) -> anyhow::Result<()> {
+        if self.dead {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let result = segments.iter().try_for_each(|seg| {
+            // SAFETY: the local plane keeps its pool mapped for the backend.
+            unsafe { self.backend.register(seg.base, seg.len) }
+                .with_context(|| format!("register class {} segment at slot {} on {}", seg.class, seg.first_slot, self.backend.device()))?;
+            self.segments.push(*seg);
+            Ok(())
+        });
+        self.time = start.elapsed();
+        result
+    }
+
+    pub fn mark_dead(&mut self) {
+        self.backend = Box::new(DeadRail { device: self.backend.device().to_string() });
+        self.segments.clear();
+        self.dead = true;
+    }
 }
 
 impl Rail {
@@ -171,7 +239,75 @@ impl Rail {
     }
 
     pub fn device(&self) -> &str {
-        self.backend.device()
+        &self.device
+    }
+
+    pub fn backend(&self) -> Option<MappedRwLockReadGuard<'_, dyn RailBackend>> {
+        RwLockReadGuard::try_map(self.backend.read(), |b| b.as_deref()).ok()
+    }
+
+    pub fn export_registration_metrics(&self, labels: &str, out: &mut Vec<(String, f64)>) {
+        let p = self.registration.lock();
+        out.push((with_labels("kvpool_daemon_rail_registered_bytes", labels), p.registered_bytes as f64));
+        out.push((with_labels("kvpool_daemon_rail_registration_seconds", labels), self.registration_time.as_secs_f64()));
+        out.push((with_labels("kvpool_daemon_rail_deregistration_seconds", labels), p.deregistration_time.unwrap_or_default().as_secs_f64()));
+    }
+
+    fn log_deregistration_progress(&self) {
+        let p = self.registration.lock();
+        if !self.segments.is_empty() && !self.poisoned.load(Ordering::Acquire) && p.deregistration_time.is_none() {
+            let total_bytes: u64 = self.segments.iter().map(|s| s.len as u64).sum();
+            let deregistered = p.deregistered_segments;
+            let gib = (total_bytes - p.registered_bytes) as f64 / (1u64 << 30) as f64;
+            drop(p);
+            info!(index = self.index, rail = self.device(), deregistered, segments = self.segments.len(), gib, "deregistering host pool");
+        }
+    }
+
+    fn teardown(&self, shutdown: RailShutdown) {
+        let RailShutdown { local, deadline, done } = shutdown;
+        let backend = self.backend.write().take().expect("worker owns its backend until teardown");
+        if !self.segments.is_empty() {
+            if self.poisoned.load(Ordering::Acquire) {
+                warn!(index = self.index, rail = self.device(), "skipping host pool deregistration on poisoned rail");
+                // A failed request release can leave DMA targeting the pool.
+                std::mem::forget(local);
+                return;
+            }
+            let start = Instant::now();
+            let mut failed = 0;
+            self.log_deregistration_progress();
+            for (i, seg) in self.segments.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                // SAFETY: serve drained all requests, and local owns these
+                // exact registered segments through backend teardown.
+                match unsafe { backend.deregister(seg.base, seg.len) } {
+                    Ok(()) => {
+                        let mut p = self.registration.lock();
+                        p.registered_bytes -= seg.len as u64;
+                        p.deregistered_segments += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        error!(index = self.index, rail = self.device(), segment = i, error = %format!("{e:#}"), "host pool segment deregistration failed");
+                    }
+                }
+            }
+            let time = start.elapsed();
+            let deregistered = {
+                let mut p = self.registration.lock();
+                p.deregistration_time = Some(time);
+                p.deregistered_segments
+            };
+            info!(index = self.index, rail = self.device(), deregistered, failed, segments = self.segments.len(), secs = time.as_secs_f64(), "host pool deregistration finished");
+        }
+        // Include agent teardown in the wait budget: the backend can still
+        // have registrations to release after an error or deadline.
+        drop(backend);
+        drop(local);
+        drop(done);
     }
 }
 
@@ -184,17 +320,23 @@ pub(crate) struct RailSet {
 impl RailSet {
     /// Starts a worker per backend; rails marked `dead` are out of service
     /// from the start.
-    pub fn start(backends: Vec<(Arc<dyn RailBackend>, bool)>, queue_depth: usize) -> anyhow::Result<RailSet> {
+    pub fn start(backends: Vec<RailRegistration>, queue_depth: usize) -> anyhow::Result<RailSet> {
         let mut rails = Vec::with_capacity(backends.len());
-        for (index, (backend, dead)) in backends.into_iter().enumerate() {
+        for (index, RailRegistration { backend, dead, segments, time }) in backends.into_iter().enumerate() {
             let (tx, rx) = crossbeam_channel::bounded(queue_depth.max(1));
+            let registered_bytes = segments.iter().map(|s| s.len as u64).sum();
             let rail = Arc::new(Rail {
                 index,
-                backend,
+                device: backend.device().to_string(),
+                backend: RwLock::new(Some(backend)),
                 jobs: Mutex::new(Some(tx)),
                 thread: Mutex::new(None),
                 poisoned: AtomicBool::new(dead),
                 counters: RailCounters::default(),
+                segments,
+                registration_time: time,
+                registration: Mutex::new(RegistrationProgress { registered_bytes, deregistered_segments: 0, deregistration_time: None }),
+                shutdown: Mutex::new(None),
             });
             let worker = rail.clone();
             let handle = std::thread::Builder::new().name(format!("kvpool-rail-{index}")).spawn(move || serve(worker, rx))?;
@@ -241,15 +383,41 @@ impl RailSet {
         }
     }
 
-    /// Stops accepting jobs, drains the ones in flight and joins the
-    /// workers.
-    pub fn shutdown(&self) {
+    /// Closes the job queues. Each worker drains its rail before deregistering
+    /// its segments. A synchronous backend call may outlast the deadline.
+    pub fn shutdown(&self, local: &Arc<dyn LocalPool>, timeout: Duration) {
+        const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let (done, finished) = crossbeam_channel::bounded(0);
+        for r in &self.rails {
+            *r.shutdown.lock() = Some(RailShutdown { local: local.clone(), deadline, done: done.clone() });
+        }
+        drop(done);
         for r in &self.rails {
             r.jobs.lock().take();
         }
+        let mut next_progress = start + PROGRESS_INTERVAL;
+        let timed_out = loop {
+            match finished.recv_deadline(next_progress.min(deadline)) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
+                Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    warn!(timeout_ms = timeout.as_millis() as u64, "host pool deregistration timed out; proceeding with shutdown");
+                    break true;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    for r in &self.rails {
+                        r.log_deregistration_progress();
+                    }
+                    next_progress = Instant::now() + PROGRESS_INTERVAL;
+                }
+            }
+        };
         for r in &self.rails {
             if let Some(h) = r.thread.lock().take() {
-                let _ = h.join();
+                if !timed_out {
+                    let _ = h.join();
+                }
             }
         }
     }
@@ -312,6 +480,10 @@ fn serve(rail: Arc<Rail>, jobs: Receiver<RailJob>) {
             finish(&rail, a, result);
         }
     }
+    let shutdown = rail.shutdown.lock().take();
+    if let Some(shutdown) = shutdown {
+        rail.teardown(shutdown);
+    }
 }
 
 fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
@@ -324,7 +496,8 @@ fn start(rail: &Rail, job: RailJob, active: &mut Vec<Active>) {
     // SAFETY: the puller keeps the destination fills and the source read
     // lease until the completion for this job is sent, which happens only
     // after the request has been released.
-    match unsafe { rail.backend.post(&job.remote, &job.ops) } {
+    let backend = rail.backend().expect("worker owns its backend until teardown");
+    match unsafe { backend.post(&job.remote, &job.ops) } {
         Ok(xfer) => active.push(Active { xfer, deadline: job.deadline, started: Instant::now(), bytes, done: job.done, tag: job.tag }),
         Err(e) => {
             rail.counters.queued_bytes.fetch_sub(bytes, Ordering::Relaxed);

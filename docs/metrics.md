@@ -98,6 +98,9 @@ labels and meaning.
 | `kvpool_daemon_rdma_read_bytes_total` | counter | | Bytes peers report having actually read (source side) |
 | `kvpool_daemon_rdma_pull_failures_total` | counter | `scope`(`key`/`run`/`rail`/`peer`) | Failures by granularity |
 | `kvpool_daemon_rail_up` | gauge | `index`, `rail` | Rail online (0/1). `index` is the rail's position in the configuration (one device can back several rails). A rail that could not be opened or registered at startup is 0; the daemon starts with the others and exits only if every rail fails |
+| `kvpool_daemon_rail_registered_bytes` | gauge | `index`, `rail` | Host pool bytes registered at startup, minus bytes explicitly deregistered |
+| `kvpool_daemon_rail_registration_seconds` | gauge | `index`, `rail` | Time spent registering host segments at startup |
+| `kvpool_daemon_rail_deregistration_seconds` | gauge | `index`, `rail` | Time spent explicitly deregistering host segments at shutdown. Starts at 0 |
 | `kvpool_daemon_rails_up` | gauge | | Rails online (`NodeStats.rails_up`) |
 | `kvpool_daemon_peer_up` | gauge | `peer` | Peer available (0/1) |
 | `kvpool_daemon_peers_up` | gauge | | Available peers |

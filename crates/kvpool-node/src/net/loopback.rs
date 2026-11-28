@@ -37,6 +37,14 @@ pub struct Faults {
     pub delay_ms: AtomicU64,
     /// Reads performed.
     pub reads: AtomicU64,
+    #[cfg(test)]
+    pub registrations: Mutex<Vec<(usize, usize)>>,
+    #[cfg(test)]
+    pub deregistrations: Mutex<Vec<(usize, usize)>>,
+    #[cfg(test)]
+    pub before_deregister: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub fail_next_deregister: AtomicBool,
 }
 
 type FaultMap = Mutex<HashMap<(String, usize), Arc<Faults>>>;
@@ -98,6 +106,25 @@ impl RailBackend for Loopback {
     unsafe fn register(&self, base: *mut u8, len: usize) -> anyhow::Result<()> {
         ensure!(!base.is_null() && len > 0, "empty region");
         self.agent.regions.lock().push((base as u64, len as u64));
+        #[cfg(test)]
+        self.faults.registrations.lock().push((base as usize, len));
+        Ok(())
+    }
+
+    unsafe fn deregister(&self, base: *mut u8, len: usize) -> anyhow::Result<()> {
+        #[cfg(test)]
+        {
+            self.faults.deregistrations.lock().push((base as usize, len));
+            if let Some(before) = self.faults.before_deregister.lock().take() {
+                before();
+            }
+            ensure!(!self.faults.fail_next_deregister.swap(false, Ordering::Relaxed), "injected deregistration failure");
+        }
+        let mut regions = self.agent.regions.lock();
+        let Some(i) = regions.iter().position(|r| *r == (base as u64, len as u64)) else {
+            bail!("region {base:p}+{len} is not registered");
+        };
+        regions.swap_remove(i);
         Ok(())
     }
 
