@@ -205,6 +205,12 @@ impl Core {
                         self.router.route(now, origin, rq, keys);
                         self.router.observe_route_seconds(t0.elapsed().as_secs_f64());
                     }
+                    FrontRequest::Lookup(rq) => {
+                        let t0 = Instant::now();
+                        let r = self.router.lookup(now, rq, keys);
+                        self.router.observe_lookup_seconds(t0.elapsed().as_secs_f64());
+                        self.reply(origin, r.map_or_else(FrontResponse::Error, FrontResponse::Lookup));
+                    }
                     FrontRequest::Started { id } => self.router.started(now, Some(origin), &id),
                     FrontRequest::Finished { id, outcome } => self.router.finished(now, Some(origin), &id, outcome),
                     FrontRequest::Stats => {

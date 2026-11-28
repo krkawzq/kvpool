@@ -46,7 +46,7 @@ use parking_lot::{Condvar, Mutex};
 
 use kvpool_core::{BlockExtra, BlockKey, KeyList, ReplicaName, Schema};
 use kvpool_proto::frame::{encode_frame, read_frame, write_frame};
-use kvpool_proto::front::{self, CachedTokens, Outcome, Routed, TokenList};
+use kvpool_proto::front::{self, CachedTokens, Outcome, ReplicaLookup, Routed, TokenList};
 use kvpool_proto::hello::{Hello, Role};
 use kvpool_proto::{Flags, FrontRequest, FrontResponse, WireError};
 
@@ -132,6 +132,31 @@ pub struct RouteRequest {
     /// choose from).
     pub candidates: Vec<ReplicaName>,
     pub session: Option<String>,
+}
+
+/// A prompt to look up: how long a prefix the router's replicas can reuse
+/// and how busy they are. Changes nothing on the router.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupRequest {
+    pub schema: String,
+    pub tenant: Vec<u8>,
+    pub adapter: Option<Vec<u8>>,
+    pub input: RouteInput,
+    /// 0: taken from the input.
+    pub prompt_tokens: u32,
+    pub extra_block_hashes: Vec<BlockExtra>,
+    /// Replicas to report; empty means all of the schema.
+    pub candidates: Vec<ReplicaName>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LookupResult {
+    pub prompt_tokens: u32,
+    /// The longest prefix an attached replica can reuse.
+    pub hit_tokens: u32,
+    pub replicas: Vec<ReplicaLookup>,
+    /// Endpoint that answered.
+    pub endpoint: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -687,6 +712,29 @@ impl Inner {
         }
     }
 
+    /// Sends `wire` and waits for its single answer until `deadline`.
+    fn exchange_once(&self, conn: &Conn, wire: &FrontRequest, deadline: Instant) -> Result<FrontResponse, Exchange> {
+        let req_id = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let Ok(frame) = encode_frame(Flags::NONE, req_id, wire) else {
+            return Err(Exchange::Rejected(WireError::bad_request("request cannot be encoded")));
+        };
+        let (tx, rx): (Sender<Answer>, Receiver<Answer>) = unbounded();
+        conn.waiters.lock().waiting.insert(req_id, tx);
+        if !conn.send(&frame) {
+            conn.waiters.lock().waiting.remove(&req_id);
+            return Err(Exchange::Broken);
+        }
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((_, msg)) => Ok(msg),
+            Err(RecvTimeoutError::Timeout) => {
+                conn.waiters.lock().waiting.remove(&req_id);
+                // An answer may have arrived between the timeout and the removal.
+                rx.try_recv().map(|(_, msg)| msg).map_err(|_| Exchange::Timeout)
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(Exchange::Broken),
+        }
+    }
+
     fn probe(self: &Arc<Self>, idx: usize) -> bool {
         let deadline = Instant::now() + self.cfg.timeout.max(Duration::from_millis(10));
         let conn = match self.connection(idx, deadline, true) {
@@ -937,6 +985,101 @@ impl RouterClient {
             keys: local_keys,
             source: DecisionSource::Fallback(reason),
         })
+    }
+
+    /// Asks the routers how long a prefix of the prompt their replicas can
+    /// reuse, and how busy each replica is. Endpoints are chosen, failed
+    /// over and timed out as for `route`; nothing falls back.
+    ///
+    /// Token input of a configured schema is keyed here. Fails with
+    /// `Timeout` when no router answers within `timeout`, `Wire(e)` when the
+    /// router refuses (a router without lookups answers `BadRequest`), and
+    /// `Config` when there is no endpoint or the input cannot be keyed.
+    pub fn lookup(&self, req: LookupRequest) -> Result<LookupResult, SdkError> {
+        let inner = &self.inner;
+        if inner.is_closed() {
+            return Err(SdkError::Closed);
+        }
+        let start = Instant::now();
+        let mut prompt = req.prompt_tokens;
+        if let (0, RouteInput::Tokens(t)) = (prompt, &req.input) {
+            prompt = t.len() as u32;
+        }
+        let input = match (&req.input, inner.schemas.get(&req.schema)) {
+            (RouteInput::Tokens(tokens), Some(s)) => {
+                let g = s.route_group().ok_or_else(|| SdkError::Config(format!("schema {:?} has no route group", s.name)))?.id;
+                let keys = s.keys(g, &req.tenant, req.adapter.as_deref(), tokens, &req.extra_block_hashes).map_err(|e| SdkError::Config(e.to_string()))?;
+                front::RouteInput::Keys { group: g, keys: KeyList::from(keys.as_slice()) }
+            }
+            (RouteInput::Tokens(tokens), None) => front::RouteInput::Tokens { tokens: TokenList(tokens.clone()) },
+            (RouteInput::Keys { group, keys }, _) => front::RouteInput::Keys { group: *group, keys: KeyList::from(keys.as_slice()) },
+        };
+        let extras = if matches!(input, front::RouteInput::Tokens { .. }) { req.extra_block_hashes.clone() } else { Vec::new() };
+        let wire = FrontRequest::Lookup(front::LookupRequest {
+            schema: req.schema.clone(),
+            tenant: req.tenant.clone(),
+            adapter: req.adapter.clone().map(serde_bytes::ByteBuf::from),
+            input,
+            prompt_tokens: prompt,
+            extra_block_hashes: extras,
+            candidates: req.candidates.clone(),
+        });
+        let n = inner.eps.len();
+        if n == 0 {
+            return Err(SdkError::Config("no router endpoint is configured".into()));
+        }
+        let deadline = start + inner.cfg.timeout;
+        let result = (|| {
+            let Some(first) = inner.sel.lock().active else { return Err(SdkError::Timeout) };
+            for k in 0..n {
+                let idx = (first + k) % n;
+                if inner.is_down(idx, Instant::now()) || Instant::now() >= deadline {
+                    continue;
+                }
+                let conn = match inner.connection(idx, deadline, false) {
+                    Ok(c) => c,
+                    Err(ConnectError::Failed) => {
+                        inner.mark_unreachable(idx);
+                        continue;
+                    }
+                    Err(ConnectError::Pending) => return Err(SdkError::Timeout),
+                };
+                match inner.exchange_once(&conn, &wire, deadline) {
+                    Ok(FrontResponse::Lookup(r)) => {
+                        inner.record_answer(idx);
+                        return Ok(LookupResult { prompt_tokens: r.prompt_tokens, hit_tokens: r.hit_tokens, replicas: r.replicas, endpoint: idx });
+                    }
+                    Ok(FrontResponse::Error(e)) => {
+                        inner.record_answer(idx);
+                        return Err(SdkError::Wire(e));
+                    }
+                    Ok(other) => {
+                        inner.record_answer(idx);
+                        return Err(SdkError::Wire(WireError::internal(format!("unexpected lookup answer {other:?}"))));
+                    }
+                    Err(Exchange::Timeout) => {
+                        inner.record_timeout(idx);
+                        return Err(SdkError::Timeout);
+                    }
+                    Err(Exchange::Rejected(e)) => return Err(SdkError::Wire(e)),
+                    Err(Exchange::Broken | Exchange::Routed(..)) => {
+                        inner.eps[idx].slot.lock().conn.take();
+                        inner.mark_unreachable(idx);
+                    }
+                }
+            }
+            Err(SdkError::Timeout)
+        })();
+        let label = match &result {
+            Ok(_) => "ok",
+            Err(SdkError::Timeout) => "timeout",
+            Err(_) => "error",
+        };
+        inner.metrics.inc("kvpool_sdk_lookups_total", &[("result", label)]);
+        if result.is_ok() {
+            inner.metrics.observe("kvpool_sdk_lookup_seconds", &[], start.elapsed());
+        }
+        result
     }
 
     /// First output token of `id`. Fire-and-forget.

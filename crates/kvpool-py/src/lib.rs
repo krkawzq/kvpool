@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use pyo3::PyTypeInfo;
 
 use kvpool_core::key::{self, BlockExtra, BlockKey, Namespace};
@@ -1451,6 +1451,80 @@ impl RouterClient {
         let req = request.get().inner.clone();
         let inner = py.detach(|| self.inner.route(req)).map_err(sdk_err)?;
         Ok(RouteDecision { inner })
+    }
+
+    /// How long a prefix of the prompt the router's replicas can reuse, and
+    /// how busy each one is; changes nothing on the router. Give exactly one
+    /// of ``tokens`` (ints), ``token_bytes`` (u32 little-endian) and
+    /// ``keys`` (with ``group``). Returns ``{"prompt_tokens", "hit_tokens",
+    /// "endpoint", "replicas": [{"name", "attached", "hit_tokens",
+    /// "gpu_tokens", "queued_tokens", "inflight", "waiting", "prefilling",
+    /// "decoding", "decoding_kv_tokens", "kv_usage"}]}``. Raises
+    /// ``KvpoolError`` (code timeout) when no router answers in time and
+    /// ``BadRequest`` when the router refuses, as one without lookups does.
+    #[pyo3(signature = (
+        schema, *, tokens = None, token_bytes = None, keys = None, group = None, tenant = b"".to_vec(), adapter = None,
+        extra_block_hashes = Vec::new(), prompt_tokens = 0, candidates = Vec::new()
+    ))]
+    fn lookup<'py>(
+        &self,
+        py: Python<'py>,
+        schema: String,
+        tokens: Option<Vec<u32>>,
+        token_bytes: Option<Vec<u8>>,
+        keys: Option<Vec<u8>>,
+        group: Option<u32>,
+        tenant: Vec<u8>,
+        adapter: Option<Vec<u8>>,
+        extra_block_hashes: Vec<(u32, Vec<u8>)>,
+        prompt_tokens: u32,
+        candidates: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = match (tokens, token_bytes, keys, group) {
+            (Some(t), None, None, None) => RouteInput::Tokens(t),
+            (None, Some(b), None, None) => {
+                if b.len() % 4 != 0 {
+                    return Err(bad_request(format!("token_bytes length {} is not a multiple of 4", b.len())));
+                }
+                RouteInput::Tokens(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+            }
+            (None, None, Some(k), Some(group)) => RouteInput::Keys { group, keys: parse_keys(&k)? },
+            (None, None, Some(_), None) => return Err(PyValueError::new_err("keys need their group")),
+            (_, _, None, Some(_)) => return Err(PyValueError::new_err("group applies to keys input only")),
+            _ => return Err(PyValueError::new_err("give exactly one of tokens, token_bytes and keys")),
+        };
+        let req = kvpool_sdk::LookupRequest {
+            schema,
+            tenant,
+            adapter,
+            input,
+            prompt_tokens,
+            extra_block_hashes: parse_extras(extra_block_hashes)?,
+            candidates: candidates.iter().map(|c| replica_name(c)).collect::<PyResult<Vec<_>>>()?,
+        };
+        let r = py.detach(|| self.inner.lookup(req)).map_err(sdk_err)?;
+        let d = PyDict::new(py);
+        d.set_item("prompt_tokens", r.prompt_tokens)?;
+        d.set_item("hit_tokens", r.hit_tokens)?;
+        d.set_item("endpoint", r.endpoint)?;
+        let reps = PyList::empty(py);
+        for x in &r.replicas {
+            let e = PyDict::new(py);
+            e.set_item("name", x.name.as_str())?;
+            e.set_item("attached", x.attached)?;
+            e.set_item("hit_tokens", x.hit_tokens)?;
+            e.set_item("gpu_tokens", x.gpu_tokens)?;
+            e.set_item("queued_tokens", x.queued_tokens)?;
+            e.set_item("inflight", x.inflight)?;
+            e.set_item("waiting", x.waiting)?;
+            e.set_item("prefilling", x.prefilling)?;
+            e.set_item("decoding", x.decoding)?;
+            e.set_item("decoding_kv_tokens", x.decoding_kv_tokens)?;
+            e.set_item("kv_usage", x.kv_usage)?;
+            reps.append(e)?;
+        }
+        d.set_item("replicas", reps)?;
+        Ok(d)
     }
 
     /// Without the GIL, as `route`: the client may wait for its locks and

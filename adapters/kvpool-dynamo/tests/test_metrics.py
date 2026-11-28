@@ -53,6 +53,7 @@ def test_exported_series_are_the_registered_ones(sock_dir: Path, schema: kvpool.
             await p.place("a", [7], tokens=list(range(200)))
             await p.place("m", [7], tokens=list(range(200)), media=[MediaSpan(10, 20, None)])
             await p.place("miss", [7], tokens=list(range(200)))
+            await p.lookup(list(range(200)))
 
         asyncio.run(body())
         p.observe_reused("a", 64)

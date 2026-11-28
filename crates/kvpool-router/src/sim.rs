@@ -34,7 +34,7 @@ use kvpool_core::{
     BlockExtra, BlockKey, ClassId, GpuEvent, GroupKind, GroupSpec, KeyList, LoadReport, PoolEpoch, QueuedRequest, ReplicaGeneration, ReplicaName, ReplicaSpec, Replication, Schema,
     SessionId, TransferCounters, SHARDS,
 };
-use kvpool_proto::front::{Held, Outcome as Lifecycle, RouteInput, RouteRequest, Routed, TokenList};
+use kvpool_proto::front::{Held, LookupReply, LookupRequest, Outcome as Lifecycle, RouteInput, RouteRequest, Routed, TokenList};
 use kvpool_proto::hello::{HelloReply, Limits, ServerKind, PROTO_MAJOR, PROTO_MINOR};
 use kvpool_proto::stream::{ClassUsage, DirDelta, DirSnapshot, Gather, GpuEvents, Heartbeat, NodeStats, ReplicaState, Replicas, XferStat};
 use kvpool_proto::{DaemonRequest, DaemonResponse, FrontResponse, WireError};
@@ -212,7 +212,7 @@ impl Harness {
         }
     }
 
-    fn collect(&mut self) -> Vec<Output> {
+    pub fn collect(&mut self) -> Vec<Output> {
         let o = self.router.take_output();
         self.out.extend(o.iter().cloned());
         o
@@ -437,6 +437,20 @@ impl Harness {
         let o = self.origin();
         self.router.route(self.now, o, req, None);
         self.collect()
+    }
+
+    /// Looks up `keys` with a prompt of `prompt_tokens`.
+    pub fn lookup(&mut self, keys: Vec<BlockKey>, prompt_tokens: u32) -> Result<LookupReply, WireError> {
+        let req = LookupRequest {
+            schema: "dsv41-flash-tp4".into(),
+            tenant: Vec::new(),
+            adapter: None,
+            input: RouteInput::Keys { group: 8, keys: KeyList(keys) },
+            prompt_tokens,
+            extra_block_hashes: Vec::new(),
+            candidates: Vec::new(),
+        };
+        self.router.lookup(self.now, req, None)
     }
 
     pub fn started(&mut self, id: &str) -> Vec<Output> {

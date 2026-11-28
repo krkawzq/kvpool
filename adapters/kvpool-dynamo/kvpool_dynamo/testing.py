@@ -5,8 +5,9 @@ MessagePack maps, ``kvpool-proto`` ``front``) on a Unix socket, so a real
 ``kvpool.RouterClient`` talks to it. ``decide(route)`` receives each decoded
 ``route`` request and returns what to send back: ``None`` (stay silent), one
 reply, or a list of replies and float delays in seconds. Build replies with
-``routed``, ``held`` and ``error``. Every decoded request is recorded in
-``requests``.
+``routed``, ``held`` and ``error``. ``answer_lookup(lookup)`` does the same for
+``lookup`` requests (``looked_up`` builds the answer; by default every lookup
+gets an empty one). Every decoded request is recorded in ``requests``.
 """
 
 from __future__ import annotations
@@ -59,6 +60,37 @@ def routed(
     }
 
 
+def looked_up(
+    lookup: Mapping[str, Any],
+    replicas: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """A ``lookup`` answer: ``replicas`` maps names to their fields
+    (``hit_tokens``, ``queued_tokens``, ...; the rest default to 0)."""
+    reps = []
+    for name, fields in (replicas or {}).items():
+        rep = {
+            "name": name,
+            "attached": True,
+            "hit_tokens": 0,
+            "gpu_tokens": 0,
+            "queued_tokens": 0,
+            "inflight": 0,
+            "waiting": 0,
+            "prefilling": 0,
+            "decoding": 0,
+            "decoding_kv_tokens": 0,
+            "kv_usage": 0.0,
+        }
+        rep.update(fields)
+        reps.append(rep)
+    return {
+        "kind": "lookup",
+        "prompt_tokens": lookup.get("prompt_tokens", 0),
+        "hit_tokens": max((r["hit_tokens"] for r in reps if r["attached"]), default=0),
+        "replicas": reps,
+    }
+
+
 def held(route: Mapping[str, Any], until_ms: int) -> dict[str, Any]:
     return {"kind": "held", "id": route["id"], "until_ms": until_ms}
 
@@ -91,9 +123,15 @@ def _hello_reply() -> dict[str, Any]:
 class FakeRouter:
     """One fake router listening on ``path`` until ``close``."""
 
-    def __init__(self, path: str | Path, decide: Decide | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        decide: Decide | None = None,
+        answer_lookup: Decide | None = None,
+    ) -> None:
         self.path = str(path)
         self.decide: Decide = decide or (lambda route: None)
+        self.answer_lookup: Decide = answer_lookup or (lambda lookup: looked_up(lookup))
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._closed = threading.Event()
@@ -182,6 +220,12 @@ class FakeRouter:
                     threading.Thread(
                         target=self._answer, args=(send, req_id, request), daemon=True
                     ).start()
+                elif op == "lookup":
+                    threading.Thread(
+                        target=self._answer,
+                        args=(send, req_id, request, self.answer_lookup),
+                        daemon=True,
+                    ).start()
                 elif op in ("started", "finished"):
                     send(REPLY, req_id, {"kind": "ok"})
                 elif op == "ping":
@@ -191,8 +235,14 @@ class FakeRouter:
         except OSError:
             return
 
-    def _answer(self, send: Callable[[int, int, Mapping[str, Any]], None], req_id: int, route: dict[str, Any]) -> None:
-        replies = self.decide(route)
+    def _answer(
+        self,
+        send: Callable[[int, int, Mapping[str, Any]], None],
+        req_id: int,
+        route: dict[str, Any],
+        decide: Decide | None = None,
+    ) -> None:
+        replies = (decide or self.decide)(route)
         if replies is None:
             return
         if isinstance(replies, Mapping):
@@ -221,4 +271,4 @@ def _read(conn: socket.socket, n: int) -> bytes | None:
     return bytes(buf)
 
 
-__all__ = ["FakeRouter", "error", "held", "routed"]
+__all__ = ["FakeRouter", "error", "held", "looked_up", "routed"]

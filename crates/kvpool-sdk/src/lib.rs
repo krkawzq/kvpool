@@ -26,7 +26,7 @@ mod tests;
 
 pub use error::SdkError;
 pub use pool::PoolHandle;
-pub use router::{DecisionSource, Endpoint, Fallback, FallbackReason, LeastInflight, Random, RouteDecision, RouteInput, RouteRequest, RouterClient, RouterConfig};
+pub use router::{DecisionSource, Endpoint, Fallback, FallbackReason, LeastInflight, LookupRequest, LookupResult, Random, RouteDecision, RouteInput, RouteRequest, RouterClient, RouterConfig};
 pub use session::{
     AcquireOptions, Batch, BatchItem, BatchResult, CacheSession, CallStatus, Lease, LeaseSnapshot, Prefix, PrefixKind, QueryOptions, Reservation, SessionConfig, SessionState,
     SessionStats, Wakeup,

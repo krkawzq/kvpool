@@ -23,6 +23,9 @@ Keys are computed once, here, when the placer has the deployment's
 router keys token input itself; multimodal prompts then cannot be keyed and
 are placed by load (``cacheable=False``).
 
+``Placer.lookup`` asks the same routers how long a prefix of a prompt the
+replicas can reuse and how busy each one is, without placing anything.
+
 Lifecycle: ``started(id)`` at the first output token, ``finished(id,
 outcome)`` exactly once per placement (also after a failure before output).
 ``observe_reused(id, tokens)`` records what the worker actually reused, to
@@ -37,13 +40,14 @@ is given); a held route occupies its thread until it is answered.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import random
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import kvpool
 import kvpool.aio
@@ -219,6 +223,59 @@ class Placer:
             return self._local(id, instances, reason, uncacheable is None)
         placement = self._resolve(id, instances, decision, uncacheable is None)
         return placement
+
+    async def lookup(
+        self,
+        tokens: bytes | Sequence[int],
+        *,
+        instances: Sequence[int] | None = None,
+        tenant: str | bytes | None = None,
+        lora: tuple[str, str | None] | None = None,
+        media: Sequence[MediaSpan] = (),
+    ) -> dict[str, Any]:
+        """Reusable prefix and per-replica load of a prompt, from the routers.
+
+        ``tokens``: token ids, or their u32 little-endian bytes. ``instances``
+        limits the report to the replicas of those Dynamo instances, as
+        ``place`` would consider. Returns the router's answer (see
+        ``kvpool.RouterClient.lookup``). Raises ``kvpool.KvpoolError`` when no
+        router answers in time or one refuses (``kvpool.BadRequest`` from a
+        router without lookups), and ``ValueError`` for media that cannot be
+        keyed.
+        """
+        if isinstance(tokens, (bytes, bytearray, memoryview)):
+            count = len(tokens) // 4
+            source: dict[str, Any] = {"token_bytes": bytes(tokens)}
+        else:
+            count = len(tokens)
+            source = {"tokens": list(tokens)}
+        extras: list[tuple[int, bytes]] = []
+        if media:
+            computed = (
+                None if self.block_tokens is None else block_extras(self.block_tokens, media, count)
+            )
+            if computed is None:
+                raise ValueError("the prompt's media cannot be keyed")
+            extras = computed
+        names = self.directory.candidates(instances) if instances else None
+        call = functools.partial(
+            self.client.lookup,
+            self.schema_name,
+            **source,
+            tenant=tenant_bytes(tenant),
+            adapter=adapter_id(*lora) if lora is not None else None,
+            extra_block_hashes=extras,
+            prompt_tokens=count,
+            candidates=names or [],
+        )
+        loop = asyncio.get_running_loop()
+        try:
+            result: dict[str, Any] = await loop.run_in_executor(self._executor, call)
+        except kvpool.KvpoolError:
+            self._count("kvpool_dynamo_lookups_total", result="error")
+            raise
+        self._count("kvpool_dynamo_lookups_total", result="ok")
+        return result
 
     async def _route(self, id: str, request: kvpool.RouteRequest) -> kvpool.RouteDecision:
         pending: asyncio.Future[kvpool.RouteDecision]

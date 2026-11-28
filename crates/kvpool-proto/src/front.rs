@@ -5,7 +5,9 @@
 //! frames (`REPLY | MORE`) while it waits for a prefix being computed.
 //! `started` (first token) and `finished` (completion, failure or
 //! cancellation, also of a request still held) keep the router's view of the
-//! replicas' work exact; they are answered with `ok`.
+//! replicas' work exact; they are answered with `ok`. `lookup` asks how long
+//! a prefix the replicas can reuse and how busy they are, without changing
+//! anything; it is answered with `lookup`.
 
 use std::collections::BTreeMap;
 
@@ -125,6 +127,70 @@ pub struct Held {
     pub id: String,
     /// The decision follows within this many ms (a later `held` may extend it).
     pub until_ms: u32,
+}
+
+/// A question about a prompt that changes nothing in the router: how long a
+/// prefix its replicas can reuse, and how busy each one is. No booking, hold,
+/// gather or GPU-view entry follows, and it does not make a router active.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupRequest {
+    pub schema: String,
+    /// Tenant salt (engine cache salt); empty for none.
+    #[serde(default, with = "serde_bytes")]
+    pub tenant: Vec<u8>,
+    #[serde(default)]
+    pub adapter: Option<serde_bytes::ByteBuf>,
+    pub input: RouteInput,
+    /// 0: the token count of `tokens` input, else keys times block size.
+    #[serde(default)]
+    pub prompt_tokens: u32,
+    /// Per-block content hashes (multimodal); only used with `tokens` input.
+    #[serde(default)]
+    pub extra_block_hashes: Vec<BlockExtra>,
+    /// Replicas to report; empty means all of the schema.
+    #[serde(default)]
+    pub candidates: Vec<ReplicaName>,
+}
+
+/// One replica's answer to a lookup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplicaLookup {
+    pub name: ReplicaName,
+    pub attached: bool,
+    /// Leading prompt tokens the replica can reuse (GPU, its node's pool,
+    /// pullable from other nodes, or being published). At most
+    /// `prompt_tokens - 1`; 0 below the schema's `min_useful_hit_tokens`.
+    #[serde(default)]
+    pub hit_tokens: u32,
+    /// Leading prompt tokens resident in its GPU view (`<= hit_tokens`).
+    #[serde(default)]
+    pub gpu_tokens: u32,
+    /// Prefill ahead of a new request, in zero-context tokens (the work the
+    /// router's queue estimate is made of).
+    #[serde(default)]
+    pub queued_tokens: u64,
+    /// Requests the router placed here that have not finished.
+    #[serde(default)]
+    pub inflight: u32,
+    /// From the replica's latest fresh load report (0 without one).
+    #[serde(default)]
+    pub waiting: u32,
+    #[serde(default)]
+    pub prefilling: u32,
+    #[serde(default)]
+    pub decoding: u32,
+    #[serde(default)]
+    pub decoding_kv_tokens: u64,
+    #[serde(default)]
+    pub kv_usage: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupReply {
+    pub prompt_tokens: u32,
+    /// The largest `hit_tokens` of the attached replicas.
+    pub hit_tokens: u32,
+    pub replicas: Vec<ReplicaLookup>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

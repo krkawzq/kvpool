@@ -32,7 +32,7 @@ pub use frame::{Flags, Frame, FrameDecoder, FrameError};
 pub use hello::{Hello, HelloReply, Role, PROTO_MAJOR, PROTO_MINOR};
 pub use kvpool_core::{BlockKey, KeyList};
 
-use front::{Held, Outcome, RouteRequest, Routed};
+use front::{Held, LookupReply, LookupRequest, Outcome, RouteRequest, Routed};
 use peer::{NetHello, NetHelloReply, PeerAcquire, PeerGrant, PeerRelease, PeerReleased};
 use session::{Batch, BatchReply, SessionEvent};
 use stream::{DirDelta, DirReset, DirSnapshot, Gather, Gathered, GpuEvents, GpuResync, Heartbeat, NodeStats, Replicas, Resync, Subscribe};
@@ -108,6 +108,8 @@ pub enum FrontRequest {
     Route(RouteRequest),
     Started { id: String },
     Finished { id: String, outcome: Outcome },
+    /// Answered with `lookup`; see [`LookupRequest`].
+    Lookup(LookupRequest),
     Stats,
     Ping,
 }
@@ -119,6 +121,7 @@ pub enum FrontResponse {
     /// Intermediate (`REPLY | MORE`): the request waits for a prefix.
     Held(Held),
     Routed(Routed),
+    Lookup(LookupReply),
     Ok,
     Pong,
     Stats(StatsReply),

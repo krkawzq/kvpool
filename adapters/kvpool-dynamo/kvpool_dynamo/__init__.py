@@ -22,7 +22,7 @@ from kvpool_dynamo.directory import (
 from kvpool_dynamo.identity import MediaSpan, adapter_id, block_extras, tenant_bytes
 from kvpool_dynamo.placement import TIERS, Placement, Placer
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 __all__ = [
     "ATTR_COMPONENT",

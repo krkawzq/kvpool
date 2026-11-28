@@ -56,6 +56,37 @@ def test_timeout_and_rejection_fall_back(router: FakeServer, schema: kvpool.Sche
     rc.close()
 
 
+def test_lookup_returns_replicas(router: FakeServer, schema: kvpool.Schema) -> None:
+    rc = kvpool.RouterClient([router.endpoint], timeout_ms=500, schemas=[schema])
+    r = rc.lookup("test-schema", tokens=list(range(200)), tenant=b"t")
+    assert (r["prompt_tokens"], r["hit_tokens"], r["endpoint"]) == (200, 100, 0)
+    (rep,) = r["replicas"]
+    assert rep["name"] == "n0/r0" and rep["attached"] and rep["queued_tokens"] == 1000
+    raw = b"".join(t.to_bytes(4, "little") for t in range(200))
+    assert rc.lookup("test-schema", token_bytes=raw, tenant=b"t")["prompt_tokens"] == 200
+    assert router.stats()["lookups"] == ["keys", "keys"]
+    assert router.stats()["routes"] == 0
+    with pytest.raises(ValueError):
+        rc.lookup("test-schema", tokens=[1], token_bytes=raw)
+    with pytest.raises(kvpool.BadRequest):
+        rc.lookup("test-schema", token_bytes=b"\x00\x01")
+    router.cmd("error")
+    with pytest.raises(kvpool.BadRequest):
+        rc.lookup("test-schema", tokens=[1, 2, 3])
+    router.cmd("silent")
+    with pytest.raises(kvpool.KvpoolError):
+        rc.lookup("test-schema", tokens=[1, 2, 3])
+    rc.close()
+
+
+def test_aio_lookup(router: FakeServer) -> None:
+    rc = kvpool.RouterClient([router.endpoint], timeout_ms=500)
+    r = asyncio.run(kvpool.aio.lookup(rc, "other", tokens=list(range(64))))
+    assert r["hit_tokens"] == 32
+    assert router.stats()["lookups"] == ["tokens"]
+    rc.close()
+
+
 def test_probe_interval_is_configurable(router: FakeServer) -> None:
     rc = kvpool.RouterClient([router.endpoint], probe_interval_ms=50.0)
     assert rc.active_endpoint == 0

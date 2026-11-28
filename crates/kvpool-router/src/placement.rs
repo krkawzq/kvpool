@@ -36,7 +36,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use kvpool_core::{BlockKey, KeyList, LoadReport, ReplicaGeneration, ReplicaName, Schema};
-use kvpool_proto::front::{Held, Outcome, RouteInput, RouteRequest, Routed, RoutedReplica};
+use kvpool_proto::front::{Held, LookupReply, LookupRequest, Outcome, ReplicaLookup, RouteInput, RouteRequest, Routed, RoutedReplica};
 use kvpool_proto::hello::{HelloReply, Limits, ServerKind, PROTO_MAJOR, PROTO_MINOR};
 use kvpool_proto::stream::{Gather, GatherSource, GpuEvents, GpuResync, ReplicaState, Replicas, Resync};
 use kvpool_proto::{DaemonRequest, DaemonResponse, FrontResponse, StatsReply, WireError};
@@ -46,7 +46,7 @@ use crate::config::{Config, Policy, SchemaInfo};
 use crate::gpu::{Change, EventsOutcome, Mode};
 use crate::ha::Activity;
 use crate::metrics::{Exposition, Histogram, ERROR_S_BUCKETS, LATENCY_BUCKETS, TOKEN_ERROR_BUCKETS};
-use crate::score::{stripes, Estimate, PriceCtx, Scan};
+use crate::score::{queue_s, stripes, Estimate, PriceCtx, Scan};
 use crate::timers::{diff_s, key_map, secs, KeyMap, Slab, Time, Timer, TimerHeap, WaitTable};
 use crate::view::{ClusterView, NodeId, Replica, ReplicaId, Report, SnapshotProgress};
 
@@ -165,6 +165,9 @@ pub struct Counters {
     pub gpu_resyncs: u64,
     /// GPU view entries added at completion (not already resident).
     pub gpu_visibility_blocks: u64,
+    /// Lookups answered and refused.
+    pub lookups: u64,
+    pub lookup_errors: u64,
 }
 
 pub struct Router {
@@ -186,6 +189,7 @@ pub struct Router {
     sessions: HashMap<String, (ReplicaId, u64)>,
     pub counters: Counters,
     route_hist: Histogram,
+    lookup_hist: Histogram,
     hold_hist: Histogram,
     ttft_err_hist: Histogram,
     gpu_err_hist: Histogram,
@@ -202,13 +206,21 @@ fn ms(s: f64) -> u32 {
 /// Route-group keys of a `tokens` request, computed with the core key rule;
 /// `None` when the request carries keys or is not cacheable.
 pub fn route_keys(info: &SchemaInfo, req: &RouteRequest) -> Option<Result<Vec<BlockKey>, WireError>> {
-    let RouteInput::Tokens { tokens } = &req.input else { return None };
-    let group = info.route_group?;
     if !req.cacheable {
         return None;
     }
-    let adapter = req.adapter.as_ref().map(|a| a.as_slice());
-    Some(info.schema.keys(group, &req.tenant, adapter, &tokens.0, &req.extra_block_hashes).map_err(|e| WireError::bad_request(e.to_string())))
+    token_keys(info, &req.tenant, req.adapter.as_ref().map(|a| a.as_slice()), &req.input, &req.extra_block_hashes)
+}
+
+/// Route-group keys of a `tokens` lookup; `None` when it carries keys.
+pub fn lookup_keys(info: &SchemaInfo, req: &LookupRequest) -> Option<Result<Vec<BlockKey>, WireError>> {
+    token_keys(info, &req.tenant, req.adapter.as_ref().map(|a| a.as_slice()), &req.input, &req.extra_block_hashes)
+}
+
+fn token_keys(info: &SchemaInfo, tenant: &[u8], adapter: Option<&[u8]>, input: &RouteInput, extras: &[kvpool_core::BlockExtra]) -> Option<Result<Vec<BlockKey>, WireError>> {
+    let RouteInput::Tokens { tokens } = input else { return None };
+    let group = info.route_group?;
+    Some(info.schema.keys(group, tenant, adapter, &tokens.0, extras).map_err(|e| WireError::bad_request(e.to_string())))
 }
 
 /// The fields of a booking its replica's phase aggregates depend on.
@@ -282,6 +294,7 @@ impl Router {
             sessions: HashMap::new(),
             counters: Counters::default(),
             route_hist: Histogram::new(LATENCY_BUCKETS),
+            lookup_hist: Histogram::new(LATENCY_BUCKETS),
             hold_hist: Histogram::new(LATENCY_BUCKETS),
             ttft_err_hist: Histogram::new(ERROR_S_BUCKETS),
             gpu_err_hist: Histogram::new(TOKEN_ERROR_BUCKETS),
@@ -342,6 +355,11 @@ impl Router {
     /// Wall time the service measured for one `route` (not including holds).
     pub fn observe_route_seconds(&mut self, s: f64) {
         self.route_hist.observe(s);
+    }
+
+    /// Wall time the service measured for one `lookup`.
+    pub fn observe_lookup_seconds(&mut self, s: f64) {
+        self.lookup_hist.observe(s);
     }
 
     fn send(&mut self, origin: Origin, more: bool, msg: FrontResponse) {
@@ -427,6 +445,86 @@ impl Router {
         })
     }
 
+    /// A lookup: every candidate's reusable prefix and load, read from the
+    /// view as `route` would see it. Nothing is booked, held, gathered or
+    /// recorded, and the router does not become active.
+    pub fn lookup(&mut self, now: Time, req: LookupRequest, keys: Option<Result<Vec<BlockKey>, WireError>>) -> Result<LookupReply, WireError> {
+        let r = self.lookup_inner(now, req, keys);
+        match r {
+            Ok(_) => self.counters.lookups += 1,
+            Err(_) => self.counters.lookup_errors += 1,
+        }
+        r
+    }
+
+    fn lookup_inner(&self, now: Time, req: LookupRequest, keys: Option<Result<Vec<BlockKey>, WireError>>) -> Result<LookupReply, WireError> {
+        let schema = self.schema_index(&req.schema).ok_or_else(|| WireError::SchemaMismatch { reason: format!("router serves no schema named {:?}", req.schema) })?;
+        let info = &self.schemas[schema];
+        let mut prompt = req.prompt_tokens;
+        if let (0, RouteInput::Tokens { tokens }) = (prompt, &req.input) {
+            prompt = tokens.0.len() as u32;
+        }
+        let keys = match (&req.input, info.route_group) {
+            (_, None) => Vec::new(),
+            (RouteInput::Keys { group, keys }, Some(g)) => {
+                if *group != g {
+                    return Err(WireError::bad_request(format!("keys of group {group}; schema {:?} routes on group {g}", req.schema)));
+                }
+                keys.0.clone()
+            }
+            (RouteInput::Tokens { .. }, Some(_)) => match keys.or_else(|| lookup_keys(info, &req)) {
+                Some(k) => k?,
+                None => Vec::new(),
+            },
+        };
+        if prompt == 0 {
+            prompt = (keys.len() as u32).saturating_mul(info.block_tokens);
+        }
+        let cands = self.candidate_ids(schema, &req.candidates);
+        let scan = if self.cfg.policy.matches_prefixes() && !keys.is_empty() { Scan::new(&self.view, &self.cfg, now, &keys, &cands) } else { Scan::none(&cands) };
+        // The engine recomputes at least the last prompt token and drops
+        // hits shorter than the schema's minimum.
+        let cap = prompt.saturating_sub(1);
+        let min_useful = info.schema.min_useful_hit_tokens;
+        let tokens_of = |blocks: u32| {
+            let t = blocks.saturating_mul(info.block_tokens).min(cap);
+            if t < min_useful {
+                0
+            } else {
+                t
+            }
+        };
+        let mut best = 0;
+        let replicas = scan
+            .cands
+            .iter()
+            .map(|c| {
+                let rep = self.view.rep(c.r);
+                let attached = rep.attached && !self.view.detached.contains(c.r);
+                let hit = tokens_of(c.usable);
+                if attached {
+                    best = best.max(hit);
+                }
+                let a = rep.calib.prefill_a.get();
+                let report = rep.fresh_report(now, &self.cfg);
+                ReplicaLookup {
+                    name: rep.name.clone(),
+                    attached,
+                    hit_tokens: hit,
+                    gpu_tokens: tokens_of(c.gpu).min(hit),
+                    queued_tokens: if a > 0.0 { (queue_s(rep, now, &self.cfg) / a).round() as u64 } else { 0 },
+                    inflight: rep.bookings.len() as u32,
+                    waiting: report.map_or(0, |p| p.waiting as u32),
+                    prefilling: report.map_or(0, |p| p.prefilling as u32),
+                    decoding: report.map_or(0, |p| p.decoding),
+                    decoding_kv_tokens: report.map_or(0, |p| p.decoding_kv),
+                    kv_usage: report.map_or(0.0, |p| p.kv_usage),
+                }
+            })
+            .collect();
+        Ok(LookupReply { prompt_tokens: prompt, hit_tokens: best, replicas })
+    }
+
     /// First output token of a placed request.
     pub fn started(&mut self, now: Time, origin: Option<Origin>, id: &str) {
         if let Some(o) = origin {
@@ -496,15 +594,21 @@ impl Router {
     // ----- placement -----
 
     fn candidates(&self, p: &Pending) -> Vec<ReplicaId> {
-        let fp = self.schemas[p.schema].schema.fingerprint;
+        self.candidate_ids(p.schema, &p.candidates)
+    }
+
+    /// Registered replicas of `schema` on connected nodes, restricted to
+    /// `names` unless it is empty.
+    fn candidate_ids(&self, schema: usize, names: &[ReplicaName]) -> Vec<ReplicaId> {
+        let fp = self.schemas[schema].schema.fingerprint;
         let ok = |r: ReplicaId| -> bool {
             let rep = self.view.rep(r);
             rep.spec.schema_fp == fp && self.view.nodes[rep.node as usize].up
         };
-        let mut out: Vec<ReplicaId> = if p.candidates.is_empty() {
+        let mut out: Vec<ReplicaId> = if names.is_empty() {
             self.view.replica_ids().filter(|&r| ok(r)).collect()
         } else {
-            p.candidates.iter().filter_map(|n| self.view.by_name(n)).filter(|&r| ok(r)).collect()
+            names.iter().filter_map(|n| self.view.by_name(n)).filter(|&r| ok(r)).collect()
         };
         out.sort_unstable();
         out.dedup();
@@ -1334,6 +1438,9 @@ impl Router {
         e.gauge("kvpool_router_info", &[("version", env!("CARGO_PKG_VERSION")), ("role", self.activity.role())], 1.0);
         e.gauge("kvpool_router_active", &[], self.activity.active(now) as u8 as f64);
         e.histogram("kvpool_router_route_seconds", &[], &self.route_hist);
+        e.counter("kvpool_router_lookups_total", &[("result", "ok")], c.lookups as f64);
+        e.counter("kvpool_router_lookups_total", &[("result", "error")], c.lookup_errors as f64);
+        e.histogram("kvpool_router_lookup_seconds", &[], &self.lookup_hist);
         for (i, cache) in ["false", "true"].into_iter().enumerate() {
             e.counter("kvpool_router_routes_total", &[("result", "routed"), ("cacheable", cache)], c.routed[i] as f64);
             e.counter("kvpool_router_routes_total", &[("result", "held"), ("cacheable", cache)], c.held[i] as f64);

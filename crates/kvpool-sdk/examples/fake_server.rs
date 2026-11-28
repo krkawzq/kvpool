@@ -144,7 +144,8 @@ fn router_cmd(r: &FakeRouter, args: &[&str]) -> Result<String, String> {
             let st = r.state();
             let inputs: Vec<&str> = st.routes.iter().map(|q| if matches!(q.input, RouteInput::Keys { .. }) { "keys" } else { "tokens" }).collect();
             let finished: Vec<serde_json::Value> = st.finished.iter().map(|(id, o)| json!([id, format!("{o:?}").to_lowercase()])).collect();
-            Ok(json!({"routes": st.routes.len(), "inputs": inputs, "started": st.started, "finished": finished, "pings": st.pings}).to_string())
+            let lookups: Vec<&str> = st.lookups.iter().map(|q| if matches!(q.input, RouteInput::Keys { .. }) { "keys" } else { "tokens" }).collect();
+            Ok(json!({"routes": st.routes.len(), "inputs": inputs, "lookups": lookups, "started": st.started, "finished": finished, "pings": st.pings}).to_string())
         }
         _ => Err(format!("unknown command {args:?}")),
     }

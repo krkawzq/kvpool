@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.2.0
+
+Routers answer `lookup`: how long a prefix of a prompt each replica can
+reuse and how busy it is, without placing anything. A service in front of
+several deployments (whose pools do not share blocks) uses it to choose a
+deployment; inside the chosen one, `route` places as before. Protocol minor
+version 1; 2.1.0 components interoperate, and a 2.1.0 router answers
+`lookup` with `bad_request`.
+
+- **Router** (contract §4.8): `FrontRequest::Lookup` → `FrontResponse::Lookup`
+  with per-replica `hit_tokens`, `gpu_tokens`, `queued_tokens`, `inflight`
+  and the latest load report. It uses the scan `route` uses, books and holds
+  nothing, sends no gather and leaves a standby inactive. Metrics
+  `kvpool_router_lookups_total`, `kvpool_router_lookup_seconds`.
+- **SDK** (§5.2): `RouterClient::lookup`, with the route's endpoint
+  failover and timeout and no fallback; metrics `kvpool_sdk_lookups_total`,
+  `kvpool_sdk_lookup_seconds`. Python `RouterClient.lookup` (token ids, u32
+  little-endian `token_bytes` or keys) and `kvpool.aio.lookup`.
+- **kvpool-dynamo**: `Placer.lookup(tokens, instances=..., tenant=...)`,
+  metric `kvpool_dynamo_lookups_total`; `testing.FakeRouter` answers lookups
+  (`answer_lookup`, `looked_up`).
+
 ## 2.1.0
 
 All kernel work on the pool is now bounded, RDMA registrations are released

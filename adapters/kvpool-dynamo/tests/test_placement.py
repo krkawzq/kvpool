@@ -12,7 +12,7 @@ from conftest import ENDPOINT
 
 import kvpool
 from kvpool_dynamo import MediaSpan, Placer, block_extras, replica_attrs
-from kvpool_dynamo.testing import FakeRouter, held, routed
+from kvpool_dynamo.testing import FakeRouter, error, held, looked_up, routed
 
 TOKENS = list(range(200))
 
@@ -294,3 +294,30 @@ def test_long_prompts_are_prepared_off_the_event_loop(sock_dir: Path, schema: kv
         p = make_placer([sock_dir / "r.sock"], schema, executor=pool, build_in_thread_tokens=1024)
         placement = run(p.place("long", [7], tokens=tokens))
         assert placement.source == "router" and placement.keys == schema.keys(8, tokens)
+
+
+def test_lookup_asks_the_router_with_local_keys(sock_dir: Path, schema: kvpool.Schema) -> None:
+    def answer(lookup: dict[str, Any]) -> Any:
+        return looked_up(lookup, {"n0/r0": {"hit_tokens": 128, "queued_tokens": 7}, "n0/r1": {"hit_tokens": 64}})
+
+    with FakeRouter(sock_dir / "r.sock", answer_lookup=answer) as router:
+        p = make_placer([router.path], schema)
+        raw = b"".join(t.to_bytes(4, "little") for t in TOKENS)
+        r = run(p.lookup(raw, tenant="dynamo-cache-salt:s"))
+        assert (r["prompt_tokens"], r["hit_tokens"]) == (len(TOKENS), 128)
+        assert [x["name"] for x in r["replicas"]] == ["n0/r0", "n0/r1"]
+        assert r["replicas"][0]["queued_tokens"] == 7
+        [lookup] = router.ops("lookup")
+        assert lookup["input"] == {"type": "keys", "group": 8, "keys": schema.keys(8, TOKENS, b"dynamo-cache-salt:s")}
+        assert lookup["candidates"] == [] and lookup["prompt_tokens"] == len(TOKENS)
+        assert run(p.lookup(TOKENS))["hit_tokens"] == 128, "token ids work as well"
+        assert not router.ops("route") and not p.live()
+        router.answer_lookup = lambda lookup: error("unknown variant `lookup`")
+        with pytest.raises(kvpool.BadRequest):
+            run(p.lookup(TOKENS))
+        stats = p.stats()
+        assert stats['kvpool_dynamo_lookups_total{result="ok"}'] == 2
+        assert stats['kvpool_dynamo_lookups_total{result="error"}'] == 1
+        with pytest.raises(ValueError):
+            run(Placer([router.path], schema="by-name", endpoint=ENDPOINT).lookup(TOKENS, media=[MediaSpan(0, 4, b"h" * 16)]))
+        p.close()

@@ -16,7 +16,7 @@ use crate::error::WireError;
 pub const PROTO_MAJOR: u16 = 2;
 /// Minor version: additive changes only (new optional fields, new ops a
 /// server may answer with `unsupported`).
-pub const PROTO_MINOR: u16 = 0;
+pub const PROTO_MINOR: u16 = 1;
 
 /// What a client is; the server allows only the operations of its role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

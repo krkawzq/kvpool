@@ -153,6 +153,8 @@ labels and meaning.
 | `kvpool_sdk_wakeups_dropped_total` | counter | | `LeaseUpdated` / `QueryReady` wakeups dropped beyond `SessionConfig.max_wakeups` (replaced by one `StateChanged`) |
 | `kvpool_sdk_deferred_errors_total` | counter | `op` | Error replies to deferred ops, including a single op too large for a frame |
 | `kvpool_sdk_route_seconds` | histogram | | `route` latency (excluding holds) |
+| `kvpool_sdk_lookups_total` | counter | `result`(`ok`/`timeout`/`error`) | `lookup` calls |
+| `kvpool_sdk_lookup_seconds` | histogram | | `lookup` latency of answered calls |
 | `kvpool_sdk_route_hold_seconds` | histogram | | Time spent held |
 | `kvpool_sdk_route_fallback_total` | counter | `reason`(`timeout`/`unreachable`/`rejected`/`no_router`) | Fallback placements |
 | `kvpool_sdk_router_failovers_total` | counter | | Endpoint switches |
@@ -188,6 +190,8 @@ labels and meaning.
 | `kvpool_router_info` | gauge | `version`, `role`(`primary`/`standby`) | Always 1 |
 | `kvpool_router_active` | gauge | | Whether this router is active ([contract](contract.md) §4.9) |
 | `kvpool_router_route_seconds` | histogram | | Route processing latency (excluding holds; target p99 < 1 ms) |
+| `kvpool_router_lookups_total` | counter | `result`(`ok`/`error`) | Lookups answered and refused |
+| `kvpool_router_lookup_seconds` | histogram | | Lookup processing latency |
 | `kvpool_router_routes_total` | counter | `result`(`routed`/`held`/`error`), `cacheable` | Routes |
 | `kvpool_router_prompt_tokens_total` | counter | | Prompt tokens routed |
 | `kvpool_router_cached_tokens_total` | counter | `tier`(`gpu`/`host`/`disk`/`remote`) | Cached tokens per tier |
@@ -227,6 +231,7 @@ as the SDK's). It also includes the `RouterClient`'s `kvpool_sdk_route_*` and
 | Name | Type | Labels | Meaning |
 |---|---|---|---|
 | `kvpool_dynamo_placements_total` | counter | `source`(`router`/`fallback`/`local`) | Placements |
+| `kvpool_dynamo_lookups_total` | counter | `result`(`ok`/`error`) | `Placer.lookup` calls |
 | `kvpool_dynamo_route_misses_total` | counter | `reason`(`unknown_replica`/`unreachable_replica`) | The router chose a replica this frontend cannot use |
 | `kvpool_dynamo_uncacheable_total` | counter | `reason`(`media_without_hash`/`media_without_schema`/`no_tokens`/`caller`) | Requests sent with `cacheable=False` |
 | `kvpool_dynamo_reuse_compared_total` | counter | | Router decisions with an actual worker value to compare against |

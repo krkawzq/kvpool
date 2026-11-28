@@ -871,6 +871,56 @@ fn timeouts_fall_back_and_fail_over() {
     assert_eq!(m["kvpool_sdk_router_active_endpoint"], 1.0);
 }
 
+fn lookup_req(schema_name: &str, tokens: usize) -> LookupRequest {
+    LookupRequest {
+        schema: schema_name.into(),
+        tenant: b"t".to_vec(),
+        adapter: None,
+        input: RouteInput::Tokens((0..tokens as u32).collect()),
+        prompt_tokens: 0,
+        extra_block_hashes: Vec::new(),
+        candidates: Vec::new(),
+    }
+}
+
+#[test]
+fn lookups_send_local_keys_and_return_the_replicas() {
+    let r = FakeRouter::start_unix(sock("lookup"), behave("n1/r0", 0));
+    let c = RouterClient::new(router_cfg(&[r.endpoint()], 500), Box::new(LeastInflight::new())).unwrap();
+    let l = c.lookup(lookup_req("test-schema", 200)).unwrap();
+    assert_eq!((l.prompt_tokens, l.hit_tokens, l.endpoint), (200, 100, 0));
+    assert_eq!(l.replicas[0].name, rname("n1/r0"));
+    let want = schema().keys(8, b"t", None, &(0..200).collect::<Vec<u32>>(), &[]).unwrap();
+    {
+        let st = r.state();
+        assert!(st.routes.is_empty());
+        assert!(matches!(&st.lookups[0].input, WireInput::Keys { group: 8, keys } if keys.as_slice() == want.as_slice()));
+        assert_eq!(st.lookups[0].prompt_tokens, 200);
+    }
+    let l = c.lookup(lookup_req("other", 130)).unwrap();
+    assert_eq!(l.prompt_tokens, 130);
+    assert!(matches!(&r.state().lookups[1].input, WireInput::Tokens { tokens } if tokens.0.len() == 130), "unknown schemas forward tokens");
+    assert_eq!(c.metrics()["kvpool_sdk_lookups_total{result=\"ok\"}"], 2.0);
+}
+
+#[test]
+fn lookups_time_out_fail_over_and_report_refusals() {
+    let primary = FakeRouter::start_unix(sock("lookup-silent"), RouteBehavior::Silent);
+    let backup = FakeRouter::start_unix(sock("lookup-backup"), behave("n2/r0", 0));
+    let mut cfg = router_cfg(&[primary.endpoint(), backup.endpoint()], 200);
+    cfg.probe_interval = Duration::from_secs(60);
+    let c = RouterClient::new(cfg, Box::new(LeastInflight::new())).unwrap();
+    assert!(matches!(c.lookup(lookup_req("test-schema", 64)), Err(SdkError::Timeout)));
+    assert!(matches!(c.lookup(lookup_req("test-schema", 64)), Err(SdkError::Timeout)));
+    assert_eq!(c.active_endpoint(), Some(1), "second consecutive timeout fails over");
+    assert_eq!(c.lookup(lookup_req("test-schema", 64)).unwrap().endpoint, 1);
+    backup.state().behavior = RouteBehavior::Error(WireError::bad_request("unknown variant `lookup`"));
+    assert!(matches!(c.lookup(lookup_req("test-schema", 64)), Err(SdkError::Wire(WireError::BadRequest { .. }))));
+    assert_eq!(c.active_endpoint(), Some(1), "a refusal is an answer");
+    let none = RouterClient::new(router_cfg(&[], 50), Box::new(LeastInflight::new())).unwrap();
+    assert!(matches!(none.lookup(lookup_req("test-schema", 64)), Err(SdkError::Config(_))));
+}
+
 #[test]
 fn late_answers_are_cancelled() {
     let r = FakeRouter::start_unix(sock("slow"), behave("n1/r0", 0));

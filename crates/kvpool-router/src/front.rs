@@ -1,5 +1,6 @@
 //! Frontend port (Unix socket and/or TCP). One connection multiplexes many
-//! requests: each reader thread decodes frames, hashes `tokens` inputs into
+//! requests: each reader thread decodes frames, hashes `tokens` inputs (of
+//! routes and lookups) into
 //! route-group keys (off the core thread) and forwards requests to the core;
 //! replies leave through the connection's writer thread in whatever order
 //! the core produces them (a held route answers after later ones).
@@ -21,7 +22,7 @@ use kvpool_proto::{FrontRequest, FrontResponse, WireError};
 use tracing::{debug, info, warn};
 
 use crate::config::SchemaInfo;
-use crate::placement::route_keys;
+use crate::placement::{lookup_keys, route_keys};
 use crate::service::Event;
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
@@ -205,6 +206,7 @@ fn read_loop<S: Read + Shutdown>(conn: u64, stream: S, w: Sender<WriterMsg>, eve
         }
         let keys = match &req {
             FrontRequest::Route(rq) => schemas.iter().find(|s| s.schema.name == rq.schema).and_then(|info| route_keys(info, rq)),
+            FrontRequest::Lookup(rq) => schemas.iter().find(|s| s.schema.name == rq.schema).and_then(|info| lookup_keys(info, rq)),
             _ => None,
         };
         if events.send(Event::Front { conn, req_id: frame.req_id, req, keys }).is_err() {

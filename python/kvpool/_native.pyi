@@ -486,6 +486,22 @@ class RouterClient:
         unchanged for it to key."""
     def route(self, request: RouteRequest) -> RouteDecision:
         """Blocking (GIL released); use ``kvpool.aio.route`` from asyncio."""
+    def lookup(
+        self,
+        schema: str,
+        *,
+        tokens: Sequence[int] | None = None,
+        token_bytes: bytes | None = None,
+        keys: bytes | None = None,
+        group: int | None = None,
+        tenant: bytes = b"",
+        adapter: bytes | None = None,
+        extra_block_hashes: Sequence[tuple[int, bytes]] = (),
+        prompt_tokens: int = 0,
+        candidates: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Reusable prefix and load per replica; changes nothing on the router.
+        Blocking (GIL released); use ``kvpool.aio.lookup`` from asyncio."""
     def started(self, id: str) -> None: ...
     def finished(self, id: str, outcome: Literal["completed", "failed", "cancelled"] = "completed") -> None: ...
     @property

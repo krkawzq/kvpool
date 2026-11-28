@@ -24,7 +24,7 @@ use parking_lot::{Mutex, MutexGuard};
 use kvpool_core::pool::{SegmentInfo, SlotClass};
 use kvpool_core::{BlockKey, ClassId, GpuEvent, KeyList, LeaseId, LoadReport, PoolEpoch, ReplicaGeneration, ReplicaName, ReservationId, Schema, SessionId, TierCounts};
 use kvpool_proto::frame::{read_frame, send_frame_with_fds, write_frame};
-use kvpool_proto::front::{CachedTokens, Held, Outcome, RouteInput, RouteRequest, Routed, RoutedReplica};
+use kvpool_proto::front::{CachedTokens, Held, LookupReply, LookupRequest, Outcome, ReplicaLookup, RouteInput, RouteRequest, Routed, RoutedReplica};
 use kvpool_proto::hello::{HelloReply, Limits, PoolInfo, Role, ServerKind};
 use kvpool_proto::session::{BatchReply, LeaseView, Op, OpResult, PrefixState, ReservedView, SessionEvent};
 use kvpool_proto::{DaemonRequest, DaemonResponse, Flags, FrontRequest, FrontResponse, WireError};
@@ -593,6 +593,7 @@ pub enum RouteBehavior {
 pub struct RouterState {
     pub behavior: RouteBehavior,
     pub routes: Vec<RouteRequest>,
+    pub lookups: Vec<LookupRequest>,
     pub started: Vec<String>,
     pub finished: Vec<(String, Outcome)>,
     pub pings: u64,
@@ -648,7 +649,7 @@ impl Listener for TcpListener {
 
 impl FakeRouter {
     fn new_state(behavior: RouteBehavior) -> RouterState {
-        RouterState { behavior, routes: Vec::new(), started: Vec::new(), finished: Vec::new(), pings: 0, hellos: 0, mute: false, peers: Vec::new(), kill: Vec::new() }
+        RouterState { behavior, routes: Vec::new(), lookups: Vec::new(), started: Vec::new(), finished: Vec::new(), pings: 0, hellos: 0, mute: false, peers: Vec::new(), kill: Vec::new() }
     }
 
     /// Listens on a Unix socket at `path`.
@@ -776,6 +777,32 @@ fn routed(req: &RouteRequest, replica: &str, node: &str, held_ms: u32) -> FrontR
     })
 }
 
+/// A lookup answer: `replica` reuses half the prompt.
+fn looked_up(req: &LookupRequest, replica: &str) -> FrontResponse {
+    let prompt = match (&req.input, req.prompt_tokens) {
+        (RouteInput::Tokens { tokens }, 0) => tokens.0.len() as u32,
+        (_, p) => p,
+    };
+    let hit = prompt / 2;
+    FrontResponse::Lookup(LookupReply {
+        prompt_tokens: prompt,
+        hit_tokens: hit,
+        replicas: vec![ReplicaLookup {
+            name: ReplicaName::new(replica).unwrap(),
+            attached: true,
+            hit_tokens: hit,
+            gpu_tokens: 0,
+            queued_tokens: 1000,
+            inflight: 2,
+            waiting: 1,
+            prefilling: 1,
+            decoding: 3,
+            decoding_kv_tokens: 4096,
+            kv_usage: 0.5,
+        }],
+    })
+}
+
 fn serve_router(inner: Arc<RouterInner>, mut r: Box<dyn std::io::Read + Send>, w: Writer) {
     let send = |w: &Writer, flags: Flags, req_id: u64, msg: &FrontResponse| {
         let mut g = w.lock();
@@ -842,6 +869,22 @@ fn serve_router(inner: Arc<RouterInner>, mut r: Box<dyn std::io::Read + Send>, w
             FrontRequest::Finished { id: rid, outcome } => {
                 inner.state.lock().finished.push((rid, outcome));
                 send(&w, Flags::REPLY, id, &FrontResponse::Ok);
+            }
+            FrontRequest::Lookup(req) => {
+                let behavior = {
+                    let mut st = inner.state.lock();
+                    st.lookups.push(req.clone());
+                    st.behavior.clone()
+                };
+                let w = w.clone();
+                std::thread::spawn(move || match behavior {
+                    RouteBehavior::Route { replica, after, .. } | RouteBehavior::Hold { replica, after, .. } => {
+                        std::thread::sleep(after);
+                        send(&w, Flags::REPLY, id, &looked_up(&req, &replica));
+                    }
+                    RouteBehavior::Error(e) => send(&w, Flags::REPLY, id, &FrontResponse::Error(e)),
+                    RouteBehavior::Silent => {}
+                });
             }
             FrontRequest::Stats => send(&w, Flags::REPLY, id, &FrontResponse::Stats(Default::default())),
         }

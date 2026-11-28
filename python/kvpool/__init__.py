@@ -56,7 +56,7 @@ from kvpool._native import (
 from kvpool.collective import CollectiveHook, load_sharded
 from kvpool.fallback import Fallback
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # Native log events reach Python logging from the start; an embedding
 # backend calls init_logging again to place them under its own loggers.

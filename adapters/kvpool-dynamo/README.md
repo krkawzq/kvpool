@@ -149,6 +149,7 @@ and the router returns them unchanged with every decision:
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `kvpool_dynamo_placements_total` | counter | `source` (`router` / `fallback` / `local`) | Placements |
+| `kvpool_dynamo_lookups_total` | counter | `result` (`ok` / `error`) | `Placer.lookup` calls |
 | `kvpool_dynamo_route_misses_total` | counter | `reason` (`unknown_replica` / `unreachable_replica`) | The router chose a replica this frontend cannot use |
 | `kvpool_dynamo_uncacheable_total` | counter | `reason` (`media_without_hash` / `media_without_schema` / `no_tokens` / `caller`) | Requests sent with `cacheable=False` |
 | `kvpool_dynamo_reuse_compared_total` | counter | | Router decisions with an actual worker value to compare |

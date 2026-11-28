@@ -610,3 +610,71 @@ fn a_report_older_than_a_requests_start_or_end_does_not_queue_it_again() {
     let d = one_routed(&h.route("probe-3", chain(45, 4))).unwrap();
     assert!(d.est_ttft_ms > idle + 1.0, "{d:?}");
 }
+
+fn lookup_of<'a>(r: &'a LookupReply, name: &ReplicaName) -> &'a ReplicaLookup {
+    r.replicas.iter().find(|x| &x.name == name).expect("replica in the lookup")
+}
+
+#[test]
+fn a_lookup_reports_what_a_route_would_reuse_and_changes_nothing() {
+    let mut h = Harness::new(Config::default(), 2, 1);
+    let k = chain(80, 12);
+    h.publish(0, &k[..10]);
+    busy(&mut h, &rn(0, 0), 200_000);
+    h.collect();
+    let r = h.lookup(k.clone(), 12 * 64 + 10).unwrap();
+    assert_eq!((r.prompt_tokens, r.hit_tokens, r.replicas.len()), (778, 640, 2));
+    let (a, b) = (lookup_of(&r, &rn(0, 0)), lookup_of(&r, &rn(1, 0)));
+    assert_eq!((a.hit_tokens, b.hit_tokens), (640, 640), "pullable blocks count on every node");
+    assert!(a.attached && b.attached);
+    assert!(a.queued_tokens > 100_000 && b.queued_tokens == 0, "{} {}", a.queued_tokens, b.queued_tokens);
+    assert_eq!((a.waiting, b.waiting), (1, 0));
+    assert!(h.collect().is_empty(), "no gather, no reply");
+    assert_eq!((h.router.inflight(), h.router.held(), h.router.counters.lookups), (0, 0, 1));
+    assert_eq!(h.router.counters.routed, [0, 0]);
+    // The route afterwards sees the same prefix.
+    let d = one_routed(&h.route("r", k)).unwrap();
+    assert_eq!((d.replica.name.clone(), d.cached.total()), (rn(1, 0), 640));
+}
+
+#[test]
+fn a_lookup_does_not_make_a_standby_active() {
+    let mut h = Harness::new(Config { standby: true, ..Config::default() }, 1, 1);
+    let k = chain(81, 8);
+    h.publish(0, &k);
+    assert!(!h.router.is_active(h.now));
+    let r = h.lookup(k, 8 * 64 + 1).unwrap();
+    assert_eq!(r.hit_tokens, 512);
+    assert!(!h.router.is_active(h.now));
+}
+
+#[test]
+fn lookup_hits_are_capped_and_short_ones_dropped() {
+    let mut h = Harness::new(Config::default(), 1, 1);
+    let k = chain(82, 8);
+    h.publish(0, &k);
+    assert_eq!(h.lookup(k.clone(), 8 * 64).unwrap().hit_tokens, 8 * 64 - 1, "the last prompt token is always computed");
+    let short = chain(83, 4);
+    h.publish(0, &short[..2]);
+    assert_eq!(h.lookup(short, 4 * 64).unwrap().hit_tokens, 0, "128 tokens are under min_useful_hit_tokens");
+    assert_eq!(h.lookup(chain(84, 4), 0).unwrap().prompt_tokens, 256, "prompt from the keys");
+}
+
+#[test]
+fn lookup_errors() {
+    let mut h = Harness::new(Config::default(), 1, 1);
+    let mut req = LookupRequest {
+        schema: "nope".into(),
+        tenant: Vec::new(),
+        adapter: None,
+        input: RouteInput::Keys { group: 8, keys: KeyList(chain(85, 2)) },
+        prompt_tokens: 0,
+        extra_block_hashes: Vec::new(),
+        candidates: Vec::new(),
+    };
+    assert!(matches!(h.router.lookup(h.now, req.clone(), None), Err(WireError::SchemaMismatch { .. })));
+    req.schema = "dsv41-flash-tp4".into();
+    req.input = RouteInput::Keys { group: 3, keys: KeyList(chain(85, 2)) };
+    assert!(matches!(h.router.lookup(h.now, req, None), Err(WireError::BadRequest { .. })));
+    assert_eq!((h.router.counters.lookups, h.router.counters.lookup_errors), (0, 2));
+}

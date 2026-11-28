@@ -240,7 +240,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "kvpool-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "crc32c",
  "parking_lot",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-cuda"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-node"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-proto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "kvpool-core",
  "libc",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-py"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "crossbeam-channel",
  "kvpool-core",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-router"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "kvpool-sdk"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "crossbeam-channel",
  "kvpool-core",

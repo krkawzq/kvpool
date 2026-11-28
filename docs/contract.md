@@ -18,7 +18,8 @@ contract, see [design.md](design.md).
 
 **Versions.** The workspace and the Python packages share one release version.
 The protocol is major version `PROTO_MAJOR = 2`, minor version
-`PROTO_MINOR = 0`.
+`PROTO_MINOR = 1` (2.2.0 added `lookup`; peers of minor version 0 interoperate,
+and a router of minor version 0 answers `lookup` with `bad_request`).
 
 ## 1. Workspace layout
 
@@ -629,6 +630,31 @@ When the router sees a gap in `gpu_events.seq`, it:
 - **Hold refresh.** During a hold, the router may send several `held` frames,
   each refreshing `until_ms`. On every frame, the client extends its deadline
   to `until_ms + timeout`.
+- **Lookup.** `lookup(LookupRequest {schema, tenant, adapter, input:
+  keys{group, keys} | tokens{tokens}, prompt_tokens, extra_block_hashes,
+  candidates})` → `lookup(LookupReply {prompt_tokens, hit_tokens,
+  replicas: [ReplicaLookup]})`.
+  - It reads the view as a `route` of the same input would and changes
+    nothing: no booking, hold, gather, speculative GPU entry or session
+    affinity, and it does not count as handling a route, so a standby that
+    only answers lookups stays inactive (§4.9).
+  - Each `ReplicaLookup {name, attached, hit_tokens, gpu_tokens,
+    queued_tokens, inflight, waiting, prefilling, decoding,
+    decoding_kv_tokens, kv_usage}` covers one candidate (all replicas of the
+    schema on connected nodes when `candidates` is empty).
+  - `hit_tokens` is the replica's reusable prefix in the scan `route` uses
+    (GPU view, then pools: its node's, pullable from others, or being
+    published), capped at `prompt_tokens - 1` and 0 below the schema's
+    `min_useful_hit_tokens`. It says what could be reused, not whether a
+    route would choose to. `gpu_tokens` is the GPU-resident part.
+  - `queued_tokens` is the work ahead of a new request (the router's queue
+    estimate divided by the replica's calibrated prefill time per token, so
+    in zero-context tokens); `inflight` counts the router's unfinished
+    placements there; the rest come from its latest fresh load report (0
+    without one).
+  - The top-level `hit_tokens` is the largest of the attached replicas.
+  - Errors: `schema_mismatch` for an unknown schema, `bad_request` for keys
+    of another group.
 - **`stats`** → `StatsReply {counters, info}`; the keys are the metric names
   of [metrics.md](metrics.md).
 
@@ -812,6 +838,15 @@ and threads. In short:
     injected. It is called from SDK threads, so it must be thread-safe.
 - **Blocking.** Calls block. The Python binding releases the GIL; from
   asyncio, use `kvpool.aio.route`.
+
+- **Lookup.** `RouterClient::lookup(LookupRequest)` sends `lookup` (token
+  input of a configured schema keyed locally, as for `route`) to the current
+  endpoint, with the same failover, probing and `timeout`. Nothing falls
+  back: it fails with `Timeout` when no router answers in time, `Wire(e)`
+  when the router refuses (including `bad_request` from a router of protocol
+  minor 0), and `Config` without endpoints. Python: `RouterClient.lookup(schema,
+  *, tokens | token_bytes | keys+group, ...)` returns a dict;
+  `kvpool.aio.lookup` runs it on the default executor.
 
 ### 5.3 Keys, C ABI, Python
 
