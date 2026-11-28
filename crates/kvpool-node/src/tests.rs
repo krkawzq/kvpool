@@ -468,6 +468,8 @@ fn roles_limit_the_requests_a_session_may_send() {
 fn workers_receive_the_pool_descriptors_and_populate() {
     let dir = tmp();
     let d = Daemon::start(dir.path(), |_| {});
+    let populate_metric = "kvpool_daemon_host_populate_seconds";
+    assert_eq!(d.node.stats_reply().counters[populate_metric], 0.0);
     let s = UnixStream::connect(&d.socket).unwrap();
     let mut h = hello(Role::Worker);
     h.want_pool_fds = true;
@@ -480,6 +482,7 @@ fn workers_receive_the_pool_descriptors_and_populate() {
     let segs: Vec<_> = pool.classes.iter().flat_map(|c| &c.segments).collect();
     assert_eq!(fds.len(), segs.len());
     assert!(d.node.host().is_populated());
+    assert!(d.node.stats_reply().counters[populate_metric] > 0.0);
     assert!(d.node.disks().fixed_regions_set(), "a populated pool is offered as fixed buffers");
     let c = &pool.classes[0];
     let seg = &c.segments[0];
@@ -1153,15 +1156,27 @@ fn peer_reads_promote_the_disk_only_tail_within_admission() {
 #[test]
 fn metrics_endpoint_serves_the_registry() {
     let dir = tmp();
-    let d = Daemon::start(dir.path(), |cfg| cfg.metrics_listen = "127.0.0.1:0".into());
+    let d = Daemon::start(dir.path(), |cfg| {
+        cfg.metrics_listen = "127.0.0.1:0".into();
+        cfg.admission.mode = crate::config::AdmissionMode::Off;
+    });
     let addr = d.server.as_ref().unwrap().metrics_addr.unwrap();
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     use std::io::{Read, Write};
     s.write_all(b"GET /metrics HTTP/1.1\r\n\r\n").unwrap();
     let mut body = String::new();
     s.read_to_string(&mut body).unwrap();
-    for name in ["kvpool_daemon_info{", "kvpool_daemon_host_slots{", "kvpool_daemon_sessions{", "kvpool_daemon_batch_seconds_bucket{", "kvpool_daemon_replicas{"] {
+    for name in [
+        "kvpool_daemon_info{",
+        "kvpool_daemon_host_slots{",
+        "kvpool_daemon_host_populate_seconds{",
+        "kvpool_daemon_sessions{",
+        "kvpool_daemon_batch_seconds_bucket{",
+        "kvpool_daemon_replicas{",
+    ] {
         assert!(body.contains(name), "missing {name}");
     }
+    assert!(body.lines().any(|line| line.starts_with("kvpool_daemon_admission_headroom_bytes{node=") && line.ends_with("} 0") && !line.contains("scope=")));
+    assert_eq!(d.node.stats_reply().counters["kvpool_daemon_admission_headroom_bytes"], 0.0);
     d.stop();
 }

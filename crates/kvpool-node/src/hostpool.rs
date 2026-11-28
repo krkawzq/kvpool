@@ -10,18 +10,20 @@
 //! because workers map the same descriptors. The daemon is the only
 //! allocator; workers receive the descriptors in the hello reply.
 
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Once;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use kvpool_core::index::SlotRef;
-use kvpool_core::pool::{SegmentInfo, SlotClass};
+use kvpool_core::pool::{locked_spans, SegmentInfo, SlotClass};
 use kvpool_core::{ClassId, PAGE};
+use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use crate::config::{ClassPlan, HostConfig, HugeTlb};
+use crate::config::{ClassPlan, HostConfig, HugeTlb, NumaPolicy};
 use crate::iface::HostSegment;
 
 /// Most segments over all classes; one SCM_RIGHTS message carries them all.
@@ -48,6 +50,13 @@ pub struct Segment {
     pub fd_index: u32,
 }
 
+impl Drop for Segment {
+    fn drop(&mut self) {
+        // SAFETY: the segment owns this mapping.
+        unsafe { libc::munmap(self.base.cast(), self.map_len) };
+    }
+}
+
 pub struct ClassPool {
     pub id: ClassId,
     pub slot_bytes: u64,
@@ -62,8 +71,8 @@ pub struct HostPool {
     classes: Vec<ClassPool>,
     /// Huge page size backing the pool, `None` for 4 KiB pages.
     huge_page: Option<usize>,
-    populate: Once,
-    populated: AtomicBool,
+    populated: OnceLock<Duration>,
+    populate_lock: Mutex<()>,
 }
 
 // SAFETY: the pool only hands out addresses of memory it owns until drop;
@@ -88,53 +97,87 @@ impl ClassPool {
     }
 }
 
-impl HostPool {
-    pub fn create(plans: &[ClassPlan], cfg: &HostConfig) -> Result<Self> {
+struct SegmentPlan {
+    class: usize,
+    numa: u16,
+    first_slot: u32,
+    nslots: u32,
+    len: usize,
+}
+
+pub(crate) struct HostLayout {
+    segments: Vec<SegmentPlan>,
+    huge_page: Option<usize>,
+}
+
+impl HostLayout {
+    pub(crate) fn plan(plans: &[ClassPlan], cfg: &HostConfig) -> Result<Self> {
         let parts: usize = plans.iter().map(|p| p.host.len()).sum();
         ensure!(parts > 0 && parts <= MAX_SEGMENTS, "{parts} host partitions; at most {MAX_SEGMENTS}");
         let per_part_max = (MAX_SEGMENTS / parts).max(1) as u64;
-        // (class index, numa, first slot, slots) of every segment.
-        let mut layout = Vec::new();
-        for (ci, p) in plans.iter().enumerate() {
+        let mut segments = Vec::new();
+        for (class, p) in plans.iter().enumerate() {
+            let slot_bytes = usize::try_from(p.slot_bytes).context("host slot too large")?;
+            ensure!(slot_bytes % PAGE == 0, "slot size {slot_bytes} is not page aligned");
             for part in &p.host {
-                let bytes = part.nslots as u64 * p.slot_bytes;
+                let bytes = p.slot_bytes.checked_mul(part.nslots as u64).context("host partition too large")?;
                 let count = (bytes / MIN_SEGMENT_BYTES).clamp(1, per_part_max) as u32;
                 let per = part.nslots.div_ceil(count).max(1);
                 let mut first = part.first_slot;
                 let end = part.first_slot + part.nslots;
                 while first < end {
-                    let n = per.min(end - first);
-                    layout.push((ci, part.numa, first, n));
-                    first += n;
+                    let nslots = per.min(end - first);
+                    let len = slot_bytes.checked_mul(nslots as usize).filter(|&n| n <= isize::MAX as usize / 2).context("host segment too large")?;
+                    segments.push(SegmentPlan { class, numa: part.numa, first_slot: first, nslots, len });
+                    first += nslots;
                 }
             }
         }
-        ensure!(layout.len() <= MAX_SEGMENTS, "host pool needs {} segments; at most {MAX_SEGMENTS}", layout.len());
-        let huge_page = choose_huge_page(cfg, plans, &layout)?;
+        ensure!(segments.len() <= MAX_SEGMENTS, "host pool needs {} segments; at most {MAX_SEGMENTS}", segments.len());
+        let huge_page = choose_huge_page(cfg, &segments)?;
+        Ok(Self { segments, huge_page })
+    }
+
+    pub(crate) fn mapped_bytes_by_numa(&self) -> Result<BTreeMap<u16, u64>> {
+        let mut partitions = BTreeMap::<u16, u64>::new();
+        let page = self.huge_page.unwrap_or(PAGE);
+        for segment in &self.segments {
+            let bytes = partitions.entry(segment.numa).or_default();
+            *bytes = bytes.checked_add(segment.len.next_multiple_of(page) as u64).context("host partition too large")?;
+        }
+        Ok(partitions)
+    }
+}
+
+impl HostPool {
+    pub fn create(plans: &[ClassPlan], cfg: &HostConfig) -> Result<Self> {
+        Self::create_from_layout(plans, cfg, HostLayout::plan(plans, cfg)?)
+    }
+
+    pub(crate) fn create_from_layout(plans: &[ClassPlan], cfg: &HostConfig, layout: HostLayout) -> Result<Self> {
+        let HostLayout { segments, huge_page } = layout;
         let mut classes: Vec<ClassPool> = plans
             .iter()
             .map(|p| ClassPool { id: p.id, slot_bytes: p.slot_bytes, data_bytes: p.data_bytes, nslots: p.host_slots(), groups: p.groups.clone(), segments: Vec::new() })
             .collect();
-        for (fd_index, &(ci, numa, first_slot, nslots)) in layout.iter().enumerate() {
-            let slot_bytes = plans[ci].slot_bytes as usize;
-            ensure!(slot_bytes % PAGE == 0, "slot size {slot_bytes} is not page aligned");
-            let len = slot_bytes.checked_mul(nslots as usize).filter(|&n| n <= isize::MAX as usize / 2).context("host segment too large")?;
-            let seg = create_segment(numa, first_slot, nslots, len, huge_page, cfg.mbind, fd_index as u32)
-                .with_context(|| format!("host segment {fd_index} (class {}, numa {numa})", plans[ci].id))?;
-            classes[ci].segments.push(seg);
+        for (fd_index, plan) in segments.iter().enumerate() {
+            let class = &mut classes[plan.class];
+            let seg = create_segment(plan, huge_page, cfg.memory_policy(), fd_index as u32)
+                .with_context(|| format!("host segment {fd_index} (class {}, numa {})", class.id, plan.numa))?;
+            class.segments.push(seg);
         }
-        let pool = HostPool { classes, huge_page, populate: Once::new(), populated: AtomicBool::new(false) };
+        let pool = HostPool { classes, huge_page, populated: OnceLock::new(), populate_lock: Mutex::new(()) };
         info!(
             gib = pool.bytes() as f64 / (1u64 << 30) as f64,
             classes = pool.classes.len(),
-            segments = layout.len(),
+            segments = segments.len(),
             huge_page = huge_page.unwrap_or(PAGE),
             "host pool mapped"
         );
         if cfg.prefault || huge_page.is_some() {
             // Huge pages are placed when first touched by this process, under
             // this mapping's NUMA policy, so they are allocated here.
-            pool.populate();
+            pool.try_populate()?;
         }
         Ok(pool)
     }
@@ -224,67 +267,94 @@ impl HostPool {
     }
 
     pub fn is_populated(&self) -> bool {
-        self.populated.load(Ordering::Acquire)
+        self.populated.get().is_some()
+    }
+
+    pub(crate) fn populate_seconds(&self) -> f64 {
+        self.populated.get().map_or(0.0, Duration::as_secs_f64)
     }
 
     /// Allocates every page once, in parallel over segments; each thread
     /// runs on the CPUs of the segment's NUMA node. Concurrent callers wait
     /// for the first one.
     pub fn populate(&self) {
-        self.populate.call_once(|| {
-            let started = Instant::now();
-            // (address, mapped length, NUMA node) of every segment.
-            let segs: Vec<(usize, usize, u16)> = self.classes.iter().flat_map(|c| &c.segments).map(|s| (s.base as usize, s.map_len, s.numa)).collect();
-            let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(32).min(segs.len()).max(1);
-            let next = AtomicUsize::new(0);
-            let step = self.huge_page.unwrap_or(PAGE);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        while let Some(&(base, map_len, numa)) = segs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            bind_thread_to_node(numa);
-                            for off in (0..map_len).step_by(step) {
-                                // A write access allocates the page. Workers may
-                                // already be storing into the pool (a worker hello
-                                // asks for this while the daemon serves), so the
-                                // access is one atomic compare-exchange of the byte
-                                // with itself: it writes, and a concurrent store is
-                                // either kept or makes it fail, never undone.
-                                // SAFETY: the address lies inside the mapping, and
-                                // every access the daemon makes to pool bytes here
-                                // is atomic.
-                                let a = unsafe { &*((base + off) as *const AtomicU8) };
-                                let v = a.load(Ordering::Relaxed);
-                                let _ = a.compare_exchange(v, v, Ordering::Relaxed, Ordering::Relaxed);
+        if let Err(err) = self.try_populate() {
+            warn!(error = %format_args!("{err:#}"), "host pool population failed");
+        }
+    }
+
+    pub(crate) fn try_populate(&self) -> Result<()> {
+        if self.is_populated() {
+            return Ok(());
+        }
+        let _guard = self.populate_lock.lock();
+        if self.is_populated() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let segs: Vec<_> = self.classes.iter().flat_map(|c| &c.segments).map(|s| (s.base as usize, s.map_len, s.numa, s.fd_index)).collect();
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(32).min(segs.len()).max(1);
+        let next = AtomicUsize::new(0);
+        let page = self.huge_page.unwrap_or(PAGE);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                workers.push(scope.spawn(|| {
+                    while let Some(&(base, map_len, numa, fd_index)) = segs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        bind_thread_to_node(numa);
+                        for (offset, len) in locked_spans(map_len, page) {
+                            if let Err(error) = populate_span((base + offset) as *mut u8, len, page) {
+                                next.store(segs.len(), Ordering::Relaxed);
+                                return Err(error).with_context(|| format!("MADV_POPULATE_WRITE on host segment {fd_index} (NUMA {numa}, offset {offset}, length {len})"));
                             }
                         }
-                    });
-                }
-            });
-            self.populated.store(true, Ordering::Release);
-            info!(gib = self.bytes() as f64 / (1u64 << 30) as f64, threads, secs = started.elapsed().as_secs_f64(), "host pool populated");
-        });
+                    }
+                    Ok(())
+                }));
+            }
+            for worker in workers {
+                worker.join().expect("host population thread panicked")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let elapsed = started.elapsed();
+        let _ = self.populated.set(elapsed);
+        info!(gib = self.bytes() as f64 / (1u64 << 30) as f64, threads, secs = elapsed.as_secs_f64(), "host pool populated");
+        Ok(())
     }
 }
 
-impl Drop for HostPool {
-    fn drop(&mut self) {
-        for s in self.classes.iter().flat_map(|c| &c.segments) {
-            // SAFETY: the mapping was created by `create_segment` and is unmapped once.
-            unsafe { libc::munmap(s.base as *mut libc::c_void, s.map_len) };
-        }
+fn populate_span(base: *mut u8, len: usize, page: usize) -> std::io::Result<()> {
+    // MADV_POPULATE_WRITE allocates writable pages without changing their
+    // contents, including pages that workers may be writing concurrently.
+    // SAFETY: the span is aligned and lies within a writable pool mapping.
+    if unsafe { libc::madvise(base.cast(), len, libc::MADV_POPULATE_WRITE) } == 0 {
+        return Ok(());
     }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EINVAL) {
+        return Err(error);
+    }
+    for offset in (0..len).step_by(page) {
+        // The CAS faults the page in for writing and preserves a concurrent
+        // worker's store by writing back only the byte value it observed.
+        // SAFETY: the byte lies within the span and is accessed atomically.
+        let byte = unsafe { &*base.add(offset).cast::<AtomicU8>() };
+        let value = byte.load(Ordering::Relaxed);
+        let _ = byte.compare_exchange(value, value, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Picks the huge page size for the pool, `None` for 4 KiB pages.
-fn choose_huge_page(cfg: &HostConfig, plans: &[ClassPlan], layout: &[(usize, u16, u32, u32)]) -> Result<Option<usize>> {
+fn choose_huge_page(cfg: &HostConfig, layout: &[SegmentPlan]) -> Result<Option<usize>> {
     let fits = |size: usize| {
-        let mut need = std::collections::BTreeMap::<u16, u64>::new();
-        for &(ci, numa, _, n) in layout {
-            let len = (plans[ci].slot_bytes * n as u64).div_ceil(size as u64);
-            *need.entry(if cfg.mbind { numa } else { u16::MAX }).or_default() += len;
+        let mut need = BTreeMap::<Option<u16>, u64>::new();
+        for segment in layout {
+            let node = (cfg.memory_policy() == Some(NumaPolicy::Bind)).then_some(segment.numa);
+            *need.entry(node).or_default() += segment.len.div_ceil(size) as u64;
         }
-        need.iter().all(|(&numa, &pages)| free_huge_pages(size, (numa != u16::MAX).then_some(numa)) >= pages)
+        need.iter().all(|(&numa, &pages)| free_huge_pages(size, numa) >= pages)
     };
     match cfg.hugetlb {
         HugeTlb::Off => Ok(None),
@@ -308,7 +378,8 @@ pub fn free_huge_pages(size: usize, numa: Option<u16>) -> u64 {
     std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }
 
-fn create_segment(numa: u16, first_slot: u32, nslots: u32, len: usize, huge_page: Option<usize>, mbind: bool, fd_index: u32) -> Result<Segment> {
+fn create_segment(plan: &SegmentPlan, huge_page: Option<usize>, policy: Option<NumaPolicy>, fd_index: u32) -> Result<Segment> {
+    let SegmentPlan { numa, first_slot, nslots, len, .. } = *plan;
     let mut flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
     if let Some(size) = huge_page {
         flags |= libc::MFD_HUGETLB | ((size.trailing_zeros()) << MFD_HUGE_SHIFT);
@@ -331,9 +402,9 @@ fn create_segment(numa: u16, first_slot: u32, nslots: u32, len: usize, huge_page
         return Err(std::io::Error::last_os_error()).context("seal host segment");
     }
     let base = map_aligned(&fd, map_len, if huge_page.is_some() { page } else { THP })?;
-    if mbind {
-        if let Err(e) = bind_memory(base, map_len, numa) {
-            warn!(numa, error = %e, "mbind failed; host pages follow the default policy");
+    if let Some(policy) = policy {
+        if let Err(e) = apply_memory_policy(base, map_len, numa, policy) {
+            warn!(numa, ?policy, error = %e, "mbind failed; host pages follow the default policy");
         }
     }
     if huge_page.is_none() {
@@ -372,16 +443,25 @@ fn map_aligned(fd: &OwnedFd, len: usize, align: usize) -> Result<*mut u8> {
 }
 
 const MPOL_BIND: libc::c_int = 2;
+const MPOL_PREFERRED: libc::c_int = 1;
 
 /// Binds the pages of `[addr, addr + len)` to NUMA node `numa`. For shmem
 /// this sets the file's shared policy, so pages faulted through any mapping
 /// (including workers') land on the node.
 pub fn bind_memory(addr: *mut u8, len: usize, numa: u16) -> std::io::Result<()> {
+    apply_memory_policy(addr, len, numa, NumaPolicy::Bind)
+}
+
+fn apply_memory_policy(addr: *mut u8, len: usize, numa: u16, policy: NumaPolicy) -> std::io::Result<()> {
+    let mode = match policy {
+        NumaPolicy::Bind => MPOL_BIND,
+        NumaPolicy::Preferred => MPOL_PREFERRED,
+    };
     let bits = std::mem::size_of::<libc::c_ulong>() * 8;
     let mut mask = vec![0 as libc::c_ulong; numa as usize / bits + 1];
     mask[numa as usize / bits] |= 1 << (numa as usize % bits);
     // SAFETY: mbind reads `mask` (maxnode bits) and changes only the policy.
-    let rc = unsafe { libc::syscall(libc::SYS_mbind, addr as libc::c_ulong, len as libc::c_ulong, MPOL_BIND, mask.as_ptr(), (mask.len() * bits) as libc::c_ulong, 0 as libc::c_uint) };
+    let rc = unsafe { libc::syscall(libc::SYS_mbind, addr as libc::c_ulong, len as libc::c_ulong, mode, mask.as_ptr(), (mask.len() * bits) as libc::c_ulong, 0 as libc::c_uint) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -431,7 +511,7 @@ mod tests {
     }
 
     fn cfg(mbind: bool) -> HostConfig {
-        HostConfig { bytes: 0, numa: vec![], hugetlb: HugeTlb::Off, prefault: false, mbind }
+        HostConfig { bytes: 0, numa: vec![], hugetlb: HugeTlb::Off, prefault: false, mbind, numa_policy: NumaPolicy::Bind }
     }
 
     #[test]
@@ -461,8 +541,9 @@ mod tests {
         assert_eq!(unsafe { libc::ftruncate(fds[0], 4096) }, -1, "sealed against shrinking");
         assert_eq!(pool.host_segments().iter().map(|s| s.nslots).sum::<u32>(), 703);
         assert!(pool.fixed_regions().iter().all(|r| r.1 <= MAX_FIXED_BUFFER));
-        pool.populate();
+        pool.try_populate().unwrap();
         assert!(pool.is_populated());
+        assert!(pool.populate_seconds() > 0.0);
         // SAFETY: test-only read.
         assert_eq!(unsafe { pool.slot(ClassId(0), 699).unwrap()[8191] }, 9, "populate keeps data");
     }
@@ -479,7 +560,7 @@ mod tests {
                     unsafe { &*((base + off) as *const AtomicU8) }.store(0xa5, Ordering::Relaxed);
                 }
             });
-            s.spawn(|| pool.populate());
+            s.spawn(|| pool.try_populate().unwrap());
         });
         for off in (0..len).step_by(PAGE) {
             // SAFETY: as above.
@@ -492,7 +573,7 @@ mod tests {
         let nodes = crate::config::numa_nodes();
         let parts: Vec<(u16, u32)> = nodes.iter().take(2).map(|&n| (n, 2048)).collect();
         let pool = HostPool::create(&[plan(&parts, 4096)], &cfg(true)).unwrap();
-        pool.populate();
+        pool.try_populate().unwrap();
         for seg in &pool.classes()[0].segments {
             for off in [0, seg.len / 2, seg.len - 4096] {
                 // SAFETY: inside the populated segment.
@@ -507,13 +588,12 @@ mod tests {
 
     #[test]
     fn huge_pages_are_used_only_when_free() {
-        let plans = vec![plan(&[(0, 512)], 4096)];
-        let layout = vec![(0usize, 0u16, 0u32, 512u32)];
+        let layout = vec![SegmentPlan { class: 0, numa: 0, first_slot: 0, nslots: 512, len: 2 << 20 }];
         let mut c = cfg(false);
         c.hugetlb = HugeTlb::Auto;
-        let auto = choose_huge_page(&c, &plans, &layout).unwrap();
+        let auto = choose_huge_page(&c, &layout).unwrap();
         assert_eq!(auto.is_some(), free_huge_pages(2 << 20, None) >= 1 || free_huge_pages(1 << 30, None) >= 1);
         c.hugetlb = HugeTlb::Size(1 << 30);
-        assert_eq!(choose_huge_page(&c, &plans, &layout).is_ok(), free_huge_pages(1 << 30, None) >= 1);
+        assert_eq!(choose_huge_page(&c, &layout).is_ok(), free_huge_pages(1 << 30, None) >= 1);
     }
 }
